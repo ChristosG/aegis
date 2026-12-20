@@ -39,6 +39,9 @@ pub struct Directive {
     pub source_file: PathBuf,
     /// 1-based line of the directive name.
     pub line: usize,
+    /// 1-based line of the terminating `;` or closing `}` (equal to `line`
+    /// for a one-line directive). Lets a caller insert text after it.
+    pub end_line: usize,
 }
 
 impl Directive {
@@ -551,7 +554,7 @@ fn build(
         match tok {
             Tok::Word(w) => words.push((w.clone(), *line)),
             Tok::Semi => {
-                if let Some(d) = make_directive(&mut words, None, file) {
+                if let Some(d) = make_directive(&mut words, None, file, *line) {
                     out.push(d);
                 } else {
                     warnings.push(format!("{}:{}: unexpected \";\"", file.display(), line));
@@ -559,7 +562,12 @@ fn build(
             }
             Tok::Open => {
                 let children = build(tokens, pos, file, true, warnings);
-                if let Some(d) = make_directive(&mut words, Some(children), file) {
+                // Line of the matching `}` (or of the last token at EOF).
+                let end = tokens
+                    .get((*pos).saturating_sub(1))
+                    .map(|(_, l)| *l)
+                    .unwrap_or(*line);
+                if let Some(d) = make_directive(&mut words, Some(children), file, end) {
                     out.push(d);
                 } else {
                     warnings.push(format!("{}:{}: unexpected \"{{\"", file.display(), line));
@@ -601,6 +609,7 @@ fn make_directive(
     words: &mut Vec<(String, usize)>,
     children: Option<Vec<Directive>>,
     file: &Path,
+    end_line: usize,
 ) -> Option<Directive> {
     if words.is_empty() {
         return None;
@@ -614,6 +623,7 @@ fn make_directive(
         included: Vec::new(),
         source_file: file.to_path_buf(),
         line,
+        end_line,
     })
 }
 
@@ -624,6 +634,17 @@ mod tests {
 
     fn p(text: &str) -> (Vec<Directive>, Vec<String>) {
         parse_str(text, Path::new("/t/nginx.conf"))
+    }
+
+    #[test]
+    fn end_line_marks_terminator() {
+        let (d, w) = p("a 1;\nif ($x) { return 403; }\nserver {\n  b\n    2;\n}\n");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!((d[0].line, d[0].end_line), (1, 1));
+        assert_eq!((d[1].line, d[1].end_line), (2, 2));
+        assert_eq!((d[2].line, d[2].end_line), (3, 6));
+        let b = &d[2].children.as_ref().unwrap()[0];
+        assert_eq!((b.line, b.end_line), (4, 5));
     }
 
     #[test]

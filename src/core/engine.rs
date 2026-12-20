@@ -64,6 +64,7 @@ impl Engine {
         // engine's safety-pin list so the response layer ALSO refuses to
         // install firewall rules against loopback/link-local — defense in
         // depth against any future detector path that forgets to filter.
+        crate::response::notify::set_recipients(config.response.desktop_notify_users.clone());
         let response_engine = ResponseEngine::new_with_extra_safety_pin(
             config.response.clone(),
             data_dir.clone(),
@@ -284,6 +285,87 @@ impl Engine {
             }
         }
         Ok(removed)
+    }
+
+    /// v4.2: apply a CLI request inside the daemon, so the kernel set, the
+    /// nginx blocklist and the Cloudflare edge list (which follow this
+    /// state) all change.
+    pub async fn apply_control(
+        &self,
+        req: crate::core::control::ControlRequest,
+    ) -> crate::core::control::ControlAck {
+        use crate::core::control::{ControlAck, ControlOp};
+        let (ok, changed, message) = match req.op {
+            ControlOp::Block {
+                ip,
+                expires_at,
+                reason,
+            } => {
+                let r = self
+                    .cli_block_ip(crate::core::state::BlockEntry {
+                        ip,
+                        reason,
+                        blocked_at: Utc::now(),
+                        expires_at,
+                        auto: false,
+                    })
+                    .await;
+                info!(ip = %ip, "IP blocked via CLI (daemon)");
+                match r {
+                    Ok(()) => (true, true, format!("blocked {ip}")),
+                    Err(e) => (false, false, format!("block failed: {e}")),
+                }
+            }
+            ControlOp::Unblock { ip } => match self.cli_unblock_ip(&ip).await {
+                Ok(removed) => {
+                    // Clean slate: one more hit must not re-block it at once.
+                    self.state.write().await.reputation.forget(&ip);
+                    info!(ip = %ip, removed, "IP unblocked via CLI (daemon)");
+                    let msg = if removed {
+                        format!("unblocked {ip}")
+                    } else {
+                        format!("{ip} was not in the block list")
+                    };
+                    (true, removed, msg)
+                }
+                Err(e) => (false, false, format!("unblock failed: {e}")),
+            },
+            ControlOp::NotifyTest => {
+                let delivered = tokio::task::spawn_blocking(|| {
+                    crate::response::notify::send(
+                        "Aegis: test notification",
+                        "Desktop alerts from the Aegis daemon reach this session.",
+                        "normal",
+                        "aegis.test",
+                    )
+                })
+                .await
+                .unwrap_or(false);
+                if delivered {
+                    (true, true, "test notification sent to your desktop".into())
+                } else if !self.config.response.desktop_notifications {
+                    (
+                        false,
+                        false,
+                        "desktop_notifications is off in [response]".into(),
+                    )
+                } else {
+                    (
+                        false,
+                        false,
+                        "no desktop session received it (none logged in, or notify-send missing: \
+                         apt install libnotify-bin)"
+                            .into(),
+                    )
+                }
+            }
+        };
+        ControlAck {
+            id: req.id,
+            ok,
+            changed,
+            message,
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -586,6 +668,9 @@ impl Engine {
             }
         }
 
+        // Health notices from the Cloudflare sync task (it exits on cancel).
+        let cloudflare_tx = self.config.cloudflare.enabled.then(|| tx.clone());
+
         // Drop the master sender so the channel closes when all tasks exit.
         drop(tx);
 
@@ -601,6 +686,13 @@ impl Engine {
         Storage::prune_seen_threats(&mut seen, std::time::Duration::from_secs(86400));
         let mut suppressed_since_last_log: usize = 0;
         let mut last_suppression_log = Instant::now();
+
+        // v4.2: CLI block/unblock requests (`aegis block` with the daemon up).
+        let control_dir =
+            crate::core::control::control_dir(&resolve_path(&self.config.general.data_dir));
+        let my_uid = nix::unistd::geteuid().as_raw();
+        let mut control_interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        control_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         // Housekeeping timer: runs every 5 minutes to prune memory and expire blocks.
         let mut housekeeping_interval = tokio::time::interval(std::time::Duration::from_secs(300));
@@ -618,22 +710,33 @@ impl Engine {
         }
 
         // v4.1: mirror the block list to Cloudflare's edge (opt-in).
-        if self.config.cloudflare.enabled {
+        if let Some(events) = cloudflare_tx {
             tasks.push(spawn_cloudflare_sync(
                 &self.config,
                 Arc::clone(&self.state),
+                events,
                 cancel.clone(),
             ));
         }
 
         info!("Event processing loop started");
+        let mut events_open = true;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
                     info!("Daemon shutdown requested");
                     break;
                 }
+                _ = control_interval.tick() => {
+                    for req in crate::core::control::take(&control_dir, my_uid, Utc::now()) {
+                        let ack = self.apply_control(req).await;
+                        if let Err(e) = crate::core::control::answer(&control_dir, &ack) {
+                            warn!(error = %e, "Cannot answer CLI request");
+                        }
+                    }
+                }
                 _ = housekeeping_interval.tick() => {
+                    crate::core::control::sweep_acks(&control_dir, std::time::Duration::from_secs(600));
                     // Cap in-memory threats
                     {
                         let mut state = self.state.write().await;
@@ -709,7 +812,7 @@ impl Engine {
                     }
                     info!("Housekeeping cycle complete");
                 }
-                maybe_threat = rx.recv() => {
+                maybe_threat = rx.recv(), if events_open => {
                     match maybe_threat {
                         Some(threat) => {
                             // v4 WP-C: score before dedup, so repeated low-confidence
@@ -757,8 +860,11 @@ impl Engine {
                             self.handle_daemon_threat(threat).await;
                         }
                         None => {
-                            warn!("All module senders closed; stopping event loop");
-                            break;
+                            // No scanner left (or none configured). Keep
+                            // running: block expiry, the nginx/Cloudflare
+                            // syncs and CLI requests still need the daemon.
+                            warn!("All module senders closed; daemon keeps enforcing blocks");
+                            events_open = false;
                         }
                     }
                 }
@@ -856,6 +962,17 @@ impl Engine {
                     Err(e) => error!(error = %e, "Auto-response failed"),
                 }
             }
+        }
+
+        // v4.2: health problems (failing integration, unprotected nginx site)
+        // need a human: pop them on the desktop. Off the async runtime.
+        if self.config.response.desktop_notifications
+            && crate::response::notify::is_health_event(&threat)
+        {
+            let ev = threat.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::response::notify::notify_health(&ev);
+            });
         }
 
         // Write threat to the JSONL log.
@@ -1097,9 +1214,12 @@ fn spawn_nginx_blocklist_sync(
 fn spawn_cloudflare_sync(
     config: &crate::config::schema::AegisConfig,
     state: Arc<RwLock<AppState>>,
+    events: tokio::sync::mpsc::Sender<ThreatEvent>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    use crate::response::cloudflare::{desired_items, never_push_nets, EdgeSync, HttpTransport};
+    use crate::response::cloudflare::{
+        desired_items, never_push_nets, EdgeSync, HealthTracker, HttpTransport,
+    };
     let cfg = config.cloudflare.clone();
     let never = never_push_nets(config);
     let transport = match HttpTransport::new() {
@@ -1112,6 +1232,7 @@ fn spawn_cloudflare_sync(
     let interval = std::time::Duration::from_secs(cfg.interval_secs.max(10));
     let max_items = cfg.max_items;
     let mut sync = EdgeSync::new(cfg, transport);
+    let mut health = HealthTracker::default();
     info!("Cloudflare edge sync enabled");
     tokio::spawn(async move {
         // Let the startup restore finish first.
@@ -1130,9 +1251,37 @@ fn spawn_cloudflare_sync(
                         desired_items(&st.blocked_ips, &never, max_items, Utc::now())
                     };
                     if sync.needs_pass(&desired, Instant::now()) {
-                        tokio::select! {
+                        let reports = tokio::select! {
                             _ = cancel.cancelled() => break,
-                            _ = sync.pass(&desired, Instant::now()) => {}
+                            r = sync.pass(&desired, Instant::now()) => r,
+                        };
+                        // v4.2: dashboard status + alerts when the edge
+                        // stops being updated (expired/revoked token, ...).
+                        let now = Utc::now();
+                        for rep in &reports {
+                            let (status, notice) = health.observe(rep, Instant::now(), now);
+                            state
+                                .write()
+                                .await
+                                .health
+                                .insert(format!("cloudflare:{}", rep.account), status);
+                            if let Some(n) = notice {
+                                let ev = ThreatEvent::new(
+                                    crate::core::threat::ThreatType::IntegrationFailure,
+                                    "cloudflare",
+                                    &n.message,
+                                )
+                                .with_severity(n.severity)
+                                // Unique target: the engine's duplicate filter
+                                // must not swallow a reminder or "resolved".
+                                .with_target(format!(
+                                    "cloudflare:{}:{}",
+                                    rep.account,
+                                    now.timestamp()
+                                ))
+                                .with_detail("account", rep.account.clone());
+                                let _ = events.send(ev).await;
+                            }
                         }
                     }
                 }
@@ -1216,6 +1365,77 @@ mod tests {
 
         let state = engine.state.read().await;
         assert!(!state.daemon_running);
+    }
+
+    /// v4.2: `aegis block`/`unblock` with the daemon running go through the
+    /// control mailbox and change the daemon's own state (which the nginx and
+    /// Cloudflare syncs follow), and the unblock resets reputation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_running_daemon_applies_cli_requests() {
+        use crate::core::control::{control_dir, submit, wait, ControlOp, WaitOutcome};
+        let (mut config, tmp) = test_config();
+        config.general.modules.clear();
+        config.response.dry_run = true; // never touch the host firewall
+        let engine = Arc::new(Engine::new(config));
+        let cancel = CancellationToken::new();
+        let daemon = {
+            let (e, c) = (Arc::clone(&engine), cancel.clone());
+            tokio::spawn(async move { e.run_daemon(c).await })
+        };
+        let dir = control_dir(tmp.path());
+        let ip: std::net::IpAddr = "203.0.113.77".parse().unwrap();
+        let ask = |op| {
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let id = submit(&dir, op).unwrap();
+                wait(&dir, &id, std::time::Duration::from_secs(10))
+            })
+        };
+
+        let WaitOutcome::Answered(a) = ask(ControlOp::Block {
+            ip,
+            expires_at: None,
+            reason: "manual".into(),
+        })
+        .await
+        .unwrap() else {
+            panic!(
+                "daemon did not answer the block: {:?}",
+                std::fs::read_dir(&dir)
+                    .map(|r| r.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+            )
+        };
+        assert!(a.ok && a.changed, "{a:?}");
+        assert!(engine.state.read().await.blocked_ips.contains_key(&ip));
+        engine
+            .state
+            .write()
+            .await
+            .reputation
+            .add(ip, "sql_injection", 50.0, Utc::now());
+
+        let WaitOutcome::Answered(a) = ask(ControlOp::Unblock { ip }).await.unwrap() else {
+            panic!("daemon did not answer the unblock")
+        };
+        assert!(a.ok && a.changed, "{a:?}");
+        {
+            let st = engine.state.read().await;
+            assert!(!st.blocked_ips.contains_key(&ip));
+            assert_eq!(st.reputation.score(&ip, Utc::now()), 0.0, "clean slate");
+        }
+        // Saved too: a restart must not bring it back.
+        let saved = Storage::new(tmp.path())
+            .load_block_list()
+            .unwrap_or_default();
+        assert!(!saved.contains_key(&ip));
+
+        let WaitOutcome::Answered(a) = ask(ControlOp::Unblock { ip }).await.unwrap() else {
+            panic!("no answer")
+        };
+        assert!(a.ok && !a.changed && a.message.contains("not in the block list"));
+
+        cancel.cancel();
+        daemon.await.unwrap().unwrap();
     }
 
     #[tokio::test]

@@ -150,6 +150,7 @@ var THREAT_EXPLANATIONS = {
     'connection_rate_exceeded': 'An IP exceeded the configured connection rate limit. May indicate scanning, brute-force, or DDoS activity.',
     'cert_expiring_soon': 'A monitored TLS certificate is approaching its expiry date and needs renewal.',
     'nginx_config_issue': 'The nginx config audit found a site Aegis cannot protect: it does not restore the real visitor IP behind the proxy, does not enforce the Aegis blocklist, or logs where Aegis does not read. The details list each site and the fix (also shown by `aegis check`).',
+    'integration_failure': 'An outside service Aegis relies on stopped working, for example the Cloudflare API token expired, was revoked or lost a permission. Edge blocking is paused until it is fixed; run sudo aegis cloudflare check.',
     'kernel_module_loaded': 'A kernel module was loaded. Rootkits often use kernel modules to hide their presence.',
     'new_outbound_destination': 'A process on this machine connected to an IP/port it hasn\'t contacted before. Check the process name in the details — common programs like browsers or package managers are usually harmless. Unknown processes reaching out could indicate malware.'
 };
@@ -2957,4 +2958,39 @@ function abuseClearKey() {
     var inp = document.getElementById('abuse-key-input');
     if (inp) inp.addEventListener('keydown', function(e) { if (e.key === 'Enter') abuseSaveKey(); });
     setInterval(defenseRefresh, 30000);
+})();
+
+// v4.2: banner for integrations that need attention (e.g. an expired
+// Cloudflare token). Built with textContent: messages carry API error text.
+(function () {
+    function refreshHealth() {
+        fetch('/api/status?token=' + API_TOKEN)
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (d) {
+                var el = document.getElementById('health-banner');
+                if (!el || !d || !d.health) return;
+                var bad = Object.keys(d.health).filter(function (k) { return !d.health[k].ok; });
+                el.textContent = '';
+                if (!bad.length) { el.style.display = 'none'; return; }
+                bad.forEach(function (k) {
+                    var h = d.health[k];
+                    var row = document.createElement('div');
+                    var b = document.createElement('strong');
+                    b.textContent = k + ': ';
+                    row.appendChild(b);
+                    row.appendChild(document.createTextNode(h.message || 'needs attention'));
+                    if (h.since) {
+                        var s = document.createElement('span');
+                        s.style.opacity = '0.8';
+                        s.textContent = ' (since ' + new Date(h.since).toLocaleString() + ')';
+                        row.appendChild(s);
+                    }
+                    el.appendChild(row);
+                });
+                el.style.display = 'block';
+            })
+            .catch(function () {});
+    }
+    refreshHealth();
+    setInterval(refreshHealth, 60000);
 })();

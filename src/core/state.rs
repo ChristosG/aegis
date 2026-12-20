@@ -237,6 +237,21 @@ pub struct AppState {
     /// (`Engine::observe_reputation`); the dashboard reads `top_json()`.
     #[serde(skip)]
     pub reputation: crate::core::reputation::ReputationEngine,
+    /// v4.2: health of outside integrations (e.g. "cloudflare:main"), shown
+    /// as a banner on the dashboard while something is broken.
+    #[serde(skip)]
+    pub health: std::collections::BTreeMap<String, HealthStatus>,
+}
+
+/// One integration's health, for the dashboard.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HealthStatus {
+    pub ok: bool,
+    /// What is wrong and how to fix it (empty when ok).
+    pub message: String,
+    /// When it started failing (None when ok).
+    pub since: Option<DateTime<Utc>>,
+    pub checked_at: DateTime<Utc>,
 }
 
 impl Default for AppState {
@@ -254,6 +269,7 @@ impl Default for AppState {
             daemon_running: false,
             posture: SecurityPosture::Secure,
             reputation: Default::default(),
+            health: Default::default(),
         }
     }
 }
@@ -280,6 +296,7 @@ impl AppState {
             daemon_running: false,
             posture: SecurityPosture::Secure,
             reputation,
+            health: Default::default(),
         }
     }
 

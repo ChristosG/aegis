@@ -1105,7 +1105,7 @@ impl ResponseEngine {
         if self.config.desktop_notifications && !cfg!(test) {
             // Best-effort: never let a notification problem propagate.
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                notify::notify_action_taken(event, &action);
+                notify::notify_action_taken(event, &action, self.config.desktop_notify_blocks);
             }))
             .ok();
         }
@@ -1965,6 +1965,7 @@ fn threat_type_to_config_key(tt: &ThreatType) -> String {
         ThreatType::SshInvalidUser => "ssh_invalid_user".into(),
         ThreatType::SshFailedAuth => "ssh_failed_auth".into(),
         ThreatType::NginxConfigIssue => "nginx_config_issue".into(),
+        ThreatType::IntegrationFailure => "integration_failure".into(),
     }
 }
 
@@ -2048,10 +2049,11 @@ mod tests {
             ThreatSeverity::Medium,
             ThreatSeverity::Critical,
         ] {
-            let ev = ThreatEvent::new(ThreatType::NginxConfigIssue, "nginx_audit", "x")
-                .with_severity(sev);
-            assert_eq!(engine.determine_action(&ev), ResponseAction::Alert);
-            engine.respond(&ev, &mut state).await.unwrap();
+            for tt in [ThreatType::NginxConfigIssue, ThreatType::IntegrationFailure] {
+                let ev = ThreatEvent::new(tt, "health", "x").with_severity(sev);
+                assert_eq!(engine.determine_action(&ev), ResponseAction::Alert);
+                engine.respond(&ev, &mut state).await.unwrap();
+            }
         }
         assert!(state.blocked_ips.is_empty());
     }
@@ -3608,6 +3610,10 @@ Anywhere (v6)              DENY IN     2001:db8::1
         // via notify-send from test_respond_path_traversal_*.
         let ev = ThreatEvent::new(ThreatType::PathTraversal, "web", "x")
             .with_source_ip("203.0.113.233".parse().unwrap());
-        assert!(!notify::notify_action_taken(&ev, &ResponseAction::Block));
+        assert!(!notify::notify_action_taken(
+            &ev,
+            &ResponseAction::Block,
+            true
+        ));
     }
 }

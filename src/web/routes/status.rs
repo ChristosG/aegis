@@ -380,5 +380,7 @@ pub async fn api_status(State(ctx): State<AppContext>) -> Json<serde_json::Value
             "low": counts.get(&ThreatSeverity::Low).copied().unwrap_or(0),
             "info": counts.get(&ThreatSeverity::Info).copied().unwrap_or(0),
         },
+        // v4.2: integrations that need attention (the dashboard shows a banner).
+        "health": state.health,
     }))
 }

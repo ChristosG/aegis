@@ -1,6 +1,6 @@
 [package]
 name = "aegis"
-version = "4.1.1"
+version = "4.2.0"
 edition = "2021"
 description = "Linux Security Monitoring & Response Tool"
 license = "MIT"

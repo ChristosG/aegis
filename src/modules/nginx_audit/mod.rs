@@ -553,7 +553,31 @@ fn analyze_server(dir: &Directive) -> Option<Server<'_>> {
     })
 }
 
-fn is_real_ip(d: &Directive) -> bool {
+/// Whether a `server {}` directive serves content (the audit skips
+/// catch-all deny servers and redirect-only blocks). Used by
+/// `aegis setup nginx-blocklist` to pick the same sites the audit checks.
+pub fn serves_content(server: &Directive) -> bool {
+    analyze_server(server).is_some()
+}
+
+/// `server_name`s of a `server {}` directive (includes followed).
+pub fn server_names(server: &Directive) -> Vec<String> {
+    flatten(body_of(server))
+        .iter()
+        .filter(|d| d.is("server_name"))
+        .flat_map(|d| d.args.iter().cloned())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// Whether `dirs` (blocks and includes followed) check `$aegis_blocked`.
+pub fn enforces_blocklist(dirs: &[Directive]) -> bool {
+    subtree_any(dirs, &is_blocklist_if)
+}
+
+/// `real_ip_header ...;` (the directive that makes nginx use the proxy's
+/// visitor IP).
+pub fn is_real_ip(d: &Directive) -> bool {
     d.is("real_ip_header")
 }
 
@@ -566,7 +590,7 @@ fn is_blocklist_if(d: &Directive) -> bool {
 }
 
 /// Body of a block directive (empty for a simple one).
-fn body_of(d: &Directive) -> &[Directive] {
+pub fn body_of(d: &Directive) -> &[Directive] {
     d.children.as_deref().unwrap_or(&[])
 }
 
