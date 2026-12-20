@@ -19,6 +19,7 @@ use crate::util::ip;
 pub mod crawler;
 mod iptables;
 pub mod nftset;
+pub mod nginx_blocklist;
 pub mod notify;
 pub mod runner;
 

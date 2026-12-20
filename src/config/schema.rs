@@ -909,6 +909,34 @@ fn default_weight() -> u32 {
 }
 
 /// Automated response configuration.
+/// `[response.nginx_blocklist]`: mirror active blocks into an nginx `geo`
+/// map (`$aegis_blocked`) and reload nginx when it changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NginxBlocklistConfig {
+    pub enabled: bool,
+    /// Absolute path of the generated map (must be writable by the daemon;
+    /// /etc/aegis is in the systemd unit's ReadWritePaths).
+    pub path: String,
+    /// Command (argv, no shell) run after the file changes.
+    pub reload_command: Vec<String>,
+    /// Minimum seconds between nginx reloads.
+    pub min_reload_interval_secs: u64,
+}
+
+impl Default for NginxBlocklistConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: "/etc/aegis/nginx-blocklist.conf".into(),
+            // systemctl works under the unit's ProtectSystem=strict sandbox
+            // (`nginx -s reload` may fail opening its log read-only).
+            reload_command: vec!["systemctl".into(), "reload".into(), "nginx".into()],
+            min_reload_interval_secs: 30,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResponseConfig {
@@ -998,6 +1026,11 @@ pub struct ResponseConfig {
     /// sites are not behind Cloudflare can set it to `[]`.
     #[serde(default = "default_inbound_never_block")]
     pub inbound_never_block: Vec<String>,
+    /// v4: application-layer mirror of the block list as an nginx `geo` map,
+    /// for sites behind a CDN/reverse proxy where kernel blocks of the real
+    /// visitor IP cannot take effect. Off by default.
+    #[serde(default)]
+    pub nginx_blocklist: NginxBlocklistConfig,
     /// v4 (WP-A): PTR domain suffixes of search-engine crawlers that are
     /// exempt from inbound auto-blocks after reverse + forward DNS
     /// verification.
@@ -1150,6 +1183,7 @@ impl Default for ResponseConfig {
             reconcile_interval_minutes: default_reconcile_interval_minutes(),
             desktop_notifications: true,
             inbound_never_block: default_inbound_never_block(),
+            nginx_blocklist: NginxBlocklistConfig::default(),
             verified_crawler_domains: default_verified_crawler_domains(),
             preemptive_feed_block: true,
             preemptive_min_weight: default_preemptive_min_weight(),

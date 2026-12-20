@@ -593,6 +593,16 @@ impl Engine {
         // Don't fire immediately on startup.
         housekeeping_interval.tick().await;
 
+        // v4: mirror the active block list into an nginx geo map for sites
+        // behind a CDN/reverse proxy (kernel blocks can't reach those).
+        if self.config.response.nginx_blocklist.enabled {
+            tasks.push(spawn_nginx_blocklist_sync(
+                &self.config.response.nginx_blocklist,
+                Arc::clone(&self.state),
+                cancel.clone(),
+            ));
+        }
+
         info!("Event processing loop started");
         loop {
             tokio::select! {
@@ -968,6 +978,53 @@ fn threat_fingerprint(threat: &ThreatEvent) -> String {
             .unwrap_or_default(),
         threat.target.as_deref().unwrap_or("")
     )
+}
+
+/// Spawn the periodic (10 s) nginx blocklist sync task. File IO and the
+/// reload command run on the blocking pool.
+fn spawn_nginx_blocklist_sync(
+    cfg: &crate::config::schema::NginxBlocklistConfig,
+    state: Arc<RwLock<AppState>>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    use crate::response::nginx_blocklist::NginxBlocklist;
+    let nb = Arc::new(std::sync::Mutex::new(NginxBlocklist::new(
+        cfg,
+        crate::response::runner::system_runner(),
+    )));
+    info!(path = %cfg.path, "nginx blocklist sync enabled");
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tick.tick() => {
+                    let now = Utc::now();
+                    let ips: std::collections::BTreeSet<std::net::IpAddr> = {
+                        let st = state.read().await;
+                        st.blocked_ips
+                            .values()
+                            .filter(|e| e.expires_at.is_none_or(|x| x > now))
+                            .map(|e| e.ip)
+                            .collect()
+                    };
+                    let nb = Arc::clone(&nb);
+                    let res = tokio::task::spawn_blocking(move || {
+                        nb.lock()
+                            .map_err(|_| anyhow::anyhow!("nginx blocklist lock poisoned"))?
+                            .sync(&ips, Instant::now())
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => warn!(error = %e, "nginx blocklist sync failed"),
+                        Err(e) => warn!(error = %e, "nginx blocklist sync task panicked"),
+                    }
+                }
+            }
+        }
+    })
 }
 
 #[cfg(test)]

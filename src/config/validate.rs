@@ -464,6 +464,21 @@ fn validate_response(config: &AegisConfig, result: &mut ValidationResult) {
         ));
     }
 
+    let nb = &config.response.nginx_blocklist;
+    if nb.enabled {
+        if !std::path::Path::new(&nb.path).is_absolute() {
+            result.errors.push(format!(
+                "[response.nginx_blocklist] path must be absolute: '{}'",
+                nb.path
+            ));
+        }
+        if nb.reload_command.is_empty() || nb.reload_command[0].trim().is_empty() {
+            result
+                .errors
+                .push("[response.nginx_blocklist] reload_command must not be empty".to_string());
+        }
+    }
+
     if Scheduler::parse_duration(&config.response.default_block_duration).is_err() {
         result.errors.push(format!(
             "[response] Invalid default_block_duration: '{}'",

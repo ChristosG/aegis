@@ -458,6 +458,21 @@ tor_exit = "log"
 hidden_process = "alert"
 honeypot_connection = "block"
 
+# v4 — application-layer blocklist for sites behind a CDN / reverse proxy.
+# With Cloudflare (or any proxy) + nginx `real_ip_header`, nginx logs the real
+# attacker IP but packets arrive from the proxy edge, so a kernel block of the
+# attacker does nothing for those sites. When enabled, Aegis mirrors every
+# active block into an nginx `geo` map and reloads nginx when it changes.
+# One-time nginx setup:
+#   http { ... include /etc/aegis/nginx-blocklist.conf; ... }
+#   server { ... if ($aegis_blocked) { return 444; } ... }   # each proxied vhost
+# `geo` keys on $remote_addr, which realip has already rewritten to the visitor.
+[response.nginx_blocklist]
+enabled = false
+path = "/etc/aegis/nginx-blocklist.conf"
+reload_command = ["systemctl", "reload", "nginx"]
+min_reload_interval_secs = 30
+
 [response.geoip]
 enabled = false
 # Path to MaxMind GeoLite2-Country.mmdb (download from maxmind.com, free license key required)
