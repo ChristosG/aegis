@@ -1,5 +1,37 @@
 # Changelog
 
+## [4.1.0] - 2026-12-20
+
+### Added
+- **Cloudflare edge blocking** (`[cloudflare]`, opt-in). Aegis keeps one IP List per Cloudflare account
+  equal to its active block list, and one WAF custom rule (`ip.src in $aegis_blocklist`) per zone, so
+  blocked attackers are stopped at Cloudflare's edge before they reach the host. Sites behind a Cloudflare
+  proxy or Tunnel get a third enforcement layer on top of the kernel firewall and the nginx blocklist.
+  - Several accounts, each in its own `[[cloudflare.accounts]]` block with its own `token_file`. Aegis never
+    uses or changes the tokens of other tools, and a failing account is logged and skipped while the others
+    keep syncing.
+  - Only changes are sent: new IPs are appended and removed ones deleted by item id. A check with no change
+    makes no API call, and the list is fully re-read every 6 hours.
+  - Never pushed: whitelisted IPs, the safety pin (Cloudflare's own ranges included), private addresses and
+    expired blocks. Permanent and newest blocks come first, capped at `max_items` (default 9000; the Free
+    plan allows 10,000 items).
+  - The zone rule is created, or appended next to existing rules. A rule paused in the dashboard stays paused.
+  - `aegis cloudflare check` is a read-only health check that names any missing token permission.
+    `aegis cloudflare sync [--dry-run]` pushes the list now.
+- **nginx config audit** (`[nginx_audit]`). It is on by default when `/etc/nginx/nginx.conf` exists. It flags
+  sites that Aegis cannot see or protect:
+  - vhosts that don't restore the real visitor IP (while the other sites do);
+  - vhosts that skip the Aegis blocklist;
+  - vhosts that log to a file Aegis doesn't read, or in a format it can't parse.
+
+  It runs inside the daemon at startup, hourly, and within about a minute of any nginx config change. It
+  alerts when new issues appear, reminds every 24h, and sends one "resolved" event. It never blocks. The
+  results are also shown by `aegis check`.
+
+### Changed
+- The web module exposes its access-log line check (`is_parseable_access_line`) for the audit. Its parsing
+  is unchanged.
+
 ## [4.0.2] - 2026-12-20
 
 ### Fixed
