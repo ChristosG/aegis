@@ -479,3 +479,47 @@ mod tests {
         assert!(!live.load(Ordering::SeqCst));
     }
 }
+
+/// Replay harness for real journald data. Ignored by default; run with
+/// `AEGIS_REPLAY_JOURNAL=/path/to/ssh.jsonl cargo test replay_real_journal -- --ignored --nocapture`
+/// where the file comes from
+/// `journalctl _COMM=sshd + _COMM=sshd-session --since -30d -o json`.
+#[cfg(test)]
+mod replay {
+    use super::parse_journal_json;
+    use crate::modules::auth::analyzer::{AnalyzerConfig, AuthAnalyzer};
+    use std::collections::BTreeMap;
+
+    #[test]
+    #[ignore]
+    fn replay_real_journal() {
+        let Ok(path) = std::env::var("AEGIS_REPLAY_JOURNAL") else {
+            return;
+        };
+        let text = std::fs::read_to_string(path).expect("read replay file");
+        let mut analyzer = AuthAnalyzer::new(AnalyzerConfig {
+            threshold: 5,
+            window: chrono::Duration::seconds(300),
+            alert_root_login: true,
+            alert_new_ip: true,
+        });
+        let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
+        let mut parsed = 0usize;
+        for line in text.lines() {
+            let Some(entry) = parse_journal_json(line) else {
+                continue;
+            };
+            parsed += 1;
+            for ev in analyzer.ingest(&entry.record) {
+                let ip = ev.source_ip.map(|i| i.to_string()).unwrap_or_default();
+                println!(
+                    "{} {:?} {} {}",
+                    entry.record.ts, ev.severity, ev.threat_type, ip
+                );
+                *by_type.entry(ev.threat_type.to_string()).or_default() += 1;
+            }
+        }
+        println!("parsed={parsed} events={by_type:?}");
+        println!("trust candidates={:?}", analyzer.take_trust_candidates());
+    }
+}
