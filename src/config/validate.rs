@@ -338,7 +338,7 @@ fn validate_response(config: &AegisConfig, result: &mut ValidationResult) {
     if !config.response.enabled {
         return;
     }
-    let valid_backends = ["iptables", "nftables", "ufw"];
+    let valid_backends = ["auto", "nftset", "iptables", "nftables", "ufw"];
     if !valid_backends.contains(&config.response.firewall_backend.as_str()) {
         result.errors.push(format!(
             "[response] Invalid firewall_backend: '{}'. Valid: {}",
@@ -631,6 +631,33 @@ mod tests {
         config.response.firewall_backend = "pf".to_string();
         let result = validate_config(&config);
         assert!(result.errors.iter().any(|e| e.contains("firewall_backend")));
+    }
+
+    #[test]
+    fn test_v4_firewall_backends_are_valid() {
+        for backend in ["auto", "nftset", "iptables", "nftables", "ufw"] {
+            let mut config = AegisConfig::default();
+            config.response.firewall_backend = backend.to_string();
+            let result = validate_config(&config);
+            assert!(
+                !result.errors.iter().any(|e| e.contains("firewall_backend")),
+                "{backend} rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_shipped_config_parses_with_v4_response_keys() {
+        let config: AegisConfig = toml::from_str(include_str!("../../aegis.toml")).unwrap();
+        assert_eq!(config.response.firewall_backend, "auto");
+        assert!(config.response.preemptive_feed_block);
+        assert_eq!(config.response.preemptive_min_weight, 90);
+        assert_eq!(config.response.port_scan_distinct_ports, 15);
+        assert!(config
+            .response
+            .inbound_never_block
+            .iter()
+            .any(|c| c == "2606:4700::/32"));
     }
 
     #[test]

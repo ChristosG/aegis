@@ -53,23 +53,29 @@ fi
 
 # --- 2. Remove firewall rules ---
 
-# iptables: remove AEGIS_BLOCK chain
-if command -v iptables &>/dev/null; then
-    if iptables -L AEGIS_BLOCK -n &>/dev/null 2>&1; then
-        # Remove jump rule from INPUT
-        while iptables -D INPUT -j AEGIS_BLOCK 2>/dev/null; do true; done
-        # Flush and delete chain
-        iptables -F AEGIS_BLOCK 2>/dev/null || true
-        iptables -X AEGIS_BLOCK 2>/dev/null || true
-        info "Removed iptables AEGIS_BLOCK chain"
+# iptables/ip6tables: remove AEGIS_BLOCK chain (INPUT + DOCKER-USER jumps)
+for ipt in iptables ip6tables; do
+    if command -v "$ipt" &>/dev/null; then
+        if "$ipt" -L AEGIS_BLOCK -n &>/dev/null 2>&1; then
+            while "$ipt" -D INPUT -j AEGIS_BLOCK 2>/dev/null; do true; done
+            while "$ipt" -D DOCKER-USER -j AEGIS_BLOCK 2>/dev/null; do true; done
+            # Flush and delete chain
+            "$ipt" -F AEGIS_BLOCK 2>/dev/null || true
+            "$ipt" -X AEGIS_BLOCK 2>/dev/null || true
+            info "Removed $ipt AEGIS_BLOCK chain"
+        fi
     fi
-fi
+done
 
 # nftables: remove aegis table
 if command -v nft &>/dev/null; then
     if nft list table inet aegis &>/dev/null 2>&1; then
         nft delete table inet aegis 2>/dev/null || true
         info "Removed nftables inet aegis table"
+    fi
+    if nft list table inet aegis_hd &>/dev/null 2>&1; then
+        nft delete table inet aegis_hd 2>/dev/null || true
+        info "Removed nftables inet aegis_hd table"
     fi
 fi
 
