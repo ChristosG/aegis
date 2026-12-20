@@ -65,6 +65,13 @@ const MIGRATIONS_TO_V4: &[Migration] = &[
                  the reputation engine now blocks repeat probers",
     },
     Migration {
+        path: &["response", "overrides", "syn_flood"],
+        legacy: "block",
+        new: "alert",
+        reason: "flood sources are half-open connections and trivially spoofed; \
+                 blocking them lets an attacker choose who gets blocked",
+    },
+    Migration {
         path: &["response", "overrides", "port_scan"],
         legacy: "block",
         new: "alert",
@@ -676,6 +683,10 @@ mod tests {
         assert_eq!(ov["c2_beacon"], "alert");
         assert_eq!(ov["scanner_probe"], "alert");
         assert_eq!(ov["port_scan"], "alert");
+        assert_eq!(ov["syn_flood"], "alert");
+        assert_eq!(ov["ssh_invalid_user"], "log");
+        assert_eq!(ov["ssh_failed_auth"], "log");
+        assert_eq!(ov["brute_force"], "block");
         assert_eq!(ov["suspicious_binary"], "kill");
         assert_eq!(ov["hidden_process"], "alert");
         assert_eq!(ov["crypto_miner"], "kill");
@@ -689,6 +700,7 @@ mod tests {
             "response.overrides.c2_beacon",
             "response.overrides.scanner_probe",
             "response.overrides.port_scan",
+            "response.overrides.syn_flood",
             "response.firewall_backend",
             "general.config_version",
         ] {
@@ -715,8 +727,30 @@ mod tests {
                 .kind,
             ChangeKind::Added
         );
-        assert!(change(&o, "general.scan_intervals").is_some());
-        assert!(change(&o, "abuseipdb").is_some());
+        for key in [
+            "general.scan_intervals",
+            "abuseipdb",
+            "reputation",
+            "response.nginx_blocklist",
+            "response.overrides.ssh_invalid_user",
+            "response.overrides.ssh_failed_auth",
+        ] {
+            assert_eq!(
+                change(&o, key).map(|c| &c.kind),
+                Some(&ChangeKind::Added),
+                "{key}"
+            );
+        }
+        // The merged sections deserialize to the shipped values.
+        let shipped: AegisConfig = toml::from_str(&generate_default_toml()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&cfg.reputation).unwrap(),
+            serde_json::to_value(&shipped.reputation).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&cfg.response.nginx_blocklist).unwrap(),
+            serde_json::to_value(&shipped.response.nginx_blocklist).unwrap()
+        );
     }
 
     #[test]
@@ -879,6 +913,7 @@ mod tests {
         let s = r.summary();
         assert!(s.starts_with("Config upgrade summary: config_version 0 -> 4"));
         assert!(s.contains("c2_beacon alert"), "{s}");
+        assert!(s.contains("syn_flood alert"), "{s}");
         assert!(s.contains("firewall_backend auto"), "{s}");
         assert!(!dir.path().join("aegis.toml.upgrade-tmp").exists());
 
