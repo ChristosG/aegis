@@ -1403,3 +1403,44 @@ mod kernel_dump {
         );
     }
 }
+
+/// Parsers run against JSON captured from a real kernel (Linux 6.8,
+/// nftables 1.0.2) after loading the generated ruleset in a throwaway
+/// network namespace and port-scanning it from a second container.
+#[cfg(test)]
+mod real_kernel_fixtures {
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/nft")
+            .join(name);
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn real_probe_set_yields_port_scan_source() {
+        let elems = parse_set_elements(&fixture("probe4.json")).unwrap();
+        assert!(elems.len() >= 26, "got {} elems", elems.len());
+        let hits = port_scan_sources(&elems, 15);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "172.17.0.3".parse::<IpAddr>().unwrap());
+        assert!(hits[0].1.len() >= 26);
+    }
+
+    #[test]
+    fn real_block_sets_parse_with_and_without_timeout() {
+        let v4 = blocked_addrs(&parse_set_elements(&fixture("block4.json")).unwrap());
+        assert_eq!(v4, vec!["203.0.113.7".parse::<IpAddr>().unwrap()]);
+        let v6 = blocked_addrs(&parse_set_elements(&fixture("block6.json")).unwrap());
+        assert_eq!(v6, vec!["2001:db8::7".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn real_table_counts() {
+        let counts = parse_table_set_counts(&fixture("table.json")).unwrap();
+        assert_eq!(counts.get("block4"), Some(&1));
+        assert_eq!(counts.get("block6"), Some(&1));
+        assert!(counts.get("probe4").copied().unwrap_or(0) >= 26);
+    }
+}

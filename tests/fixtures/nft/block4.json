@@ -1,0 +1,1 @@
+{"nftables": [{"metainfo": {"version": "1.0.2", "release_name": "Lester Gooch", "json_schema_version": 1}}, {"set": {"family": "inet", "name": "block4", "table": "aegis_hd", "type": "ipv4_addr", "handle": 3, "flags": ["timeout"], "elem": [{"elem": {"val": "203.0.113.7", "timeout": 3600, "expires": 3599}}]}}]}
