@@ -46,8 +46,13 @@ impl CertModule {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
+        // rustls 0.23.49 deprecates `builder()` in favour of
+        // `builder_with_provider()`; keep the process-default provider
+        // (unchanged behaviour) until a provider is chosen explicitly.
+        #[allow(deprecated)]
+        let builder = rustls::ClientConfig::builder();
         let config = Arc::new(
-            rustls::ClientConfig::builder()
+            builder
                 .with_root_certificates(root_store)
                 .with_no_client_auth(),
         );
