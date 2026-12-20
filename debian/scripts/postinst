@@ -52,6 +52,25 @@ if [ -n "$2" ]; then
         fi
     fi
 
+    # A hand-installed unit in /etc shadows the packaged one, so its
+    # changes (4.3: CAP_SETUID for desktop alerts) never arrive. Say so.
+    LOCAL_UNIT=/etc/systemd/system/aegis.service
+    if [ -f "$LOCAL_UNIT" ] && ! grep -q 'CAP_SETUID' "$LOCAL_UNIT" \
+        && ! grep -rqs 'CAP_SETUID' /etc/systemd/system/aegis.service.d/; then
+        echo "  NOTE: $LOCAL_UNIT overrides the packaged unit and lacks CAP_SETUID,"
+        echo "  so desktop alerts cannot reach your session. Either remove it to use"
+        echo "  /lib/systemd/system/aegis.service, or add CAP_SETUID CAP_SETGID to its"
+        echo "  AmbientCapabilities, then: sudo systemctl daemon-reload && sudo systemctl restart aegis"
+    fi
+
+    # Smart file integrity (4.3) is on for fresh installs; upgrades keep
+    # their setting. Point the way once.
+    if grep -A3 '^\[file_integrity\]' "$CONFIG" 2>/dev/null | grep -q '^enabled = false'; then
+        echo "  New in 4.3: smart file integrity (silent on apt upgrades, alerts on"
+        echo "  replaced binaries, new SSH keys, sudoers/cron/service changes)."
+        echo "  Turn it on: sudo aegis fi --on && sudo systemctl restart aegis"
+    fi
+
     # Restore the service state recorded by preinst. Without a record, fall
     # back to: restart if enabled.
     was_enabled=""

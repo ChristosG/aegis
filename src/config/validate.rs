@@ -421,6 +421,22 @@ fn validate_file_integrity(config: &AegisConfig, result: &mut ValidationResult) 
     if !config.file_integrity.enabled {
         return;
     }
+    let mode = config.file_integrity.mode.as_str();
+    if !matches!(mode, "smart" | "classic") {
+        result.errors.push(format!(
+            "[file_integrity] mode = '{mode}' is not valid; use \"smart\" or \"classic\""
+        ));
+    }
+    if mode == "smart" {
+        for p in &config.file_integrity.extra_paths {
+            if !resolve_path(p).exists() {
+                result
+                    .warnings
+                    .push(format!("[file_integrity] extra_path '{p}' does not exist"));
+            }
+        }
+        return;
+    }
     for wp in &config.file_integrity.watch_paths {
         let path = resolve_path(wp);
         if !path.exists() {

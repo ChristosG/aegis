@@ -150,6 +150,8 @@ var THREAT_EXPLANATIONS = {
     'connection_rate_exceeded': 'An IP exceeded the configured connection rate limit. May indicate scanning, brute-force, or DDoS activity.',
     'cert_expiring_soon': 'A monitored TLS certificate is approaching its expiry date and needs renewal.',
     'nginx_config_issue': 'The nginx config audit found a site Aegis cannot protect: it does not restore the real visitor IP behind the proxy, does not enforce the Aegis blocklist, or logs where Aegis does not read. The details list each site and the fix (also shown by `aegis check`).',
+    'package_file_tampered': 'A file installed by a package no longer matches the checksum the package manager recorded: something other than apt replaced it, for example a trojaned binary or PAM module. Compare it with: dpkg -V <package>. Reinstall the package if you did not change it.',
+    'persistence_change': 'Something changed that attackers use to keep access to a machine: sudoers, SSH keys or config, cron jobs, systemd services, ld.so.preload or user accounts. If you or a package install did not make this change, investigate.',
     'integration_failure': 'An outside service Aegis relies on stopped working, for example the Cloudflare API token expired, was revoked or lost a permission. Edge blocking is paused until it is fixed; run sudo aegis cloudflare check.',
     'kernel_module_loaded': 'A kernel module was loaded. Rootkits often use kernel modules to hide their presence.',
     'new_outbound_destination': 'A process on this machine connected to an IP/port it hasn\'t contacted before. Check the process name in the details — common programs like browsers or package managers are usually harmless. Unknown processes reaching out could indicate malware.'

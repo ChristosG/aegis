@@ -331,8 +331,8 @@ impl Engine {
                 Err(e) => (false, false, format!("unblock failed: {e}")),
             },
             ControlOp::NotifyTest => {
-                let delivered = tokio::task::spawn_blocking(|| {
-                    crate::response::notify::send(
+                let d = tokio::task::spawn_blocking(|| {
+                    crate::response::notify::deliver(
                         "Aegis: test notification",
                         "Desktop alerts from the Aegis daemon reach this session.",
                         "normal",
@@ -340,9 +340,16 @@ impl Engine {
                     )
                 })
                 .await
-                .unwrap_or(false);
-                if delivered {
-                    (true, true, "test notification sent to your desktop".into())
+                .unwrap_or_default();
+                if d.delivered > 0 {
+                    let mut msg = format!(
+                        "test notification sent to {} desktop session(s)",
+                        d.delivered
+                    );
+                    if !d.problems.is_empty() {
+                        msg.push_str(&format!("; not to: {}", d.explain()));
+                    }
+                    (true, true, msg)
                 } else if !self.config.response.desktop_notifications {
                     (
                         false,
@@ -350,13 +357,7 @@ impl Engine {
                         "desktop_notifications is off in [response]".into(),
                     )
                 } else {
-                    (
-                        false,
-                        false,
-                        "no desktop session received it (none logged in, or notify-send missing: \
-                         apt install libnotify-bin)"
-                            .into(),
-                    )
+                    (false, false, format!("not delivered: {}", d.explain()))
                 }
             }
         };
@@ -571,6 +572,11 @@ impl Engine {
     ///
     /// Blocks until the `cancel` token is triggered (e.g. via SIGINT/SIGTERM).
     pub async fn run_daemon(&self, cancel: CancellationToken) -> Result<()> {
+        if self.config.response.desktop_notifications {
+            if let Some(hint) = crate::response::notify::missing_setuid_hint() {
+                warn!("Desktop notifications will not arrive: {hint}");
+            }
+        }
         output::print_banner();
         info!("Starting daemon mode");
 
@@ -965,13 +971,14 @@ impl Engine {
         }
 
         // v4.2: health problems (failing integration, unprotected nginx site)
-        // need a human: pop them on the desktop. Off the async runtime.
+        // and v4.3 serious integrity findings need a human: pop them on the
+        // desktop. Off the async runtime.
         if self.config.response.desktop_notifications
-            && crate::response::notify::is_health_event(&threat)
+            && crate::response::notify::needs_attention(&threat)
         {
             let ev = threat.clone();
             tokio::task::spawn_blocking(move || {
-                crate::response::notify::notify_health(&ev);
+                crate::response::notify::notify_attention(&ev);
             });
         }
 
@@ -1302,6 +1309,8 @@ mod tests {
         config.general.data_dir = tmp.path().to_string_lossy().to_string();
         // Hermetic: never audit the build host's /etc/nginx.
         config.nginx_audit.enabled = false;
+        // Nor hash its system files / write a baseline into ~/.aegis.
+        config.file_integrity.enabled = false;
         (config, tmp)
     }
 

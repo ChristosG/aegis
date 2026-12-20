@@ -1966,6 +1966,8 @@ fn threat_type_to_config_key(tt: &ThreatType) -> String {
         ThreatType::SshFailedAuth => "ssh_failed_auth".into(),
         ThreatType::NginxConfigIssue => "nginx_config_issue".into(),
         ThreatType::IntegrationFailure => "integration_failure".into(),
+        ThreatType::PackageFileTampered => "package_file_tampered".into(),
+        ThreatType::PersistenceChange => "persistence_change".into(),
     }
 }
 
@@ -2049,7 +2051,12 @@ mod tests {
             ThreatSeverity::Medium,
             ThreatSeverity::Critical,
         ] {
-            for tt in [ThreatType::NginxConfigIssue, ThreatType::IntegrationFailure] {
+            for tt in [
+                ThreatType::NginxConfigIssue,
+                ThreatType::IntegrationFailure,
+                ThreatType::PackageFileTampered,
+                ThreatType::PersistenceChange,
+            ] {
                 let ev = ThreatEvent::new(tt, "health", "x").with_severity(sev);
                 assert_eq!(engine.determine_action(&ev), ResponseAction::Alert);
                 engine.respond(&ev, &mut state).await.unwrap();

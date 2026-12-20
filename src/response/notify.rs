@@ -90,38 +90,63 @@ pub fn notify_command(target: Option<&SessionTarget>, args: &[String]) -> Comman
         }
         None => Command::new("notify-send"),
     };
-    cmd.args(args).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.args(args).stdout(Stdio::null()).stderr(Stdio::piped());
     cmd
 }
 
 /// Run one notify-send, bounded to ~2 s (a hung bus must not stall us).
-fn run_bounded(mut cmd: Command) -> bool {
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::debug!(error = %e, "notify-send not available; skipping desktop notification");
-            return false;
-        }
-    };
+/// Err carries why, with the tool's own error message.
+fn run_bounded(mut cmd: Command) -> Result<(), String> {
+    use std::io::Read;
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot run {program}: {e} (apt install libnotify-bin util-linux)"))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let mut err = String::new();
+                if let Some(mut e) = child.stderr.take() {
+                    let _ = e.read_to_string(&mut err);
+                }
+                let err: String = err.trim().chars().take(200).collect();
+                return Err(format!(
+                    "{program} failed ({status}){}",
+                    if err.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {err}")
+                    }
+                ));
+            }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    tracing::debug!("notify-send timed out; killed child");
-                    return false;
+                    return Err("timed out after 2s (desktop session bus not answering)".into());
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(e) => {
-                tracing::debug!(error = %e, "notify-send wait failed");
-                return false;
-            }
+            Err(e) => return Err(format!("wait failed: {e}")),
         }
     }
+}
+
+/// Root needs CAP_SETUID to switch into a user's session (setpriv).
+/// systemd 255 drops it from a sandboxed root service unless it is listed
+/// in AmbientCapabilities.
+pub fn missing_setuid_hint() -> Option<&'static str> {
+    (crate::util::privileges::check_root()
+        && !crate::util::privileges::has_capability("CAP_SETUID"))
+    .then_some(
+        "the aegis service lacks CAP_SETUID, so it cannot switch into your desktop session: \
+         add `AmbientCapabilities=CAP_SETUID CAP_SETGID` to the aegis unit \
+         (shipped in aegis >= 4.3; see README, Desktop notifications)",
+    )
 }
 
 /// Groups whose members count as administrators.
@@ -157,12 +182,46 @@ pub fn set_recipients(users: Vec<String>) {
     let _ = RECIPIENTS.set(users);
 }
 
-/// Deliver a notification to the administrators' desktop sessions (as
-/// root) or to our own session (as a normal user). True if at least one
-/// was delivered.
+/// The outcome of one notification: how many sessions got it, and why the
+/// others did not.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Delivery {
+    pub delivered: usize,
+    pub problems: Vec<String>,
+}
+
+impl Delivery {
+    /// One line for a person: why nothing arrived.
+    pub fn explain(&self) -> String {
+        if self.problems.is_empty() {
+            "no desktop session is logged in (no /run/user/<uid>/bus)".into()
+        } else {
+            self.problems.join("; ")
+        }
+    }
+}
+
+/// Deliver a notification and say why it failed. Returns true if at least
+/// one session got it; failures are logged (at most every 10 minutes).
 pub fn send(summary: &str, body: &str, urgency: &str, category: &str) -> bool {
+    let d = deliver(summary, body, urgency, category);
+    if d.delivered == 0 && !cfg!(test) {
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(600)) {
+            *last = Some(std::time::Instant::now());
+            tracing::warn!(reason = %d.explain(), "desktop notification not delivered");
+        }
+    }
+    d.delivered > 0
+}
+
+/// Deliver a notification to the administrators' desktop sessions (as
+/// root) or to our own session (as a normal user).
+pub fn deliver(summary: &str, body: &str, urgency: &str, category: &str) -> Delivery {
+    let mut out = Delivery::default();
     if cfg!(test) {
-        return false; // never pop real notifications from `cargo test`
+        return out; // never pop real notifications from `cargo test`
     }
     let args = vec![
         "--app-name=aegis".to_string(),
@@ -173,23 +232,37 @@ pub fn send(summary: &str, body: &str, urgency: &str, category: &str) -> bool {
         body.to_string(),
     ];
     if !crate::util::privileges::check_root() {
-        return run_bounded(notify_command(None, &args));
+        match run_bounded(notify_command(None, &args)) {
+            Ok(()) => out.delivered += 1,
+            Err(e) => out.problems.push(e),
+        }
+        return out;
     }
     let allowed = RECIPIENTS.get().map(Vec::as_slice).unwrap_or(&[]);
     let groups = admin_groups();
-    let mut any = false;
     for t in session_targets(Path::new(RUN_USER)) {
         let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(t.uid))
             .ok()
             .flatten();
         let Some(user) = user else { continue };
         if !may_receive(&user.name, user.gid.as_raw(), allowed, &groups) {
-            tracing::debug!(user = %user.name, "not an alert recipient; skipping");
+            out.problems.push(format!(
+                "{}: not an administrator (sudo/admin/wheel) or not in desktop_notify_users",
+                user.name
+            ));
             continue;
         }
-        any |= run_bounded(notify_command(Some(&t), &args));
+        match run_bounded(notify_command(Some(&t), &args)) {
+            Ok(()) => out.delivered += 1,
+            Err(e) => out.problems.push(format!("{}: {e}", user.name)),
+        }
     }
-    any
+    if out.delivered == 0 {
+        if let Some(hint) = missing_setuid_hint() {
+            out.problems.push(hint.into());
+        }
+    }
+    out
 }
 
 /// Best-effort notification for a response action. Kills always notify;
@@ -225,6 +298,42 @@ pub fn is_health_event(event: &ThreatEvent) -> bool {
     matches!(
         event.threat_type,
         ThreatType::IntegrationFailure | ThreatType::NginxConfigIssue
+    )
+}
+
+/// v4.3: a file integrity finding serious enough to interrupt someone
+/// (a replaced binary, a new SSH key, a uid-0 account, ...).
+pub fn is_integrity_alert(event: &ThreatEvent) -> bool {
+    matches!(
+        event.threat_type,
+        ThreatType::PackageFileTampered | ThreatType::PersistenceChange
+    ) && event.severity >= ThreatSeverity::High
+}
+
+/// Events that need a human: health problems and serious integrity findings.
+pub fn needs_attention(event: &ThreatEvent) -> bool {
+    is_health_event(event) || is_integrity_alert(event)
+}
+
+pub fn notify_attention(event: &ThreatEvent) -> bool {
+    if is_health_event(event) {
+        return notify_health(event);
+    }
+    if !is_integrity_alert(event) {
+        return false;
+    }
+    let urgency = if event.severity == ThreatSeverity::Critical {
+        "critical"
+    } else {
+        "normal"
+    };
+    let mut body: String = event.description.chars().take(400).collect();
+    body.push_str("\nNot you or apt? Investigate: sudo aegis integrity");
+    send(
+        &format!("Aegis: {} ({})", event.threat_type, event.severity),
+        &body,
+        urgency,
+        &event.threat_type.to_string(),
     )
 }
 

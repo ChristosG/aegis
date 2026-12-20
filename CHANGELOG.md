@@ -1,5 +1,38 @@
 # Changelog
 
+## [4.3.0] - 2026-12-21
+
+### Added
+- **Smart file integrity** (`[file_integrity] mode = "smart"`, the new default; on for fresh installs).
+  Each minute it checks the metadata of ~5k paths (about 20 ms): sudoers, SSH config and keys, cron,
+  systemd units, `ld.so.preload`, PAM, login scripts, accounts, and the system binaries. Only changed files
+  are hashed.
+  - Changed content is judged against dpkg's records (md5sums, conffiles, diversions, merged `/usr`).
+    A package update is silent. A file that differs from its package is a Critical
+    `package_file_tampered`. A match while dpkg never ran (a possibly forged database) is High.
+  - Account files are diffed by meaning: new uid-0 accounts, empty passwords, system accounts gaining a
+    password or login shell, users added to privileged groups (`sudo`, `docker`, ...).
+  - Other findings: setuid/world-writable/ownership changes, new SSH keys (comment and fingerprint, never
+    the key), PATH hijacks in `/usr/local/bin`.
+  - Scans wait while dpkg runs. Changes during a package run are lowered to Low. snapd units are ignored.
+  - The first run audits what is already there.
+  - New threat types `package_file_tampered` and `persistence_change`, alert only. High and Critical ones
+    pop up on the desktop.
+- `aegis integrity`: the full check on demand, read-only.
+- `aegis notify-test` reports why a notification did not arrive (the tool's error, not a guess). The daemon
+  warns at start when it cannot reach desktop sessions.
+
+### Changed
+- `aegis.service`: `AmbientCapabilities` adds `CAP_SETUID CAP_SETGID`. systemd 255 drops `CAP_SETUID` from
+  a sandboxed root service unless it is ambient, which silently broke desktop notifications (`setpriv`
+  could not switch to the user). If you keep your own copy in `/etc/systemd/system/aegis.service`, add the
+  two capabilities there.
+- `aegis fi --on` no longer builds a classic baseline in smart mode, and always tells you to restart.
+- `aegis init` phase 4 leaves the smart baseline to the daemon.
+- Upgrading adds the `mode`, `verify_packages` and `extra_paths` keys. An existing `enabled = false` is
+  kept: turn it on with `sudo aegis fi --on && sudo systemctl restart aegis`. If you had classic file
+  integrity enabled, you now get smart mode; set `mode = "classic"` to keep the old behaviour.
+
 ## [4.2.0] - 2026-12-20
 
 ### Added
