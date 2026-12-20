@@ -1,5 +1,16 @@
 # Changelog
 
+## [4.0.2] - 2026-12-20
+
+### Fixed
+- **Upgrading from <= 4.0.0 still left the service stopped.** 4.0.1 detected the old `prerm`'s stop from
+  systemd's `InactiveEnterTimestamp`, but that `prerm` also runs `systemctl disable`, which reloads systemd
+  and unloads the stopped unit, wiping its timestamps. `preinst` now reads the evidence that survives:
+  systemd's "unit stopped" journal entry (`MESSAGE_ID=9d1aaa27d60140bd96365438aad20286`) within the last
+  5 minutes, falling back to the daemon's own shutdown save of `/root/.aegis/block_list.json`. Verified on a
+  real systemd/journald; the package rehearsal now models the unload and reproduces the 4.0.1 failure.
+  Upgrades from 4.0.1 on were never affected (their `prerm` leaves the service alone).
+
 ## [4.0.1] - 2026-12-20
 
 ### Fixed
