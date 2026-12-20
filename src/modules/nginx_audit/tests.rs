@@ -372,6 +372,37 @@ fn listed_custom_log_without_data_is_judged_by_its_format() {
     assert!(r.issues[0].message.contains("sample line"));
 }
 
+/// tina after the fix: token-masking map + combined-compatible format.
+const TINA_FIXED_SITE: &str = r#"map $request_uri $tina_log_uri {
+    default                                            $request_uri;
+    "~^(?<tina_pre>.*[?&]t=)[^&]*(?<tina_post>.*)$"    "${tina_pre}REDACTED${tina_post}";
+}
+log_format tina_notoken '$remote_addr - $remote_user [$time_local] "$request_method $tina_log_uri $server_protocol" '
+                        '$status $body_bytes_sent "-" "$http_user_agent"';
+
+server {
+    server_name tina.example;
+    access_log {ROOT}/log/tina.access.log tina_notoken;
+    include snippets/cloudflare-origin-allow.conf;
+    location / { proxy_pass http://127.0.0.1:4300; }
+}
+"#;
+
+#[test]
+fn fixed_format_is_trusted_while_old_lines_age_out() {
+    let fx = healthy();
+    fx.site("tina.example.conf", TINA_FIXED_SITE);
+    // The file still holds 60 lines written in the OLD format.
+    let old: String = (0..60)
+        .map(|i| format!("203.0.113.9 - [20/Dec/2026:10:00:{:02} +0000] \"GET /x HTTP/2.0\" 200 5 \"curl/8\"\n", i % 60))
+        .collect();
+    fs::write(fx.log("tina.access.log"), old).unwrap();
+    let mut s = fx.settings();
+    s.monitored_logs.push(fx.log("tina.access.log"));
+    let r = audit(&fx.conf(), &s);
+    assert!(r.issues.is_empty(), "{:#?}", r.issues);
+}
+
 #[test]
 fn listed_parseable_custom_format_is_fine() {
     let fx = healthy();

@@ -486,16 +486,19 @@ fn audit_http(
             .map(|s| s.label())
             .collect::<Vec<_>>()
             .join(", ");
+        // The format definition decides: lines already in the file may
+        // predate a fix and only age out at the next rotation. The real tail
+        // is consulted only when the definition looks wrong, so an
+        // imperfect sample rendering can't cause a false alarm.
+        if format_text_parseable(fmt_text) {
+            continue;
+        }
         let evidence = match tail_parse_ratio(&path) {
             Some((ok, total)) if ok * 2 < total => {
                 format!("{ok}/{total} recent lines of {} parsed", path.display())
             }
             Some(_) => continue,
-            // No readable data yet: judge the format definition itself.
-            None if !format_text_parseable(fmt_text) => {
-                "a sample line rendered from the format does not parse".to_string()
-            }
-            None => continue,
+            None => "a sample line rendered from the format does not parse".to_string(),
         };
         let first = users[0].dir;
         report.issues.push(Issue {
