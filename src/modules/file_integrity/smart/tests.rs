@@ -437,10 +437,60 @@ fn snap_refresh_is_silent_but_fake_snap_units_are_not() {
          Options=ro,bind\nX-SnapdOrigin=mount-control\n",
     )
     .unwrap();
+    let ev = s.scan();
+    let mut sev: Vec<ThreatSeverity> = ev.iter().map(|e| e.severity).collect();
+    sev.sort();
     assert_eq!(
-        s.scan().len(),
-        4,
-        "the real mount-control bind is fine, the fakes are not"
+        sev,
+        vec![
+            ThreatSeverity::Low, // the real mount-control bind: noted, not trusted
+            ThreatSeverity::High,
+            ThreatSeverity::High,
+            ThreatSeverity::High,
+            ThreatSeverity::High,
+        ],
+        "{ev:#?}"
+    );
+}
+
+#[test]
+fn snap_unit_lookalikes_are_judged_like_any_unit() {
+    let d = tempfile::tempdir().unwrap();
+    let w = |name: &str, body: &str| {
+        let p = d.path().join(name);
+        std::fs::write(&p, body).unwrap();
+        snapd_unit(&p)
+    };
+    let img = "[Mount]\nWhat=/var/lib/snapd/snaps/code_286.snap\nWhere=/snap/code/286\n";
+    assert_eq!(w("snap-code-286.mount", img), SnapUnit::Image);
+    // What and Where must agree.
+    assert_eq!(
+        w(
+            "snap-a-1.mount",
+            &img.replace("/snap/code/286", "/snap/other/1")
+        ),
+        SnapUnit::No
+    );
+    // Traversal out of snapd's paths.
+    for exe in [
+        "/usr/bin/snap/../../../tmp/evil",
+        "/usr/lib/snapd/../../../tmp/evil",
+    ] {
+        let body = format!("[Unit]\nX-Snappy=yes\n[Service]\nExecStart={exe}\n");
+        assert_eq!(w("snap.t.service", &body), SnapUnit::No, "{exe}");
+    }
+    // Real lines, then a payload hidden past the read cap.
+    let mut big = String::from("[Unit]\nX-Snappy=yes\n[Service]\nExecStart=/usr/bin/snap run a\n");
+    big.push_str(&"# padding\n".repeat(10_000));
+    big.push_str("ExecStartPost=/tmp/payload\n");
+    assert_eq!(w("snap.big.service", &big), SnapUnit::No);
+    // Parallel installs (name_instance) still match.
+    assert_eq!(
+        w(
+            "snap-x-1.mount",
+            "[Mount]\nWhat=/var/lib/snapd/snaps/uv_dev_7.snap\nWhere=/snap/uv_dev/7\n"
+        ),
+        SnapUnit::Image
     );
 }
 
@@ -606,7 +656,7 @@ fn real_system_smoke() {
     for e in std::fs::read_dir("/etc/systemd/system").unwrap().flatten() {
         let p = e.path();
         if snap_unit_name(&p) && p.is_file() && !p.is_symlink() {
-            if is_snapd_unit(&p) {
+            if snapd_unit(&p) != SnapUnit::No {
                 ok += 1;
             } else {
                 bad.push(p);

@@ -1,5 +1,15 @@
 # Changelog
 
+## [4.3.1] - 2026-12-21
+
+### Security
+- File integrity: snapd units are recognised by strict content only. An image mount must have `What` and
+  `Where` that agree (`/var/lib/snapd/snaps/<name>_<rev>.snap` at `/snap/<name>/<rev>`). A service must
+  only run `/usr/bin/snap`, with no `Environment` of its own. Anything containing `..` is rejected, and so
+  is any file over 64 KiB (it could hide lines past the read limit). A self-declared mount-control bind
+  is reported at Low instead of being trusted. Deletions are only silenced for snap-named mounts and links
+  (revision churn). 4.3.0 accepted `/usr/lib/snapd/../` paths and trusted `X-SnapdOrigin`.
+
 ## [4.3.0] - 2026-12-21
 
 ### Added
