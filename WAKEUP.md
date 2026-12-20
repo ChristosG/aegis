@@ -1,7 +1,9 @@
 # Good morning, Chris: Aegis v4.0.0 "Hyper Defense"
 
-**Branch:** `hyper-defense` → merged into `main`, tagged `v4.0.0`, built by GitHub Actions and
-published to the apt repo (see "Install" below for the exact status at the time of writing).
+**Status: released.** PR #2 merged into `main` and tagged `v4.0.0`. GitHub Actions passed: CI 5/5 jobs, Release 11/11 jobs
+(amd64 + arm64 `.deb` and tarballs). The apt repo at christosg.github.io/aegis serves `aegis` / `aegis-full` **4.0.0-1**.
+I downloaded the published amd64 `.deb`, unpacked it without installing, and ran its binary (`aegis 4.0.0`): it migrates a copy
+of your live config correctly.
 **Design spec:** `docs/specs/2026-12-20-hyper-defense.md` · **Changelog:** `CHANGELOG.md`
 
 ## TL;DR
@@ -49,7 +51,11 @@ published to the apt repo (see "Install" below for the exact status at the time 
 
    I tested this against the real nginx binary on a spare port: syntax check plus a functional 444. It is opt-in because it edits your nginx setup.
 6. *(Optional)* Add `$host` to your nginx `log_format` so alerts show which vhost was hit (Aegis auto-detects it as a trailing field).
-7. *(Optional)* Enable Telegram alerts (`[alerting.telegram]`). All alerting is currently disabled, so you only see desktop notifications.
+7. *(Housekeeping)* `/etc/systemd/system/aegis.service` is a local copy that overrides the packaged unit, so package
+   updates to the unit never apply. It's compatible with v4 today. To track the packaged one instead:
+   `sudo rm /etc/systemd/system/aegis.service && sudo systemctl daemon-reload && sudo systemctl restart aegis`
+   (check first with `diff /etc/systemd/system/aegis.service /lib/systemd/system/aegis.service`).
+8. *(Optional)* Enable Telegram alerts (`[alerting.telegram]`). All alerting is currently disabled, so you only see desktop notifications.
 
 ## Decisions I made (say if you disagree)
 
