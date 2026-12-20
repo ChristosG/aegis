@@ -87,6 +87,16 @@ pub enum ThreatType {
     SuspiciousCommand,
     CisBenchmarkFail,
     ForensicSnapshot,
+    /// v4 WP-C: request for a credential/config file or a cloud metadata
+    /// endpoint (`/.env`, `/.git/config`, `169.254.169.254`, ...).
+    SensitiveFileProbe,
+    /// v4 WP-C: low-confidence web behaviour signal consumed by the reputation
+    /// engine. The concrete signal is in the `signal` detail: `http_444`,
+    /// `http_404_burst` or `http_404_flood`.
+    HttpAnomaly,
+    /// v4 WP-C: synthesized by the reputation engine when an IP's decayed
+    /// score crosses `[reputation] block_threshold`.
+    ReputationBlock,
 }
 
 impl fmt::Display for ThreatType {
@@ -131,6 +141,9 @@ impl fmt::Display for ThreatType {
             ThreatType::SuspiciousCommand => write!(f, "Suspicious Command"),
             ThreatType::CisBenchmarkFail => write!(f, "CIS Benchmark Fail"),
             ThreatType::ForensicSnapshot => write!(f, "Forensic Snapshot"),
+            ThreatType::SensitiveFileProbe => write!(f, "Sensitive File Probe"),
+            ThreatType::HttpAnomaly => write!(f, "HTTP Anomaly"),
+            ThreatType::ReputationBlock => write!(f, "Reputation Block"),
         }
     }
 }
@@ -178,6 +191,9 @@ impl ThreatType {
             ThreatType::SuspiciousCommand => ThreatSeverity::High,
             ThreatType::CisBenchmarkFail => ThreatSeverity::Medium,
             ThreatType::ForensicSnapshot => ThreatSeverity::Info,
+            ThreatType::SensitiveFileProbe => ThreatSeverity::High,
+            ThreatType::HttpAnomaly => ThreatSeverity::Low,
+            ThreatType::ReputationBlock => ThreatSeverity::High,
         }
     }
 
@@ -223,6 +239,9 @@ impl ThreatType {
             "suspicious_command" => Some(ThreatType::SuspiciousCommand),
             "cis_benchmark_fail" => Some(ThreatType::CisBenchmarkFail),
             "forensic_snapshot" => Some(ThreatType::ForensicSnapshot),
+            "sensitive_file_probe" => Some(ThreatType::SensitiveFileProbe),
+            "http_anomaly" => Some(ThreatType::HttpAnomaly),
+            "reputation_block" => Some(ThreatType::ReputationBlock),
             _ => None,
         }
     }
@@ -373,6 +392,35 @@ mod tests {
             Some(ThreatType::SqlInjection)
         );
         assert_eq!(ThreatType::from_config_key("unknown_thing"), None);
+    }
+
+    #[test]
+    fn test_wp_c_threat_types_serde_and_display() {
+        for (tt, key, display, sev) in [
+            (
+                ThreatType::SensitiveFileProbe,
+                "sensitive_file_probe",
+                "Sensitive File Probe",
+                ThreatSeverity::High,
+            ),
+            (
+                ThreatType::HttpAnomaly,
+                "http_anomaly",
+                "HTTP Anomaly",
+                ThreatSeverity::Low,
+            ),
+            (
+                ThreatType::ReputationBlock,
+                "reputation_block",
+                "Reputation Block",
+                ThreatSeverity::High,
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&tt).unwrap(), key);
+            assert_eq!(tt.to_string(), display);
+            assert_eq!(tt.default_severity(), sev);
+            assert_eq!(ThreatType::from_config_key(key), Some(tt));
+        }
     }
 
     #[test]

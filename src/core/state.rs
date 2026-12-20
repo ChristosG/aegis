@@ -233,6 +233,10 @@ pub struct AppState {
     pub daemon_running: bool,
     /// Overall security posture assessment.
     pub posture: SecurityPosture,
+    /// v4 WP-C: per-IP decaying reputation scores. The daemon writes it
+    /// (`Engine::observe_reputation`); the dashboard reads `top_json()`.
+    #[serde(skip)]
+    pub reputation: crate::core::reputation::ReputationEngine,
 }
 
 impl Default for AppState {
@@ -249,6 +253,7 @@ impl Default for AppState {
             modules_run: HashSet::new(),
             daemon_running: false,
             posture: SecurityPosture::Secure,
+            reputation: Default::default(),
         }
     }
 }
@@ -261,6 +266,7 @@ impl AppState {
 
     /// Create a new AppState with the given configuration.
     pub fn with_config(config: AegisConfig) -> Self {
+        let reputation = crate::core::reputation::ReputationEngine::new(config.reputation.clone());
         Self {
             config,
             started_at: Utc::now(),
@@ -273,6 +279,7 @@ impl AppState {
             modules_run: HashSet::new(),
             daemon_running: false,
             posture: SecurityPosture::Secure,
+            reputation,
         }
     }
 

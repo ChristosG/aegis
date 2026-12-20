@@ -795,6 +795,7 @@ mod tests {
             detect_sqli: true,
             detect_path_traversal: true,
             detect_scanners: true,
+            detect_sensitive_files: true,
             scanner_agents: vec!["nikto".into(), "sqlmap".into(), "nmap".into()],
             ddos_high_traffic_paths: Vec::new(),
             ddos_high_traffic_threshold: 2000,

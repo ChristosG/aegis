@@ -1641,6 +1641,9 @@ fn threat_type_to_config_key(tt: &ThreatType) -> String {
         ThreatType::SuspiciousCommand => "suspicious_command".into(),
         ThreatType::CisBenchmarkFail => "cis_benchmark_fail".into(),
         ThreatType::ForensicSnapshot => "forensic_snapshot".into(),
+        ThreatType::SensitiveFileProbe => "sensitive_file_probe".into(),
+        ThreatType::HttpAnomaly => "http_anomaly".into(),
+        ThreatType::ReputationBlock => "reputation_block".into(),
     }
 }
 

@@ -141,6 +141,10 @@ impl Engine {
             }
         }
 
+        // v4 WP-C: reputation scores survive restarts (data_dir/reputation.json).
+        initial_state.reputation =
+            crate::core::reputation::ReputationEngine::load(config.reputation.clone(), &data_dir);
+
         // Restore strike history for repeat offender tracking.
         match storage.load_strike_history() {
             Ok(history) if !history.is_empty() => {
@@ -650,6 +654,9 @@ impl Engine {
                 maybe_threat = rx.recv() => {
                     match maybe_threat {
                         Some(threat) => {
+                            // v4 WP-C: score before dedup, so repeated low-confidence
+                            // signals accumulate even when their alerts are suppressed.
+                            self.observe_reputation(&threat).await;
                             let fingerprint = threat_fingerprint(&threat);
                             let now = Utc::now();
 
@@ -713,6 +720,7 @@ impl Engine {
         {
             let mut state = self.state.write().await;
             state.daemon_running = false;
+            state.reputation.persist(Utc::now());
         }
 
         // Persist seen-threats, block list, and strike history on shutdown.
@@ -802,6 +810,37 @@ impl Engine {
             if let Err(e) = self.storage.save_strike_history(&state.strike_history) {
                 warn!(error = %e, "Failed to persist strike history after auto-respond");
             }
+        }
+    }
+
+    /// v4 WP-C: feed an inbound event into the reputation engine. When the
+    /// updated score crosses the threshold and the event's own action would
+    /// not block, the synthesized `ReputationBlock` runs through the normal
+    /// daemon path (`respond()`: whitelist, safety pin, trusted IPs, strikes,
+    /// AbuseIPDB, notifications).
+    ///
+    // TODO(integration): WP-A threat-feed check for web/auth log IPs goes
+    // here (feed hit adds `feed_weight x feed_hit_multiplier` to the score).
+    async fn observe_reputation(&self, threat: &ThreatEvent) {
+        let Some(ip) = threat.source_ip else {
+            return;
+        };
+        let action = self.response_engine.determine_action(threat);
+        let event_blocks = self.config.response.enabled
+            && matches!(action, ResponseAction::Block | ResponseAction::BlockAndKill);
+        let synthesized = {
+            let mut state = self.state.write().await;
+            let now = Utc::now();
+            let ip_blocked = state.is_ip_blocked(&ip);
+            let ev = state
+                .reputation
+                .evaluate(threat, now, event_blocks, ip_blocked);
+            state.reputation.maybe_persist(now);
+            ev
+        };
+        if let Some(ev) = synthesized {
+            info!(ip = %ip, description = %ev.description, "Reputation threshold crossed");
+            self.handle_daemon_threat(ev).await;
         }
     }
 
