@@ -425,10 +425,15 @@ mod tests {
     fn test_window_persists_across_scans() {
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("auth.log");
-        let line = |i: usize| {
+        // Timestamps relative to now: the brute-force window is anchored
+        // to the wall clock, so a fixed date turns into a time bomb.
+        let base = chrono::Utc::now() - chrono::Duration::seconds(30);
+        let line = move |i: usize| {
             format!(
-                "2026-12-20T10:15:{:02}+00:00 host sshd-session[{}]: Failed password for invalid user root from 203.0.113.82 port {} ssh2\n",
-                i, 100 + i, 51000 + i
+                "{} host sshd-session[{}]: Failed password for invalid user root from 203.0.113.82 port {} ssh2\n",
+                (base + chrono::Duration::seconds(i as i64)).to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+                100 + i,
+                51000 + i
             )
         };
         std::fs::write(&log_path, (0..3).map(line).collect::<String>()).unwrap();

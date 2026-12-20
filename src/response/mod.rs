@@ -2307,20 +2307,28 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_zero_tolerance_default_list_includes_path_traversal() {
+    fn test_zero_tolerance_default_is_reverse_shell_only() {
+        // v4.0.1: web attack types are cross-site triggerable (a malicious
+        // page can make a visitor's browser send them), so they are not
+        // permaban-on-first-hit by default.
         let config = ResponseConfig::default();
-        assert!(config
-            .zero_tolerance_threats
-            .iter()
-            .any(|t| t == "path_traversal"));
-        assert!(config
-            .zero_tolerance_threats
-            .iter()
-            .any(|t| t == "sqli_attempt"));
-        assert!(config
-            .zero_tolerance_threats
-            .iter()
-            .any(|t| t == "reverse_shell"));
+        assert_eq!(config.zero_tolerance_threats, vec!["reverse_shell"]);
+        for t in ["path_traversal", "sqli_attempt", "sensitive_file_probe"] {
+            assert!(!config.zero_tolerance_threats.iter().any(|z| z == t));
+        }
+    }
+
+    /// Config that opts web attack types back into zero-tolerance, to keep
+    /// exercising the permaban machinery.
+    fn zero_tol_web_config() -> ResponseConfig {
+        ResponseConfig {
+            zero_tolerance_threats: vec![
+                "path_traversal".into(),
+                "sqli_attempt".into(),
+                "reverse_shell".into(),
+            ],
+            ..ResponseConfig::default()
+        }
     }
 
     #[test]
@@ -2345,9 +2353,12 @@ mod tests {
     #[test]
     fn test_is_zero_tolerance_lookup() {
         let engine = ResponseEngine::for_test(ResponseConfig::default());
-        assert!(engine.is_zero_tolerance("path_traversal"));
-        assert!(engine.is_zero_tolerance("sqli_attempt"));
+        assert!(!engine.is_zero_tolerance("path_traversal"));
+        assert!(!engine.is_zero_tolerance("sqli_attempt"));
         assert!(engine.is_zero_tolerance("reverse_shell"));
+        let opted_in = ResponseEngine::for_test(zero_tol_web_config());
+        assert!(opted_in.is_zero_tolerance("path_traversal"));
+        assert!(opted_in.is_zero_tolerance("sqli_attempt"));
         assert!(!engine.is_zero_tolerance("brute_force"));
         assert!(!engine.is_zero_tolerance("web_ddos"));
         assert!(!engine.is_zero_tolerance("unknown_type"));
@@ -2355,7 +2366,7 @@ mod tests {
 
     #[test]
     fn test_block_ip_zero_tolerance_first_offense_permaban() {
-        let engine = ResponseEngine::for_test(ResponseConfig::default());
+        let engine = ResponseEngine::for_test(zero_tol_web_config());
         let mut state = default_state();
         let ip: IpAddr = "203.0.113.233".parse().unwrap(); // not infra, not whitelisted
 
@@ -2516,7 +2527,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_respond_path_traversal_triggers_zero_tolerance_permaban() {
-        let engine = ResponseEngine::for_test(ResponseConfig::default());
+        let engine = ResponseEngine::for_test(zero_tol_web_config());
         let mut state = default_state();
         let attacker: IpAddr = "203.0.113.233".parse().unwrap();
 
@@ -2536,6 +2547,30 @@ mod tests {
         assert!(state.is_ip_blocked(&attacker));
         assert!(state.is_escalated(&attacker));
         assert!(state.blocked_ips[&attacker].expires_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_respond_path_traversal_default_is_instant_timed_block() {
+        // Default config: still blocked on the first hit, but timed and
+        // strike-counted, so a visitor tricked by a cross-site <img> is not
+        // banned forever.
+        let engine = ResponseEngine::for_test(ResponseConfig::default());
+        let mut state = default_state();
+        let ip: IpAddr = "203.0.113.234".parse().unwrap();
+        let event = ThreatEvent::new(
+            ThreatType::PathTraversal,
+            "web",
+            "Path traversal attempt: /../../etc/passwd",
+        )
+        .with_source_ip(ip);
+
+        engine.respond(&event, &mut state).await.unwrap();
+        assert!(state.is_ip_blocked(&ip), "first hit must still block");
+        assert!(
+            state.blocked_ips[&ip].expires_at.is_some(),
+            "default web-attack block must be timed, not permanent"
+        );
+        assert!(!state.is_escalated(&ip));
     }
 
     // -----------------------------------------------------------------------
@@ -3322,10 +3357,11 @@ Anywhere (v6)              DENY IN     2001:db8::1
 
     #[test]
     fn test_block_ip_passes_duration_to_backend() {
-        let (engine, mock) = response_engine_with_mock_firewall(ResponseConfig::default(), vec![]);
+        // Opt web types into zero-tolerance so `b` exercises the permanent path.
+        let (engine, mock) = response_engine_with_mock_firewall(zero_tol_web_config(), vec![]);
         let mut state = default_state();
         let a: IpAddr = "203.0.113.233".parse().unwrap();
-        let b: IpAddr = "185.156.73.234".parse().unwrap();
+        let b: IpAddr = "203.0.113.235".parse().unwrap();
         engine
             .block_ip(a, "bf", Some("brute_force"), &mut state)
             .unwrap();

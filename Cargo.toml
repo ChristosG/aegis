@@ -1,6 +1,6 @@
 [package]
 name = "aegis"
-version = "4.0.0"
+version = "4.0.1"
 edition = "2021"
 description = "Linux Security Monitoring & Response Tool"
 license = "MIT"
@@ -98,7 +98,10 @@ then automatically blocks them. Single static binary."""
 maintainer-scripts = "debian/scripts/"
 assets = [
     ["target/release/aegis", "usr/local/bin/", "755"],
-    ["aegis.toml", "etc/aegis/", "644"],
+    # Not under /etc: a file there becomes a dpkg conffile and apt asks
+    # "keep or replace" on every release. postinst installs it to
+    # /etc/aegis/aegis.toml only when missing; config-upgrade merges.
+    ["aegis.toml", "usr/share/aegis/aegis.toml.default", "644"],
     ["aegis.service", "lib/systemd/system/", "644"],
     ["uninstall.sh", "usr/share/aegis/", "755"],
 ]

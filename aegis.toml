@@ -384,11 +384,17 @@ whitelist = [
 # v2.6.0 — Bucket B zero-tolerance
 # --------------------------------------------------------------------------
 # Threat type config keys that trigger a permanent first-offense ban,
-# bypassing the strike counter. Conservative default; do NOT add web_ddos,
+# bypassing the strike counter. Default (v4.0.1): ["reverse_shell"] only.
+# Web attacks (path_traversal, sqli_attempt, sensitive_file_probe) are NOT
+# zero-tolerance by default: a malicious page can make a visitor's browser
+# send the attack URL to your site, so the "attacker" may be an innocent
+# visitor. They still get an instant timed block, and repeat offenders reach
+# a permanent ban via repeat_offender_threshold. Do NOT add web_ddos,
 # scanner_probe, or brute_force unless you're sure your thresholds won't
 # false-positive on legitimate traffic spikes.
 # See: docs/specs/2026-04-05-aegis-v2-design.md §3
-# zero_tolerance_threats = ["path_traversal", "sqli_attempt", "reverse_shell"]
+# zero_tolerance_threats = ["reverse_shell"]
+# Stricter opt-in: ["path_traversal", "sqli_attempt", "reverse_shell"]
 
 # --------------------------------------------------------------------------
 # v2.6.0 — Bucket D drift detection
