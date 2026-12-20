@@ -100,6 +100,9 @@ struct PersistedTable {
     entries: HashMap<IpAddr, IpReputation>,
 }
 
+/// `(ip, score, top signals)` row of [`ReputationEngine::top`].
+pub type TopEntry = (IpAddr, f64, Vec<(String, f64)>);
+
 /// Per-IP decaying reputation table.
 #[derive(Debug, Clone)]
 pub struct ReputationEngine {
@@ -356,7 +359,7 @@ impl ReputationEngine {
     }
 
     /// Highest-scored IPs at `now`: `(ip, score, top signals)`.
-    pub fn top(&self, n: usize, now: DateTime<Utc>) -> Vec<(IpAddr, f64, Vec<(String, f64)>)> {
+    pub fn top(&self, n: usize, now: DateTime<Utc>) -> Vec<TopEntry> {
         let hl = self.config.half_life_minutes;
         let mut v: Vec<(IpAddr, f64, &IpReputation)> = self
             .entries

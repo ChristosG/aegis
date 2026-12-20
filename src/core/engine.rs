@@ -1157,6 +1157,130 @@ mod tests {
         assert!(!t.details.contains_key("trusted_ip"));
     }
 
+    /// v4 WP-C end-to-end: web log lines -> web module events (daemon
+    /// path) -> reputation (before dedup) -> synthesized ReputationBlock ->
+    /// respond(). dry_run keeps the firewall and notifications untouched.
+    #[tokio::test]
+    async fn test_daemon_web_reputation_end_to_end() {
+        use crate::core::threat::ThreatType;
+
+        let (mut config, tmp) = test_config();
+        config.general.modules = vec!["web".to_string()];
+        config.response.dry_run = true;
+        config.response.desktop_notifications = false;
+        config.alerting.log_file = tmp.path().join("alerts.jsonl").to_string_lossy().into();
+        let log = tmp.path().join("access.log");
+        let line = |ip: &str, path: &str, status: u16, sec: u32| {
+            format!(
+                "{ip} - - [20/Dec/2026:10:00:{sec:02} +0000] \"GET {path} HTTP/1.1\" {status} 0 \"-\" \"Mozilla/5.0\"\n"
+            )
+        };
+        let mut text = String::new();
+        // Three refused probe paths: 3 x 35 = 105 (scanner_probe alone is "alert").
+        for (i, p) in ["/admin", "/phpmyadmin/", "/wp-login.php"]
+            .iter()
+            .enumerate()
+        {
+            text.push_str(&line("203.0.113.50", p, 404, i as u32));
+        }
+        // Six 444s from the default-deny vhost: 6 x 20 = 120.
+        for i in 0..6 {
+            text.push_str(&line("198.51.100.52", "/", 444, i));
+        }
+        // A sensitive-file grab blocks directly (zero tolerance).
+        text.push_str(&line("203.0.113.51", "/.env", 404, 9));
+        // A real user of the /console app: never blocked.
+        for i in 0..20 {
+            text.push_str(&line("198.51.100.53", "/console/sign-up", 200, 10 + i));
+        }
+        std::fs::write(&log, text).unwrap();
+        config.web.access_log_paths = vec![log.to_string_lossy().into()];
+
+        let engine = Engine::new(config);
+        let cancel = CancellationToken::new();
+        let state = engine.state();
+        let watcher = {
+            let cancel = cancel.clone();
+            async move {
+                for _ in 0..100 {
+                    let n = state
+                        .read()
+                        .await
+                        .threats
+                        .iter()
+                        .filter(|t| t.threat_type == ThreatType::ReputationBlock)
+                        .count();
+                    if n >= 2 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                cancel.cancel();
+            }
+        };
+        let (res, ()) = tokio::join!(engine.run_daemon(cancel.clone()), watcher);
+        res.unwrap();
+
+        let state = engine.state.read().await;
+        let rep_blocks: Vec<&ThreatEvent> = state
+            .threats
+            .iter()
+            .filter(|t| t.threat_type == ThreatType::ReputationBlock)
+            .collect();
+        let ips: std::collections::BTreeSet<String> = rep_blocks
+            .iter()
+            .map(|t| t.source_ip.unwrap().to_string())
+            .collect();
+        assert_eq!(
+            ips,
+            ["198.51.100.52", "203.0.113.50"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        );
+        for t in &rep_blocks {
+            assert!(
+                t.auto_responded,
+                "ReputationBlock must go through respond()"
+            );
+            assert_eq!(
+                t.details.get("response_action").map(String::as_str),
+                Some("block")
+            );
+            assert!(t.description.contains("top signals"));
+        }
+        // The low-confidence events themselves were only alerted/logged.
+        let probe = state
+            .threats
+            .iter()
+            .find(|t| t.threat_type == ThreatType::ScannerProbe)
+            .expect("scanner_probe emitted");
+        assert_eq!(
+            probe.details.get("response_action").map(String::as_str),
+            Some("alert")
+        );
+        assert!(state
+            .threats
+            .iter()
+            .any(|t| t.threat_type == ThreatType::HttpAnomaly
+                && t.details.get("signal").map(String::as_str) == Some("http_444")));
+        let sfp = state
+            .threats
+            .iter()
+            .find(|t| t.threat_type == ThreatType::SensitiveFileProbe)
+            .expect("sensitive_file_probe emitted in the daemon path");
+        assert_eq!(
+            sfp.details.get("response_action").map(String::as_str),
+            Some("block")
+        );
+        // No reputation block for the real /console user or the direct-block IP.
+        let real: std::net::IpAddr = "198.51.100.53".parse().unwrap();
+        assert!(!state.threats.iter().any(|t| t.source_ip == Some(real)));
+        assert!(state.reputation.score(&real, Utc::now()) == 0.0);
+        // Scores were persisted on shutdown.
+        assert!(tmp.path().join("reputation.json").exists());
+    }
+
     #[tokio::test]
     async fn test_engine_state_sharing() {
         let config = AegisConfig::default();

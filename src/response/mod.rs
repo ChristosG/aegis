@@ -3082,11 +3082,12 @@ Anywhere (v6)              DENY IN     2001:db8::1
                 ("2.1.70.34.bc.googleusercontent.com", "34.70.1.2"),
             ],
         ));
+        // WP-C: scanner_probe alone now alerts; blocks come as reputation_block.
         let engine = ResponseEngine::for_test_with_resolver(ResponseConfig::default(), resolver);
         let mut state = default_state();
 
         let bot: IpAddr = "66.249.66.1".parse().unwrap();
-        let ev = ThreatEvent::new(ThreatType::ScannerProbe, "web", "probe")
+        let ev = ThreatEvent::new(ThreatType::ReputationBlock, "reputation", "probe")
             .with_source_ip(bot)
             .with_severity(ThreatSeverity::High);
         let msg = engine.respond(&ev, &mut state).await.unwrap();
@@ -3095,7 +3096,7 @@ Anywhere (v6)              DENY IN     2001:db8::1
 
         // A GCP customer VM with a googleusercontent PTR gets blocked.
         let vm: IpAddr = "34.70.1.2".parse().unwrap();
-        let ev = ThreatEvent::new(ThreatType::ScannerProbe, "web", "GET /.env")
+        let ev = ThreatEvent::new(ThreatType::ReputationBlock, "reputation", "GET /.env")
             .with_source_ip(vm)
             .with_severity(ThreatSeverity::High);
         let msg = engine.respond(&ev, &mut state).await.unwrap();
