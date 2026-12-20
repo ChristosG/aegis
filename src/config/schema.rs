@@ -316,7 +316,9 @@ pub struct NetworkConfig {
     /// v4 WP-D: process names (from `/proc/<pid>/comm`, case-insensitive)
     /// whose new outbound destinations never produce a "New Outbound
     /// Destination" event. An entry ending in `*` is a prefix match
-    /// (`guardian-*` matches `guardian-2.10.8`). Production showed ~34K of
+    /// (`guardian-*` matches `guardian-2.10.8`). The ignore applies only
+    /// when the process's executable is a root-owned system binary (comm
+    /// is spoofable). Production showed ~34K of
     /// these events per two months from browsers, IDEs and chat apps.
     /// Only the new-outbound detector honours this list: C2 beacon,
     /// suspicious-outbound and threat-intel checks still see these processes.

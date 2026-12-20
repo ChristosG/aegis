@@ -824,6 +824,23 @@ impl NetworkModule {
         inode_map: &HashMap<u64, (u32, String)>,
         listen_ports: &HashSet<u16>,
     ) -> Vec<ThreatEvent> {
+        self.detect_new_outbound_destinations_with(
+            connections,
+            inode_map,
+            listen_ports,
+            &crate::util::proc_parse::pid_exe_is_trusted_system,
+        )
+    }
+
+    /// `exe_trusted(pid)` says whether the process runs a root-owned system
+    /// binary; injectable for tests.
+    fn detect_new_outbound_destinations_with(
+        &self,
+        connections: &[TcpConnection],
+        inode_map: &HashMap<u64, (u32, String)>,
+        listen_ports: &HashSet<u16>,
+        exe_trusted: &dyn Fn(u32) -> bool,
+    ) -> Vec<ThreatEvent> {
         let mut threats = Vec::new();
 
         let data_dir = self.data_dir.clone();
@@ -877,10 +894,16 @@ impl NetworkModule {
                 let process_name = proc_info.map(|(_, name)| name.clone());
 
                 // v4 WP-D: browsers, IDEs, chat apps etc. reach new hosts all
-                // day long; they produce no event at all. The destination is
-                // still recorded in the baseline below.
-                if let Some(name) = &process_name {
-                    if is_new_outbound_ignored(name, &self.config.new_outbound_ignore_processes) {
+                // day long; they produce no event at all. comm is chosen by
+                // the process itself, so the ignore only applies when the
+                // executable is a root-owned system binary (/usr, /opt,
+                // /snap, /bin, /sbin, /lib); a renamed implant still gets an
+                // (info) event. The destination is recorded in the baseline
+                // below either way.
+                if let Some((pid, name)) = proc_info {
+                    if is_new_outbound_ignored(name, &self.config.new_outbound_ignore_processes)
+                        && exe_trusted(*pid)
+                    {
                         continue;
                     }
                 }
@@ -1225,11 +1248,37 @@ mod excluded_destinations_tests {
         inode_map.insert(111, (u32::MAX - 5, "chrome".to_string()));
         inode_map.insert(222, (u32::MAX - 6, "kworkerd".to_string()));
 
-        let threats =
-            module.detect_new_outbound_destinations(&[c1, c2], &inode_map, &HashSet::new());
-        assert_eq!(threats.len(), 1, "chrome must produce no event");
+        let conns = [c1, c2];
+        let reset_baseline = || {
+            std::fs::write(
+                dir.join("outbound_baseline.json"),
+                r#"[["198.51.100.1", 443]]"#,
+            )
+            .unwrap()
+        };
+
+        // chrome runs a root-owned system binary: ignored.
+        let threats = module.detect_new_outbound_destinations_with(
+            &conns,
+            &inode_map,
+            &HashSet::new(),
+            &|_| true,
+        );
+        assert_eq!(threats.len(), 1, "system chrome must produce no event");
         assert_eq!(threats[0].details.get("process").unwrap(), "kworkerd");
         assert_eq!(threats[0].severity, ThreatSeverity::Info);
+
+        // Same comm, but the exe is not a trusted system binary (an implant
+        // renamed to "chrome"): the event is kept, at info severity.
+        reset_baseline();
+        let threats = module.detect_new_outbound_destinations_with(
+            &conns,
+            &inode_map,
+            &HashSet::new(),
+            &|_| false,
+        );
+        assert_eq!(threats.len(), 2, "spoofed chrome must not be ignored");
+        assert!(threats.iter().all(|t| t.severity == ThreatSeverity::Info));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

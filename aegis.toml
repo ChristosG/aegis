@@ -58,6 +58,10 @@ c2_beacon_window = 300
 # --------------------------------------------------------------------------
 # Processes (matched on /proc/<pid>/comm, case-insensitive; a trailing `*`
 # is a prefix match) whose new outbound destinations produce NO event.
+# The ignore applies only when /proc/<pid>/exe is a root-owned system binary
+# (under /usr, /opt, /snap, /bin, /sbin or /lib), so malware renamed to
+# "chrome" still gets an event. Apps installed in $HOME or run as AppImages
+# (Claude Code, Viber, your own tools) keep producing info-level events.
 # Only this detector honours the list: C2-beacon, suspicious-outbound and
 # threat-intel checks still cover these processes.
 # Generic interpreters (python3, node) are deliberately not listed: a new
