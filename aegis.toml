@@ -366,17 +366,27 @@ whitelist = [
 # crypto_miner). INBOUND attackers (scanners, brute force, web exploits) are
 # exempt only via `whitelist`, `inbound_never_block`, or a verified crawler.
 #
-# CIDRs never auto-blocked for inbound threats. Default: Cloudflare's
-# published edge ranges (IPv4 + IPv6), because sites proxied through
-# Cloudflare see every visitor as a Cloudflare IP. Also loaded into the
-# nftset allow sets. Leave commented to use the default list.
+# CIDRs Aegis refuses to auto-block for inbound threats. Default:
+# Cloudflare's published edge ranges (IPv4 + IPv6), because sites proxied
+# through Cloudflare see every visitor as a Cloudflare IP, and blocking one
+# edge would take your proxied sites offline for everyone behind it.
+# This is a userspace refusal only: these ranges are NOT exempted in the
+# kernel (not in the nftset allow sets), so preemptive feed blocking and
+# manually added blocks still apply to them.
+# If none of your sites is behind Cloudflare, set this to [] so attackers
+# coming from Cloudflare (e.g. Workers/WARP egress) can be blocked too.
+# Leave commented to use the default list.
 # inbound_never_block = ["173.245.48.0/20", "2606:4700::/32", ...]
 #
 # Search-engine crawlers are exempt from inbound blocks when their reverse
 # DNS (PTR) ends with one of these suffixes AND the name resolves back to
-# the same IP. Results are cached for 24h. googleusercontent.com (Google
-# Cloud customer VMs) is deliberately not in the list. Set to [] to disable.
-# verified_crawler_domains = [".googlebot.com", ".google.com", ".search.msn.com",
+# the same IP. Results are cached for 24h (lookup failures/timeouts: 1h).
+# The DNS check only runs for web events whose User-Agent names a known
+# crawler (Googlebot, bingbot, Applebot, YandexBot, Baiduspider, ...), at
+# most 4 at a time. `.googlebot.com` covers Googlebot (incl.
+# geo.googlebot.com); `.google.com` and googleusercontent.com (Google Cloud
+# customer VMs) are deliberately not in the list. Set to [] to disable.
+# verified_crawler_domains = [".googlebot.com", ".search.msn.com",
 #     ".applebot.apple.com", ".crawl.yahoo.net", ".yandex.com", ".yandex.ru",
 #     ".yandex.net", ".baidu.com", ".baidu.jp"]
 
@@ -394,9 +404,13 @@ whitelist = [
 #
 # Kernel port-scan detection: SYNs to local addresses are recorded in a
 # 60-second set; a source that hits >= port_scan_distinct_ports distinct
-# TCP ports emits a `port_scan` threat (High).
+# TCP ports emits a `port_scan` threat (Medium, evidence=syn_only).
+# SYN-only evidence is spoofable (an attacker can forge SYNs from a victim's
+# address), so by default it only alerts. "block" applies the normal
+# [response.overrides] port_scan action instead.
 # port_scan_kernel_detect = true
 # port_scan_distinct_ports = 15
+# port_scan_kernel_action = "alert"   # alert | block
 
 # Severity -> default action: info=log, low=log, medium=alert, high=block, critical=block+kill
 # Per-threat-type overrides:

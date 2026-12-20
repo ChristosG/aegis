@@ -788,8 +788,8 @@ impl Engine {
                     "RESPONSE:".yellow().bold()
                 );
             } else if action != ResponseAction::Log {
-                // v4: crawler rDNS verification happens before the state
-                // lock is taken (bounded, cached 24 h).
+                // v4: crawler rDNS verification, once per event, before the
+                // state lock is taken (crawler UAs only, bounded, cached).
                 self.response_engine
                     .prefetch_crawler_verification(&threat)
                     .await;
@@ -842,6 +842,12 @@ impl Engine {
     /// Run the response engine against each threat, mutating each threat's
     /// `auto_responded` flag when an action is taken.
     async fn auto_respond(&self, threats: &mut [ThreatEvent]) {
+        // v4: crawler verification (DNS) once per event, before the lock.
+        for threat in threats.iter() {
+            self.response_engine
+                .prefetch_crawler_verification(threat)
+                .await;
+        }
         let mut state = self.state.write().await;
 
         for threat in threats.iter_mut() {

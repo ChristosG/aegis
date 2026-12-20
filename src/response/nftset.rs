@@ -4,7 +4,7 @@
 //!
 //! | set              | type                          | flags            | purpose                         |
 //! |------------------|-------------------------------|------------------|---------------------------------|
-//! | `allow4/6`       | `ipv4_addr` / `ipv6_addr`     | interval         | whitelist + `inbound_never_block` |
+//! | `allow4/6`       | `ipv4_addr` / `ipv6_addr`     | interval         | whitelist + `ALWAYS_ALLOW` + host IPv6 LAN |
 //! | `block4/6`       | `ipv4_addr` / `ipv6_addr`     | timeout          | auto/manual blocks (per-element timeout) |
 //! | `feed4/6`        | `ipv4_addr` / `ipv6_addr`     | interval         | preemptive threat-feed blocking |
 //! | `probe4/6`       | `addr . inet_service`         | dynamic,timeout  | port-scan detection (60 s)      |
@@ -101,8 +101,8 @@ fn split_aggregate(nets: &[IpNet]) -> (Vec<IpNet>, Vec<IpNet>) {
 }
 
 /// Generate the complete ruleset for `inet aegis_hd`, to be fed to
-/// `nft -f -`. `allow` is the union of the user whitelist and
-/// `inbound_never_block`.
+/// `nft -f -`. `allow` is the user whitelist plus [`lan_allow_nets`]
+/// (never `inbound_never_block`, which is a userspace-only refusal).
 pub fn build_ruleset(allow: &[IpNet], opts: &GuardOptions) -> String {
     let t = format!("{} {}", FAMILY, TABLE);
     let mut s = String::new();
@@ -588,6 +588,9 @@ pub struct NftSetBackend {
     /// Set once the ruleset has been loaded successfully. Legacy migration
     /// refuses to tear down the iptables chain unless this is true.
     ready: AtomicBool,
+    /// `lan_allow_nets()` computed at init (ALWAYS_ALLOW + host IPv6 LAN),
+    /// reported to the response engine for userspace refusal.
+    lan_allow: std::sync::Mutex<Vec<IpNet>>,
 }
 
 impl NftSetBackend {
@@ -597,6 +600,7 @@ impl NftSetBackend {
             allow,
             opts,
             ready: AtomicBool::new(false),
+            lan_allow: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -615,8 +619,10 @@ impl FirewallBackend for NftSetBackend {
             Ok(o) if o.success => parse_ip_addr_json(&o.stdout),
             _ => Vec::new(),
         };
+        let lan = lan_allow_nets(&host_nets);
+        *self.lan_allow.lock().unwrap_or_else(|e| e.into_inner()) = lan.clone();
         let mut allow = self.allow.clone();
-        allow.extend(lan_allow_nets(&host_nets));
+        allow.extend(lan);
         let ruleset = build_ruleset(&allow, &self.opts);
         match self.apply(&ruleset) {
             Ok(()) => {}
@@ -643,6 +649,13 @@ impl FirewallBackend for NftSetBackend {
 
     fn block_ip(&self, ip: &IpAddr) -> Result<()> {
         self.block_ip_for(ip, None)
+    }
+
+    fn kernel_allow_nets(&self) -> Vec<IpNet> {
+        self.lan_allow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn block_ip_for(&self, ip: &IpAddr, duration: Option<Duration>) -> Result<()> {

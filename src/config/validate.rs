@@ -454,6 +454,15 @@ fn validate_response(config: &AegisConfig, result: &mut ValidationResult) {
             valid_backends.join(", ")
         ));
     }
+    if !matches!(
+        config.response.port_scan_kernel_action.as_str(),
+        "alert" | "block"
+    ) {
+        result.errors.push(format!(
+            "[response] Invalid port_scan_kernel_action: '{}'. Valid: alert, block",
+            config.response.port_scan_kernel_action
+        ));
+    }
 
     if Scheduler::parse_duration(&config.response.default_block_duration).is_err() {
         result.errors.push(format!(
@@ -780,6 +789,19 @@ mod tests {
         config.response.firewall_backend = "pf".to_string();
         let result = validate_config(&config);
         assert!(result.errors.iter().any(|e| e.contains("firewall_backend")));
+    }
+
+    #[test]
+    fn test_port_scan_kernel_action_values() {
+        for (v, ok) in [("alert", true), ("block", true), ("kill", false)] {
+            let mut config = AegisConfig::default();
+            config.response.port_scan_kernel_action = v.to_string();
+            let bad = validate_config(&config)
+                .errors
+                .iter()
+                .any(|e| e.contains("port_scan_kernel_action"));
+            assert_eq!(!bad, ok, "{v}");
+        }
     }
 
     #[test]
