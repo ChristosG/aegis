@@ -101,6 +101,37 @@ fn is_new_outbound_ignored(comm: &str, ignore: &[String]) -> bool {
     })
 }
 
+/// Interpreters and loaders: a trusted exe of this kind says nothing about
+/// which program it runs, so it never qualifies for the ignore list.
+fn is_interpreter_or_loader(basename: &str) -> bool {
+    let b = basename.to_lowercase();
+    ["ld-linux", "ld.so", "python", "perl", "ruby", "node"]
+        .iter()
+        .any(|p| b.starts_with(p))
+        || matches!(
+            b.as_str(),
+            "java" | "bash" | "sh" | "dash" | "zsh" | "fish" | "busybox"
+        )
+}
+
+/// v4 WP-D: should a new-outbound event from `comm` be suppressed?
+/// comm is chosen by the process, so the ignore list only applies when
+/// (a) the exe is a trusted system binary, (b) the exe basename backs up
+/// the name (starts with the 15-char comm, or itself matches an ignore
+/// entry), and (c) the exe is not an interpreter or loader.
+fn new_outbound_ignore_applies(comm: &str, ignore: &[String], exe: Option<(String, bool)>) -> bool {
+    let Some((path, trusted)) = exe else {
+        return false;
+    };
+    if !trusted || !is_new_outbound_ignored(comm, ignore) {
+        return false;
+    }
+    let base = path.rsplit('/').next().unwrap_or(&path).to_lowercase();
+    let c = comm.trim().to_lowercase();
+    !is_interpreter_or_loader(&base)
+        && (base.starts_with(&c) || is_new_outbound_ignored(&base, ignore))
+}
+
 /// Map well-known ports to service names.
 fn port_to_service(port: u16) -> Option<&'static str> {
     match port {
@@ -828,18 +859,18 @@ impl NetworkModule {
             connections,
             inode_map,
             listen_ports,
-            &crate::util::proc_parse::pid_exe_is_trusted_system,
+            &crate::util::proc_parse::pid_exe_trust,
         )
     }
 
-    /// `exe_trusted(pid)` says whether the process runs a root-owned system
-    /// binary; injectable for tests.
+    /// `exe_trust(pid)` gives the process's exe path and whether it is a
+    /// root-owned system binary; injectable for tests.
     fn detect_new_outbound_destinations_with(
         &self,
         connections: &[TcpConnection],
         inode_map: &HashMap<u64, (u32, String)>,
         listen_ports: &HashSet<u16>,
-        exe_trusted: &dyn Fn(u32) -> bool,
+        exe_trust: &dyn Fn(u32) -> Option<(String, bool)>,
     ) -> Vec<ThreatEvent> {
         let mut threats = Vec::new();
 
@@ -895,14 +926,15 @@ impl NetworkModule {
 
                 // v4 WP-D: browsers, IDEs, chat apps etc. reach new hosts all
                 // day long; they produce no event at all. comm is chosen by
-                // the process itself, so the ignore only applies when the
-                // executable is a root-owned system binary (/usr, /opt,
-                // /snap, /bin, /sbin, /lib); a renamed implant still gets an
-                // (info) event. The destination is recorded in the baseline
-                // below either way.
+                // the process itself, so the ignore only applies when a
+                // trusted, non-interpreter system exe backs up the name (see
+                // `new_outbound_ignore_applies`); a renamed implant still gets
+                // an (info) event. The destination is recorded in the
+                // baseline below either way.
                 if let Some((pid, name)) = proc_info {
-                    if is_new_outbound_ignored(name, &self.config.new_outbound_ignore_processes)
-                        && exe_trusted(*pid)
+                    let ignore = &self.config.new_outbound_ignore_processes;
+                    if is_new_outbound_ignored(name, ignore)
+                        && new_outbound_ignore_applies(name, ignore, exe_trust(*pid))
                     {
                         continue;
                     }
@@ -1217,6 +1249,67 @@ mod excluded_destinations_tests {
         assert!(!is_new_outbound_ignored("anything", &["*".to_string()]));
     }
 
+    #[test]
+    fn new_outbound_ignore_requires_bound_trusted_exe() {
+        let list = crate::config::schema::default_new_outbound_ignore_processes();
+        let sys = |p: &str| Some((p.to_string(), true));
+        // Genuine apps.
+        assert!(new_outbound_ignore_applies(
+            "chrome",
+            &list,
+            sys("/opt/google/chrome/chrome")
+        ));
+        assert!(new_outbound_ignore_applies(
+            "chrome-headless",
+            &list,
+            sys("/opt/chrome-headless-shell/chrome-headless-shell")
+        ));
+        assert!(new_outbound_ignore_applies(
+            "code",
+            &list,
+            sys("/usr/share/code/code")
+        ));
+        assert!(new_outbound_ignore_applies(
+            "dockerd",
+            &list,
+            sys("/usr/bin/dockerd")
+        ));
+        // comm not bound to exe basename.
+        assert!(!new_outbound_ignore_applies(
+            "chrome",
+            &list,
+            sys("/usr/bin/curl")
+        ));
+        // Interpreters / loaders, even when trusted and named like the app.
+        for exe in [
+            "/usr/bin/python3.12",
+            "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            "/usr/bin/perl",
+            "/usr/bin/node",
+            "/usr/bin/bash",
+            "/usr/bin/busybox",
+            "/usr/lib/jvm/java-21/bin/java",
+        ] {
+            assert!(
+                !new_outbound_ignore_applies("chrome", &list, sys(exe)),
+                "{exe}"
+            );
+        }
+        // Untrusted or unknown exe.
+        assert!(!new_outbound_ignore_applies(
+            "chrome",
+            &list,
+            Some(("/home/u/chrome".into(), false))
+        ));
+        assert!(!new_outbound_ignore_applies("chrome", &list, None));
+        // Not on the list at all.
+        assert!(!new_outbound_ignore_applies(
+            "curl",
+            &list,
+            sys("/usr/bin/curl")
+        ));
+    }
+
     fn new_outbound_module(dir: &std::path::Path) -> NetworkModule {
         NetworkModule::new_with_data_dir(NetworkConfig::default(), dir.to_path_buf())
     }
@@ -1262,7 +1355,7 @@ mod excluded_destinations_tests {
             &conns,
             &inode_map,
             &HashSet::new(),
-            &|_| true,
+            &|_| Some(("/opt/google/chrome/chrome".to_string(), true)),
         );
         assert_eq!(threats.len(), 1, "system chrome must produce no event");
         assert_eq!(threats[0].details.get("process").unwrap(), "kworkerd");
@@ -1275,10 +1368,25 @@ mod excluded_destinations_tests {
             &conns,
             &inode_map,
             &HashSet::new(),
-            &|_| false,
+            &|_| Some(("/tmp/.x/chrome".to_string(), false)),
         );
         assert_eq!(threats.len(), 2, "spoofed chrome must not be ignored");
         assert!(threats.iter().all(|t| t.severity == ThreatSeverity::Info));
+
+        // comm "chrome" but the exe is the (trusted) system python: a script
+        // that renamed itself. Not suppressed.
+        reset_baseline();
+        let threats = module.detect_new_outbound_destinations_with(
+            &conns,
+            &inode_map,
+            &HashSet::new(),
+            &|_| Some(("/usr/bin/python3.12".to_string(), true)),
+        );
+        assert_eq!(
+            threats.len(),
+            2,
+            "python renamed to chrome must not be ignored"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
