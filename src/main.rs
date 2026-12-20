@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use aegis::cli::args::{Cli, Commands, WhitelistAction};
+use aegis::cli::args::{Cli, CloudflareAction, Commands, WhitelistAction};
 use aegis::cli::{output, report};
 use aegis::config::defaults::{load_or_default, resolve_path};
 use aegis::config::validate;
@@ -107,6 +107,7 @@ async fn main() -> Result<()> {
         Commands::Report { format, output } => cmd_report(config, &format, output.as_deref()).await,
         Commands::Check => cmd_check(config),
         Commands::Whitelist { action } => cmd_whitelist(config, action).await,
+        Commands::Cloudflare { action } => cmd_cloudflare(config, action).await,
         Commands::Fi { on, off } => cmd_fi(config, on, off).await,
         Commands::Update { check, force } => cmd_update(config, check, force).await,
         Commands::InitMail => cmd_init_mail(config),
@@ -474,6 +475,79 @@ async fn cmd_baseline(config: aegis::config::schema::AegisConfig) -> Result<()> 
     );
     println!("  Saved to: {}", baseline_path.display());
 
+    Ok(())
+}
+
+/// `aegis cloudflare check|sync`.
+async fn cmd_cloudflare(
+    config: aegis::config::schema::AegisConfig,
+    action: CloudflareAction,
+) -> Result<()> {
+    use aegis::response::cloudflare as cf;
+    let cfg = config.cloudflare.clone();
+    if cfg.accounts.iter().all(|a| !a.enabled) {
+        println!(
+            "No [[cloudflare.accounts]] configured. See the [cloudflare] section of aegis.toml."
+        );
+        return Ok(());
+    }
+    if !cfg.enabled {
+        println!("Note: [cloudflare] enabled = false, so the daemon does not sync yet.\n");
+    }
+    let transport = cf::HttpTransport::new()?;
+    match action {
+        CloudflareAction::Check => {
+            let mut all_ok = true;
+            for (account, lines) in cf::check(&cfg, &transport).await {
+                println!("Account '{account}':");
+                for (ok, text) in lines {
+                    all_ok &= ok;
+                    println!("  {} {text}", if ok { "OK  " } else { "FAIL" });
+                }
+            }
+            if !all_ok {
+                std::process::exit(1);
+            }
+        }
+        CloudflareAction::Sync { dry_run } => {
+            let data_dir = resolve_path(&config.general.data_dir);
+            let storage = aegis::storage::Storage::new(&data_dir);
+            let blocked = storage
+                .load_block_list()
+                .context("cannot read the block list (run with sudo)")?;
+            let never = cf::never_push_nets(&config);
+            let desired = cf::desired_items(&blocked, &never, cfg.max_items, Utc::now());
+            println!(
+                "{} active blocks, {} to push (whitelisted, safety-pinned and private IPs are never pushed; cap {}).",
+                blocked.len(),
+                desired.len(),
+                cfg.max_items
+            );
+            if dry_run {
+                return Ok(());
+            }
+            let mut sync = cf::EdgeSync::new(cfg, transport);
+            let mut failed = false;
+            for r in sync.pass(&desired, std::time::Instant::now()).await {
+                match &r.error {
+                    None => println!(
+                        "Account '{}': +{} -{} -> {} IPs at the edge",
+                        r.account, r.added, r.removed, r.total
+                    ),
+                    Some(e) => {
+                        failed = true;
+                        println!("Account '{}': FAILED: {e}", r.account)
+                    }
+                }
+                for z in &r.zones {
+                    println!("  {z}");
+                }
+            }
+            if failed {
+                std::process::exit(1);
+            }
+        }
+    }
     Ok(())
 }
 

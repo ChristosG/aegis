@@ -49,6 +49,8 @@ pub fn validate_config(config: &AegisConfig) -> ValidationResult {
     validate_dashboard(config, &mut result);
     // AbuseIPDB reporting (opt-in)
     validate_abuseipdb(config, &mut result);
+    // Cloudflare edge sync (opt-in)
+    validate_cloudflare(config, &mut result);
 
     result
 }
@@ -58,6 +60,79 @@ pub fn validate_config(config: &AegisConfig) -> ValidationResult {
 /// lock users out.
 pub fn is_plausible_abuseipdb_key(key: &str) -> bool {
     (20..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn validate_cloudflare(config: &AegisConfig, result: &mut ValidationResult) {
+    let cfg = &config.cloudflare;
+    if !cfg.enabled {
+        return;
+    }
+    let p = "[cloudflare]";
+    if !crate::response::cloudflare::valid_list_name(&cfg.list_name) {
+        result.errors.push(format!(
+            "{p} list_name '{}' must be 1-50 lowercase letters, digits or '_'",
+            cfg.list_name
+        ));
+    }
+    if !crate::response::cloudflare::RULE_ACTIONS.contains(&cfg.rule_action.as_str()) {
+        result.errors.push(format!(
+            "{p} rule_action '{}' must be one of {:?}",
+            cfg.rule_action,
+            crate::response::cloudflare::RULE_ACTIONS
+        ));
+    }
+    if cfg.max_items == 0 || cfg.max_items > 500_000 {
+        result
+            .errors
+            .push(format!("{p} max_items must be 1..=500000"));
+    } else if cfg.max_items > 10_000 {
+        result.warnings.push(format!(
+            "{p} max_items = {} exceeds the Free/Pro/Business limit of 10,000 list items per account",
+            cfg.max_items
+        ));
+    }
+    if cfg.interval_secs < 10 {
+        result
+            .errors
+            .push(format!("{p} interval_secs must be at least 10"));
+    }
+    let active: Vec<_> = cfg.accounts.iter().filter(|a| a.enabled).collect();
+    if active.is_empty() {
+        result.errors.push(format!(
+            "{p} enabled but no [[cloudflare.accounts]] entry is enabled"
+        ));
+    }
+    let mut seen_names = std::collections::HashSet::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for a in &active {
+        if !seen_names.insert(a.name.as_str()) {
+            result
+                .errors
+                .push(format!("{p} duplicate account name '{}'", a.name));
+        }
+        if !crate::response::cloudflare::valid_account_id(&a.account_id) {
+            result.errors.push(format!(
+                "{p} account '{}': account_id must be 32 hex digits",
+                a.name
+            ));
+        } else if !seen_ids.insert(a.account_id.to_ascii_lowercase()) {
+            result.errors.push(format!(
+                "{p} account '{}': account_id is listed twice",
+                a.name
+            ));
+        }
+        if a.token_file.trim().is_empty() {
+            result
+                .errors
+                .push(format!("{p} account '{}': token_file is empty", a.name));
+        }
+        if a.zones.is_empty() && cfg.manage_rules {
+            result.warnings.push(format!(
+                "{p} account '{}': zones is empty, so no zone gets the blocking rule",
+                a.name
+            ));
+        }
+    }
 }
 
 fn validate_abuseipdb(config: &AegisConfig, result: &mut ValidationResult) {
@@ -759,6 +834,44 @@ fn validate_dashboard(config: &AegisConfig, result: &mut ValidationResult) {
 mod tests {
     use super::*;
     use crate::config::schema::AegisConfig;
+
+    #[test]
+    fn test_cloudflare_validation() {
+        use crate::config::schema::CloudflareAccountConfig;
+        let mut c = AegisConfig::default();
+        c.cloudflare.enabled = true;
+        let r = validate_config(&c);
+        assert!(r
+            .errors
+            .iter()
+            .any(|e| e.contains("no [[cloudflare.accounts]]")));
+
+        c.cloudflare.accounts = vec![CloudflareAccountConfig {
+            account_id: "0123456789abcdef0123456789abcdef".into(),
+            ..Default::default()
+        }];
+        let r = validate_config(&c);
+        assert!(
+            !r.errors.iter().any(|e| e.contains("[cloudflare]")),
+            "{:?}",
+            r.errors
+        );
+
+        c.cloudflare.list_name = "Bad-Name".into();
+        c.cloudflare.rule_action = "drop".into();
+        c.cloudflare.accounts.push(c.cloudflare.accounts[0].clone());
+        c.cloudflare.accounts[0].account_id = "nothex".into();
+        let r = validate_config(&c);
+        let joined = r.errors.join("\n");
+        for needle in [
+            "list_name",
+            "rule_action",
+            "32 hex digits",
+            "duplicate account name",
+        ] {
+            assert!(joined.contains(needle), "missing {needle}: {joined}");
+        }
+    }
 
     #[test]
     fn test_default_config_validates() {

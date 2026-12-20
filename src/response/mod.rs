@@ -16,6 +16,7 @@ use crate::core::state::{AppState, BlockEntry};
 use crate::core::threat::{ThreatEvent, ThreatType};
 use crate::util::ip;
 
+pub mod cloudflare;
 pub mod crawler;
 mod iptables;
 pub mod nftset;

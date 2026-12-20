@@ -653,6 +653,53 @@ threat_intel_match = [15]
 reputation_block = [15]
 unknown = [15]
 
+# ============================================================================
+# Cloudflare edge blocking (v4.1, opt-in)
+# ============================================================================
+# For sites behind Cloudflare (proxy or Tunnel). Aegis keeps one IP List per
+# Cloudflare account equal to its active block list, and one WAF custom rule
+# per zone (`ip.src in $aegis_blocklist`), so blocked attackers are stopped at
+# Cloudflare's edge before they reach this host. Kernel and nginx blocking
+# keep working as before; this is an extra, outer layer.
+#
+# Never pushed: [response] whitelist, the well_known_destinations safety pin
+# (Cloudflare's own ranges included), private addresses, expired blocks.
+# Only changes are sent; an idle check makes no API call.
+#
+# Give Aegis its OWN API token per account, so it never depends on or alters
+# the tokens other tools use (DNS updaters, tunnels, certbot):
+#   My Profile > API Tokens > Create Token > Custom token
+#     Account | Account Filter Lists | Edit
+#     Zone    | Zone WAF             | Edit      (only if manage_rules = true)
+#     Zone    | Zone                 | Read      (only if manage_rules = true)
+#   Account Resources: the account below. Zone Resources: all zones of it
+#   (or the ones listed in `zones`).
+#   sudo install -m 600 /dev/null /etc/aegis/cloudflare.token
+#   sudoedit /etc/aegis/cloudflare.token        # paste the token, nothing else
+#   sudo aegis cloudflare check                 # read-only; changes nothing
+#
+# Free plan limits: 1 custom list and 10,000 list items per account, 5 custom
+# rules per zone. If the account already has a custom list, set list_name to
+# it or delete it. To pause edge blocking, disable the rule in the dashboard
+# (Aegis leaves a paused rule paused) or set enabled = false here.
+#
+# Accounts: add one block per Cloudflare account at the END of this file
+# (after every other section); each has its own token file and fails
+# independently of the others:
+#   [[cloudflare.accounts]]
+#   name = "main"
+#   account_id = "0123456789abcdef0123456789abcdef"   # 32 hex digits
+#   token_file = "/etc/aegis/cloudflare.token"
+#   zones = ["*"]            # or ["example.com", "example.org"]
+[cloudflare]
+enabled = false
+list_name = "aegis_blocklist"
+max_items = 9000
+interval_secs = 60
+manage_rules = true
+# "block", or "managed_challenge" to let humans through a challenge.
+rule_action = "block"
+
 [anomaly]
 enabled = false
 # Normal login hours (24h format) - logins outside this range trigger alerts

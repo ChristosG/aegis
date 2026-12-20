@@ -617,6 +617,15 @@ impl Engine {
             ));
         }
 
+        // v4.1: mirror the block list to Cloudflare's edge (opt-in).
+        if self.config.cloudflare.enabled {
+            tasks.push(spawn_cloudflare_sync(
+                &self.config,
+                Arc::clone(&self.state),
+                cancel.clone(),
+            ));
+        }
+
         info!("Event processing loop started");
         loop {
             tokio::select! {
@@ -1076,6 +1085,55 @@ fn spawn_nginx_blocklist_sync(
                         Ok(Ok(_)) => {}
                         Ok(Err(e)) => warn!(error = %e, "nginx blocklist sync failed"),
                         Err(e) => warn!(error = %e, "nginx blocklist sync task panicked"),
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Push the active block list to the configured Cloudflare accounts.
+/// Runs on its own task; failures are logged and never affect local blocking.
+fn spawn_cloudflare_sync(
+    config: &crate::config::schema::AegisConfig,
+    state: Arc<RwLock<AppState>>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    use crate::response::cloudflare::{desired_items, never_push_nets, EdgeSync, HttpTransport};
+    let cfg = config.cloudflare.clone();
+    let never = never_push_nets(config);
+    let transport = match HttpTransport::new() {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(error = %e, "Cloudflare edge sync disabled");
+            return tokio::spawn(async {});
+        }
+    };
+    let interval = std::time::Duration::from_secs(cfg.interval_secs.max(10));
+    let max_items = cfg.max_items;
+    let mut sync = EdgeSync::new(cfg, transport);
+    info!("Cloudflare edge sync enabled");
+    tokio::spawn(async move {
+        // Let the startup restore finish first.
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+        }
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tick.tick() => {
+                    let desired = {
+                        let st = state.read().await;
+                        desired_items(&st.blocked_ips, &never, max_items, Utc::now())
+                    };
+                    if sync.needs_pass(&desired, Instant::now()) {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = sync.pass(&desired, Instant::now()) => {}
+                        }
                     }
                 }
             }
