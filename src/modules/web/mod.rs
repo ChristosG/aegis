@@ -393,6 +393,21 @@ pub fn scanner_ua_match<'a>(ua: &str, agents: &'a [String]) -> Option<&'a str> {
 }
 
 /// Compiled set of regexes and patterns for web log analysis.
+/// Access log line layout: optional leading `$host` (or `host:port`),
+/// combined fields, then anything trailing (checked for a `$host` in
+/// `parse_line`).
+const ACCESS_LOG_PATTERN: &str =
+    r#"^(?:(\S+) )?(\S+) \S+ \S+ \[([^\]]+)\] "([^"]*)" (\d{3}) (\d+|-) "([^"]*)" "([^"]*)"(.*)$"#;
+
+/// True when the web module can parse `line` (same test as its own line
+/// parser). Used by `nginx_audit` to check a site's custom `log_format`.
+pub fn is_parseable_access_line(line: &str) -> bool {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(ACCESS_LOG_PATTERN).expect("access log regex"));
+    re.captures(line.trim_end())
+        .is_some_and(|c| c[5].parse::<u16>().is_ok())
+}
+
 struct WebPatterns {
     access_log: Regex,
     sqli_patterns: Vec<Regex>,
@@ -406,12 +421,7 @@ struct WebPatterns {
 
 impl WebPatterns {
     fn compile() -> Self {
-        // Optional leading `$host` (or `host:port`), combined fields, then
-        // anything trailing (checked for a `$host` in `parse_line`).
-        let access_log = Regex::new(
-            r#"^(?:(\S+) )?(\S+) \S+ \S+ \[([^\]]+)\] "([^"]*)" (\d{3}) (\d+|-) "([^"]*)" "([^"]*)"(.*)$"#,
-        )
-        .expect("access log regex");
+        let access_log = Regex::new(ACCESS_LOG_PATTERN).expect("access log regex");
 
         // Matched against the normalized (decoded, lowercased) URL.
         let sqli_patterns = [

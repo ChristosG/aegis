@@ -149,6 +149,7 @@ var THREAT_EXPLANATIONS = {
     'honeypot_connection': 'An IP connected to a honeypot port — a decoy service with no legitimate use. This is almost certainly malicious probing.',
     'connection_rate_exceeded': 'An IP exceeded the configured connection rate limit. May indicate scanning, brute-force, or DDoS activity.',
     'cert_expiring_soon': 'A monitored TLS certificate is approaching its expiry date and needs renewal.',
+    'nginx_config_issue': 'The nginx config audit found a site Aegis cannot protect: it does not restore the real visitor IP behind the proxy, does not enforce the Aegis blocklist, or logs where Aegis does not read. The details list each site and the fix (also shown by `aegis check`).',
     'kernel_module_loaded': 'A kernel module was loaded. Rootkits often use kernel modules to hide their presence.',
     'new_outbound_destination': 'A process on this machine connected to an IP/port it hasn\'t contacted before. Check the process name in the details — common programs like browsers or package managers are usually harmless. Unknown processes reaching out could indicate malware.'
 };

@@ -1963,6 +1963,7 @@ fn threat_type_to_config_key(tt: &ThreatType) -> String {
         ThreatType::ReputationBlock => "reputation_block".into(),
         ThreatType::SshInvalidUser => "ssh_invalid_user".into(),
         ThreatType::SshFailedAuth => "ssh_failed_auth".into(),
+        ThreatType::NginxConfigIssue => "nginx_config_issue".into(),
     }
 }
 
@@ -2033,6 +2034,25 @@ mod tests {
 
     fn default_state() -> AppState {
         AppState::with_config(AegisConfig::default())
+    }
+
+    /// An nginx config finding has no source IP and must only ever alert,
+    /// whatever severity it carries.
+    #[tokio::test]
+    async fn test_nginx_config_issue_only_alerts() {
+        let engine = ResponseEngine::for_test(ResponseConfig::default());
+        let mut state = default_state();
+        for sev in [
+            ThreatSeverity::Info,
+            ThreatSeverity::Medium,
+            ThreatSeverity::Critical,
+        ] {
+            let ev = ThreatEvent::new(ThreatType::NginxConfigIssue, "nginx_audit", "x")
+                .with_severity(sev);
+            assert_eq!(engine.determine_action(&ev), ResponseAction::Alert);
+            engine.respond(&ev, &mut state).await.unwrap();
+        }
+        assert!(state.blocked_ips.is_empty());
     }
 
     // -----------------------------------------------------------------------

@@ -49,8 +49,20 @@ pub fn validate_config(config: &AegisConfig) -> ValidationResult {
     validate_dashboard(config, &mut result);
     // AbuseIPDB reporting (opt-in)
     validate_abuseipdb(config, &mut result);
+    // nginx config audit
+    validate_nginx_audit(config, &mut result);
 
     result
+}
+
+fn validate_nginx_audit(config: &AegisConfig, result: &mut ValidationResult) {
+    let cfg = &config.nginx_audit;
+    if cfg.enabled && cfg.interval_secs < 60 {
+        result.warnings.push(format!(
+            "[nginx_audit] interval_secs = {} is below the minimum; 60 is used",
+            cfg.interval_secs
+        ));
+    }
 }
 
 /// Lenient AbuseIPDB key format check: real keys are 80 hex chars, but we
@@ -147,6 +159,7 @@ fn validate_general(config: &AegisConfig, result: &mut ValidationResult) {
         "ssh_session",
         "tls_fingerprint",
         "yara_scan",
+        "nginx_audit",
     ];
     for module in &config.general.modules {
         if !valid_modules.contains(&module.as_str()) {
