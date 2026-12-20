@@ -26,6 +26,9 @@ pub struct AegisConfig {
     pub enrichment: EnrichmentConfig,
     pub audit: AuditConfig,
     pub forensic: ForensicConfig,
+    /// Optional AbuseIPDB reporting of blocked attackers (opt-in, default off).
+    #[serde(default)]
+    pub abuseipdb: AbuseIpdbConfig,
     #[cfg(feature = "tls-fingerprint")]
     #[serde(default)]
     pub tls_fingerprint: TlsFingerprintConfig,
@@ -1377,6 +1380,61 @@ impl Default for ForensicConfig {
     }
 }
 
+/// AbuseIPDB reporting (`[abuseipdb]`). Opt-in: nothing is ever sent to a
+/// third party unless `enabled = true` and an API key is configured.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AbuseIpdbConfig {
+    pub enabled: bool,
+    /// AbuseIPDB v2 API key. The `AEGIS_ABUSEIPDB_KEY` env var overrides it.
+    pub api_key: String,
+    /// Minimum threat severity that may be reported.
+    pub min_severity: String,
+    /// Only report IPs whose firewall block was actually installed.
+    pub report_on_block_only: bool,
+    /// Per-IP cooldown between reports (AbuseIPDB itself enforces 15 min).
+    pub cooldown_minutes: u32,
+    /// Maximum reports per UTC day (free tier: 1000).
+    pub daily_limit: u32,
+    /// Threat-type key -> AbuseIPDB category ids. Keys missing here fall
+    /// back to the built-in defaults, then to `unknown`.
+    pub categories: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+/// Built-in AbuseIPDB category mapping (https://www.abuseipdb.com/categories).
+pub fn default_abuseipdb_categories() -> std::collections::BTreeMap<String, Vec<u8>> {
+    [
+        ("brute_force", vec![18, 22]),
+        ("port_scan", vec![14]),
+        ("scanner_probe", vec![21, 19]),
+        ("sensitive_file_probe", vec![21]),
+        ("path_traversal", vec![21]),
+        ("sqli_attempt", vec![16, 21]),
+        ("web_ddos", vec![4, 21]),
+        ("ssh_protocol_probe", vec![22, 14]),
+        ("honeypot_connection", vec![14, 15]),
+        ("threat_intel_match", vec![15]),
+        ("unknown", vec![15]),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
+
+impl Default for AbuseIpdbConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_key: String::new(),
+            min_severity: "high".into(),
+            report_on_block_only: true,
+            cooldown_minutes: 15,
+            daily_limit: 1000,
+            categories: default_abuseipdb_categories(),
+        }
+    }
+}
+
 /// TLS fingerprinting (JA3/JA4) configuration.
 #[cfg(feature = "tls-fingerprint")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1519,5 +1577,27 @@ log_level = "debug"
         assert!(config.network.enabled);
         assert_eq!(config.network.syn_flood_threshold, 50);
         assert!(config.process.enabled);
+    }
+
+    #[test]
+    fn test_abuseipdb_defaults_off() {
+        let config: AegisConfig = toml::from_str("[general]\nlog_level = \"info\"\n").unwrap();
+        assert!(!config.abuseipdb.enabled);
+        assert!(config.abuseipdb.api_key.is_empty());
+        assert_eq!(config.abuseipdb.min_severity, "high");
+        assert!(config.abuseipdb.report_on_block_only);
+        assert_eq!(config.abuseipdb.cooldown_minutes, 15);
+        assert_eq!(config.abuseipdb.daily_limit, 1000);
+        assert_eq!(config.abuseipdb.categories["brute_force"], vec![18, 22]);
+        assert_eq!(config.abuseipdb.categories["unknown"], vec![15]);
+    }
+
+    #[test]
+    fn test_abuseipdb_partial_section() {
+        let raw = "[abuseipdb]\nenabled = true\n[abuseipdb.categories]\nport_scan = [14, 15]\n";
+        let config: AegisConfig = toml::from_str(raw).unwrap();
+        assert!(config.abuseipdb.enabled);
+        assert_eq!(config.abuseipdb.cooldown_minutes, 15);
+        assert_eq!(config.abuseipdb.categories["port_scan"], vec![14, 15]);
     }
 }

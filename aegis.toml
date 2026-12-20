@@ -349,6 +349,41 @@ chat_id = ""
 # Minimum severity to trigger Telegram notification
 min_severity = "high"
 
+# Report blocked attackers to AbuseIPDB (https://www.abuseipdb.com).
+# OFF by default: nothing is sent to a third party unless you enable it.
+# Only public, non-whitelisted IPs whose firewall block was actually installed
+# are reported. Comments are sanitized: threat type plus the attacker's request
+# path (max 120 chars); your hostnames, vhosts, local paths and IPs are stripped.
+# Can also be toggled from the dashboard's Defense page.
+[abuseipdb]
+enabled = false
+# AbuseIPDB v2 API key (or set the AEGIS_ABUSEIPDB_KEY env var, which wins).
+# Never commit a real key.
+api_key = ""
+# Minimum threat severity to report: info, low, medium, high, critical
+min_severity = "high"
+# Only report when a firewall block was actually installed for the IP
+report_on_block_only = true
+# Per-IP cooldown between reports (AbuseIPDB rejects repeats within 15 min)
+cooldown_minutes = 15
+# Maximum reports per UTC day (AbuseIPDB free tier allows 1000)
+daily_limit = 1000
+
+# Threat type -> AbuseIPDB category ids (https://www.abuseipdb.com/categories).
+# Types not listed here use the built-in defaults, then "unknown".
+[abuseipdb.categories]
+brute_force = [18, 22]
+port_scan = [14]
+scanner_probe = [21, 19]
+sensitive_file_probe = [21]
+path_traversal = [21]
+sqli_attempt = [16, 21]
+web_ddos = [4, 21]
+ssh_protocol_probe = [22, 14]
+honeypot_connection = [14, 15]
+threat_intel_match = [15]
+unknown = [15]
+
 [anomaly]
 enabled = false
 # Normal login hours (24h format) - logins outside this range trigger alerts

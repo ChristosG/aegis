@@ -1,3 +1,4 @@
+pub mod abuseipdb;
 pub mod slack;
 pub mod telegram;
 
