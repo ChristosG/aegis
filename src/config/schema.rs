@@ -26,6 +26,9 @@ pub struct AegisConfig {
     pub enrichment: EnrichmentConfig,
     pub audit: AuditConfig,
     pub forensic: ForensicConfig,
+    /// Optional AbuseIPDB reporting of blocked attackers (opt-in, default off).
+    #[serde(default)]
+    pub abuseipdb: AbuseIpdbConfig,
     #[cfg(feature = "tls-fingerprint")]
     #[serde(default)]
     pub tls_fingerprint: TlsFingerprintConfig,
@@ -903,7 +906,9 @@ pub struct ResponseConfig {
     pub default_block_duration: String,
     /// Maximum firewall rules in the AEGIS_BLOCK chain.
     pub max_firewall_rules: u32,
-    /// Firewall backend: "iptables", "nftables", or "ufw".
+    /// Firewall backend: "auto" (default: "nftset" when `nft list tables`
+    /// works, else "iptables"), "nftset", "iptables", "nftables" (legacy
+    /// per-rule chain), or "ufw".
     pub firewall_backend: String,
     /// CIDR ranges that must never be blocked.
     pub whitelist: Vec<String>,
@@ -971,6 +976,97 @@ pub struct ResponseConfig {
     /// is unavailable. Default true.
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
+    /// v4 (WP-A): CIDRs never auto-blocked for INBOUND threat types. The
+    /// default is Cloudflare's published edge ranges, because sites proxied
+    /// through Cloudflare see every visitor as a Cloudflare IP. Also loaded
+    /// into the nftset `allow4`/`allow6` sets.
+    #[serde(default = "default_inbound_never_block")]
+    pub inbound_never_block: Vec<String>,
+    /// v4 (WP-A): PTR domain suffixes of search-engine crawlers that are
+    /// exempt from inbound auto-blocks after reverse + forward DNS
+    /// verification.
+    #[serde(default = "default_verified_crawler_domains")]
+    pub verified_crawler_domains: Vec<String>,
+    /// v4 (WP-A, nftset only): preemptively drop new inbound connections
+    /// from high-weight threat-feed CIDRs.
+    #[serde(default = "default_true")]
+    pub preemptive_feed_block: bool,
+    /// Minimum feed weight for preemptive blocking (90 = firehol_level1
+    /// and spamhaus_drop with the shipped weights).
+    #[serde(default = "default_preemptive_min_weight")]
+    pub preemptive_min_weight: u32,
+    /// Cap on CIDRs loaded into feed4 + feed6.
+    #[serde(default = "default_preemptive_max_entries")]
+    pub preemptive_max_entries: usize,
+    /// v4 (WP-A, nftset only): kernel-side port-scan detection.
+    #[serde(default = "default_true")]
+    pub port_scan_kernel_detect: bool,
+    /// Distinct destination ports within 60 s that make a `port_scan`.
+    #[serde(default = "default_port_scan_distinct_ports")]
+    pub port_scan_distinct_ports: usize,
+}
+
+/// Cloudflare edge ranges (https://www.cloudflare.com/ips-v4 and ips-v6).
+pub fn default_inbound_never_block() -> Vec<String> {
+    [
+        "173.245.48.0/20",
+        "103.21.244.0/22",
+        "103.22.200.0/22",
+        "103.31.4.0/22",
+        "141.101.64.0/18",
+        "108.162.192.0/18",
+        "190.93.240.0/20",
+        "188.114.96.0/20",
+        "197.234.240.0/22",
+        "198.41.128.0/17",
+        "162.158.0.0/15",
+        "104.16.0.0/13",
+        "104.24.0.0/14",
+        "172.64.0.0/13",
+        "131.0.72.0/22",
+        "2400:cb00::/32",
+        "2606:4700::/32",
+        "2803:f800::/32",
+        "2405:b500::/32",
+        "2405:8100::/32",
+        "2a06:98c0::/29",
+        "2c0f:f248::/32",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Crawler PTR suffixes. Deliberately NOT `googleusercontent.com` (Google
+/// Cloud customer VMs).
+pub fn default_verified_crawler_domains() -> Vec<String> {
+    [
+        ".googlebot.com",
+        ".google.com",
+        ".search.msn.com",
+        ".applebot.apple.com",
+        ".crawl.yahoo.net",
+        ".yandex.com",
+        ".yandex.ru",
+        ".yandex.net",
+        ".baidu.com",
+        ".baidu.jp",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn default_preemptive_min_weight() -> u32 {
+    90
+}
+
+fn default_preemptive_max_entries() -> usize {
+    200_000
+}
+
+fn default_port_scan_distinct_ports() -> usize {
+    15
 }
 
 impl Default for ResponseConfig {
@@ -1009,7 +1105,7 @@ impl Default for ResponseConfig {
             max_blocks_per_minute: 100,
             default_block_duration: "24h".into(),
             max_firewall_rules: 10_000,
-            firewall_backend: "iptables".into(),
+            firewall_backend: "auto".into(),
             whitelist: vec![
                 "127.0.0.0/8".into(),
                 "::1/128".into(),
@@ -1027,6 +1123,13 @@ impl Default for ResponseConfig {
             auto_reconcile_firewall: default_auto_reconcile_firewall(),
             reconcile_interval_minutes: default_reconcile_interval_minutes(),
             desktop_notifications: true,
+            inbound_never_block: default_inbound_never_block(),
+            verified_crawler_domains: default_verified_crawler_domains(),
+            preemptive_feed_block: true,
+            preemptive_min_weight: default_preemptive_min_weight(),
+            preemptive_max_entries: default_preemptive_max_entries(),
+            port_scan_kernel_detect: true,
+            port_scan_distinct_ports: default_port_scan_distinct_ports(),
         }
     }
 }
@@ -1523,6 +1626,86 @@ impl Default for ForensicConfig {
     }
 }
 
+/// AbuseIPDB reporting (`[abuseipdb]`). Opt-in: nothing is ever sent to a
+/// third party unless `enabled = true` and an API key is configured.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AbuseIpdbConfig {
+    pub enabled: bool,
+    /// AbuseIPDB v2 API key. The `AEGIS_ABUSEIPDB_KEY` env var overrides it.
+    pub api_key: String,
+    /// Minimum threat severity that may be reported.
+    pub min_severity: String,
+    /// Only report IPs whose firewall block was actually installed.
+    pub report_on_block_only: bool,
+    /// Per-IP cooldown between reports (AbuseIPDB itself enforces 15 min).
+    pub cooldown_minutes: u32,
+    /// Maximum reports per UTC day (free tier: 1000).
+    pub daily_limit: u32,
+    /// Allowlist of threat-type keys that may be reported. Only directly
+    /// observed inbound attacks belong here: spoofable (port_scan, syn_flood)
+    /// and feed-derived/outbound types (threat_intel_match, tor_exit,
+    /// c2_beacon, suspicious_connection, ...) are excluded by default.
+    pub report_threat_types: Vec<String>,
+    /// Threat-type key -> AbuseIPDB category ids. Keys missing here fall
+    /// back to the built-in defaults, then to `unknown`.
+    pub categories: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+/// Default `report_threat_types`: observed, non-spoofable inbound attacks.
+pub fn default_abuseipdb_report_types() -> Vec<String> {
+    [
+        "brute_force",
+        "ssh_protocol_probe",
+        "scanner_probe",
+        "sensitive_file_probe",
+        "path_traversal",
+        "sqli_attempt",
+        "web_ddos",
+        "honeypot_connection",
+        "reputation_block",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Built-in AbuseIPDB category mapping (https://www.abuseipdb.com/categories).
+pub fn default_abuseipdb_categories() -> std::collections::BTreeMap<String, Vec<u8>> {
+    [
+        ("brute_force", vec![18, 22]),
+        ("port_scan", vec![14]),
+        ("scanner_probe", vec![21, 19]),
+        ("sensitive_file_probe", vec![21]),
+        ("path_traversal", vec![21]),
+        ("sqli_attempt", vec![16, 21]),
+        ("web_ddos", vec![4, 21]),
+        ("ssh_protocol_probe", vec![22, 14]),
+        ("honeypot_connection", vec![14, 15]),
+        ("threat_intel_match", vec![15]),
+        ("reputation_block", vec![15]),
+        ("unknown", vec![15]),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
+
+impl Default for AbuseIpdbConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_key: String::new(),
+            min_severity: "high".into(),
+            report_on_block_only: true,
+            cooldown_minutes: 15,
+            daily_limit: 1000,
+            report_threat_types: default_abuseipdb_report_types(),
+            categories: default_abuseipdb_categories(),
+        }
+    }
+}
+
 /// TLS fingerprinting (JA3/JA4) configuration.
 #[cfg(feature = "tls-fingerprint")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1665,5 +1848,42 @@ log_level = "debug"
         assert!(config.network.enabled);
         assert_eq!(config.network.syn_flood_threshold, 50);
         assert!(config.process.enabled);
+    }
+
+    #[test]
+    fn test_abuseipdb_defaults_off() {
+        let config: AegisConfig = toml::from_str("[general]\nlog_level = \"info\"\n").unwrap();
+        assert!(!config.abuseipdb.enabled);
+        assert!(config.abuseipdb.api_key.is_empty());
+        assert_eq!(config.abuseipdb.min_severity, "high");
+        assert!(config.abuseipdb.report_on_block_only);
+        assert_eq!(config.abuseipdb.cooldown_minutes, 15);
+        assert_eq!(config.abuseipdb.daily_limit, 1000);
+        assert_eq!(config.abuseipdb.categories["brute_force"], vec![18, 22]);
+        assert_eq!(config.abuseipdb.categories["unknown"], vec![15]);
+        let types = &config.abuseipdb.report_threat_types;
+        for allowed in ["brute_force", "sqli_attempt", "honeypot_connection"] {
+            assert!(types.iter().any(|t| t == allowed), "{allowed}");
+        }
+        for excluded in [
+            "port_scan",
+            "syn_flood",
+            "threat_intel_match",
+            "tor_exit",
+            "c2_beacon",
+            "suspicious_connection",
+            "new_outbound_destination",
+        ] {
+            assert!(!types.iter().any(|t| t == excluded), "{excluded}");
+        }
+    }
+
+    #[test]
+    fn test_abuseipdb_partial_section() {
+        let raw = "[abuseipdb]\nenabled = true\n[abuseipdb.categories]\nport_scan = [14, 15]\n";
+        let config: AegisConfig = toml::from_str(raw).unwrap();
+        assert!(config.abuseipdb.enabled);
+        assert_eq!(config.abuseipdb.cooldown_minutes, 15);
+        assert_eq!(config.abuseipdb.categories["port_scan"], vec![14, 15]);
     }
 }

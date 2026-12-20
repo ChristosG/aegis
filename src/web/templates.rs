@@ -34,6 +34,7 @@ fn page_wrapper(title: &str, content: &str, token: &str, current_page: &str) -> 
         <a href="/config?token={token}" class="nav-link{config_active}">Config</a>
         <a href="/logs?token={token}" class="nav-link{logs_active}">Logs</a>
         <a href="/web-rules?token={token}" class="nav-link{web_rules_active}">Web Rules</a>
+        <a href="/defense?token={token}" class="nav-link{defense_active}">Defense</a>
     </nav>
     <main class="content" role="main">
         <header class="top-bar">
@@ -99,6 +100,11 @@ fn page_wrapper(title: &str, content: &str, token: &str, current_page: &str) -> 
             ""
         },
         web_rules_active = if current_page == "web_rules" {
+            " active"
+        } else {
+            ""
+        },
+        defense_active = if current_page == "defense" {
             " active"
         } else {
             ""
@@ -507,6 +513,10 @@ pub fn render_logs_page(content: &str, token: &str) -> String {
 
 pub fn render_web_rules_page(content: &str, token: &str) -> String {
     page_wrapper("Web Rules", content, token, "web_rules")
+}
+
+pub fn render_defense_page(content: &str, token: &str) -> String {
+    page_wrapper("Defense", content, token, "defense")
 }
 
 fn severity_class(sev: ThreatSeverity) -> &'static str {

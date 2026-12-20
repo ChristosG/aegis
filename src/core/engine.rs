@@ -44,6 +44,8 @@ pub struct Engine {
     storage: Arc<Storage>,
     /// v4 WP-B: IPs with a recent successful SSH login (never auto-blocked).
     trusted_ips: TrustedIpsReader,
+    /// WP-E: opt-in AbuseIPDB reporter (no-op unless `[abuseipdb] enabled`).
+    abuseipdb: crate::alerting::abuseipdb::AbuseIpdbReporter,
 }
 
 impl Engine {
@@ -68,7 +70,18 @@ impl Engine {
             &config.network.excluded_destinations,
         );
         let alert_manager = AlertManager::new(config.alerting.clone());
-        let enabled_modules = modules::create_modules(&config);
+        let abuseipdb = crate::alerting::abuseipdb::AbuseIpdbReporter::new(&data_dir);
+        let mut enabled_modules = modules::create_modules(&config);
+        // v4 WP-A: the nftset backend's companion (feed sets + kernel
+        // port-scan detection) runs whenever nftset is active.
+        if response_engine.firewall_backend_name() == "nftset" {
+            enabled_modules.push(Arc::new(
+                modules::kernel_guard::KernelGuardModule::from_config(
+                    &config,
+                    crate::response::runner::system_runner(),
+                ),
+            ));
+        }
 
         info!(
             module_count = enabled_modules.len(),
@@ -79,7 +92,11 @@ impl Engine {
         // Build initial state and try to load persisted block list.
         let mut initial_state = AppState::with_config(config.clone());
         let storage = Storage::new(&data_dir);
-        if let Ok(blocked) = storage.load_block_list() {
+        let block_list = storage.load_block_list();
+        // Non-empty persisted list = we are looking at the daemon's real
+        // data_dir (guards the legacy migration below).
+        let block_list_present = matches!(&block_list, Ok(m) if !m.is_empty());
+        if let Ok(blocked) = block_list {
             if !blocked.is_empty() {
                 // Filter out expired blocks before restoring.
                 let now = chrono::Utc::now();
@@ -123,19 +140,22 @@ impl Engine {
                         "Restoring {} blocked IP(s) from disk",
                         active.len()
                     );
-                    // Re-apply firewall rules for persisted blocks.
-                    let mut restored = 0u32;
-                    for ip in active.keys() {
-                        if let Err(e) = response_engine.block_ip_firewall(ip) {
-                            warn!(ip = %ip, error = %e, "Failed to restore firewall block");
-                        } else {
-                            restored += 1;
-                        }
-                    }
+                    // Re-apply firewall rules for persisted blocks, with
+                    // their remaining duration (nftset: one transaction).
+                    let restored = response_engine.restore_firewall_blocks(&active);
                     info!(restored, "Restored firewall rules for blocked IPs");
                     initial_state.blocked_ips = active;
                 }
             }
+        }
+
+        // v4 WP-A: move a legacy iptables AEGIS_BLOCK chain into the nftset
+        // sets (still-active IPs only), then delete it. No-op for other
+        // backends and once migrated. Skipped if the block list is missing,
+        // empty or unreadable: without it every legacy rule would look like
+        // an orphan and be dropped.
+        if block_list_present {
+            let _ = response_engine.migrate_legacy_firewall(&initial_state.blocked_ips);
         }
 
         // Restore strike history for repeat offender tracking.
@@ -181,6 +201,7 @@ impl Engine {
             alert_manager: Arc::new(alert_manager),
             storage: Arc::new(storage),
             trusted_ips: TrustedIpsReader::new(&data_dir),
+            abuseipdb,
         }
     }
 
@@ -231,7 +252,11 @@ impl Engine {
 
     /// Block an IP manually (CLI). Adds firewall rule, updates state, persists.
     pub async fn cli_block_ip(&self, entry: crate::core::state::BlockEntry) -> Result<()> {
-        if let Err(e) = self.response_engine.block_ip_firewall(&entry.ip) {
+        let duration = crate::response::remaining_duration(&entry);
+        if let Err(e) = self
+            .response_engine
+            .block_ip_firewall_for(&entry.ip, duration)
+        {
             warn!(ip = %entry.ip, error = %e, "Firewall block failed (may need root)");
         }
         let mut state = self.state.write().await;
@@ -580,7 +605,15 @@ impl Engine {
                     {
                         let mut state = self.state.write().await;
                         let evicted = state.cap_threats();
-                        let expired = state.expire_blocks();
+                        // v4 F3 fix: remove expired blocks from the firewall
+                        // too, not just from state (any backend).
+                        let expired_ips = state.expire_blocks_collect();
+                        for ip in &expired_ips {
+                            if let Err(e) = self.response_engine.unblock_ip_firewall(ip) {
+                                tracing::debug!(ip = %ip, error = %e, "Expired block not removed from firewall (already gone?)");
+                            }
+                        }
+                        let expired = expired_ips.len();
                         if evicted > 0 {
                             info!(evicted, "Housekeeping: trimmed in-memory threats");
                         }
@@ -756,7 +789,13 @@ impl Engine {
                     "RESPONSE:".yellow().bold()
                 );
             } else if action != ResponseAction::Log {
+                // v4: crawler rDNS verification happens before the state
+                // lock is taken (bounded, cached 24 h).
+                self.response_engine
+                    .prefetch_crawler_verification(&threat)
+                    .await;
                 let mut state = self.state.write().await;
+                let was_blocked = threat.source_ip.is_some_and(|ip| state.is_ip_blocked(&ip));
                 let subject = trust.subject().unwrap_or(&threat);
                 match self.response_engine.respond(subject, &mut state).await {
                     Ok(msg) => {
@@ -766,6 +805,16 @@ impl Engine {
                             .details
                             .insert("response_action".to_string(), trust.action_label(&action));
                         println!("    {} {}", "RESPONSE:".green().bold(), msg);
+                        // WP-E: fire-and-forget AbuseIPDB report (opt-in). A
+                        // block "installed" iff the IP became blocked just now.
+                        let installed = !was_blocked
+                            && threat.source_ip.is_some_and(|ip| state.is_ip_blocked(&ip));
+                        self.abuseipdb.submit(
+                            &state.config.abuseipdb,
+                            &state.config.response,
+                            &threat,
+                            installed.into(),
+                        );
                     }
                     Err(e) => error!(error = %e, "Auto-response failed"),
                 }

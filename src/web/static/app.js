@@ -2767,3 +2767,180 @@ function webRulesAddSuggestion(i) {
         }
     }
 })();
+
+// === Defense page (AbuseIPDB + Firewall & Reputation) ===
+// All dynamic data is rendered with textContent / buildNodes (XSS-safe).
+// The AbuseIPDB key is write-only: the API only ever returns key_set + a
+// last-4 hint, and the input field is cleared after every save.
+
+function defSetMsg(text, kind) { wrSetMsg('abuse-msg', text, kind); }
+
+function defNa(v) { return (v === null || v === undefined) ? 'n/a' : String(v); }
+
+function defRenderAbuse(a) {
+    var en = document.getElementById('abuse-enabled');
+    if (en) en.checked = !!a.enabled;
+    var ks = document.getElementById('abuse-key-status');
+    if (ks) {
+        if (a.key_set) {
+            ks.textContent = 'Key set (' + defNa(a.key_hint) + ')' +
+                (a.key_source === 'env' ? ' from AEGIS_ABUSEIPDB_KEY' : '') + ' ';
+        } else {
+            ks.textContent = 'No key set ';
+        }
+    }
+    var sev = document.getElementById('abuse-min-severity');
+    if (sev && a.min_severity) sev.value = String(a.min_severity).toLowerCase();
+    var today = document.getElementById('abuse-today');
+    if (today) {
+        var t = defNa(a.today_count) + ' / ' + defNa(a.daily_limit);
+        if (a.backoff_until) t += '  (paused until ' + formatTimeFull(a.backoff_until) + ' after a rate-limit/auth response)';
+        today.textContent = t;
+    }
+    var box = document.getElementById('abuse-recent');
+    if (!box) return;
+    box.textContent = '';
+    var recent = Array.isArray(a.recent) ? a.recent : [];
+    if (recent.length === 0) {
+        var p = document.createElement('p');
+        p.className = 'muted';
+        p.textContent = 'No reports yet.';
+        box.appendChild(p);
+        return;
+    }
+    var rows = recent.map(function(r) {
+        return { tag: 'tr', children: [
+            { tag: 'td', text: formatTimeFull(r.time) },
+            { tag: 'td', text: String(r.ip) },
+            { tag: 'td', text: String(r.threat) },
+            { tag: 'td', text: (r.categories || []).join(',') },
+            { tag: 'td', text: String(r.status) }
+        ]};
+    });
+    buildNodes([{ tag: 'table', cls: 'data-table', children: [
+        { tag: 'thead', children: [{ tag: 'tr', children: [
+            { tag: 'th', text: 'Time' }, { tag: 'th', text: 'IP' }, { tag: 'th', text: 'Threat' },
+            { tag: 'th', text: 'Categories' }, { tag: 'th', text: 'Status' }
+        ]}]},
+        { tag: 'tbody', children: rows }
+    ]}], box);
+    // Sent comment as a tooltip, set via property (never parsed as HTML).
+    var trs = box.querySelectorAll('tbody tr');
+    for (var i = 0; i < trs.length && i < recent.length; i++) trs[i].title = String(recent[i].comment || '');
+}
+
+function defStatCards(d) {
+    var box = document.getElementById('defense-stats');
+    if (!box) return;
+    box.textContent = '';
+    var b = d.blocked || {}, s = d.strikes || {};
+    var cards = [
+        ['Blocked IPs (active)', b.active], ['Permanent bans', b.permanent],
+        ['Temporary blocks', b.temporary], ['IPs with strikes', s.tracked_ips],
+        ['Escalated offenders', s.escalated], ['Firewall backend', d.firewall_backend]
+    ];
+    buildNodes(cards.map(function(c) {
+        return { tag: 'div', cls: 'card', children: [
+            { tag: 'div', cls: 'card-label', text: c[0] },
+            { tag: 'div', cls: 'card-value', text: defNa(c[1]) }
+        ]};
+    }), box);
+
+    // Integration hook: d.firewall (null until the nftset backend reports).
+    var fw = document.getElementById('defense-firewall-sets');
+    if (fw) {
+        fw.textContent = '';
+        var sets = d.firewall && d.firewall.sets;
+        if (!sets || typeof sets !== 'object') {
+            fw.textContent = 'n/a';
+        } else {
+            var specs = Object.keys(sets).map(function(k) {
+                return { tag: 'tr', children: [{ tag: 'td', text: k }, { tag: 'td', text: defNa(sets[k]) }] };
+            });
+            if (d.firewall.port_scan_detections !== undefined) {
+                specs.push({ tag: 'tr', children: [{ tag: 'td', text: 'port scan detections' },
+                    { tag: 'td', text: defNa(d.firewall.port_scan_detections) }] });
+            }
+            buildNodes([{ tag: 'table', cls: 'data-table', children: [{ tag: 'tbody', children: specs }] }], fw);
+        }
+    }
+    // Integration hook: d.reputation (null until the reputation engine reports).
+    var rep = document.getElementById('defense-reputation');
+    if (rep) {
+        rep.textContent = '';
+        var top = d.reputation && Array.isArray(d.reputation.top) ? d.reputation.top : null;
+        if (!top || top.length === 0) {
+            rep.textContent = 'n/a';
+        } else {
+            buildNodes([{ tag: 'table', cls: 'data-table', children: [
+                { tag: 'thead', children: [{ tag: 'tr', children: [{ tag: 'th', text: 'IP' }, { tag: 'th', text: 'Score' }] }] },
+                { tag: 'tbody', children: top.map(function(r) {
+                    return { tag: 'tr', children: [{ tag: 'td', text: defNa(r.ip) },
+                        { tag: 'td', text: typeof r.score === 'number' ? r.score.toFixed(1) : defNa(r.score) }] };
+                })}
+            ]}], rep);
+        }
+    }
+}
+
+function defenseRefresh() {
+    fetch('/api/defense?token=' + API_TOKEN)
+        .then(function(r) { return r.json(); })
+        .then(function(d) {
+            if (d.abuseipdb) defRenderAbuse(d.abuseipdb);
+            defStatCards(d);
+        })
+        .catch(function(err) { defSetMsg('Failed to load: ' + String(err), 'error'); });
+}
+
+function abuseUpdate(body, okMsg) {
+    return fetch('/api/abuseipdb?token=' + API_TOKEN, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+    })
+        .then(function(r) { return r.json().catch(function() { return { status: 'error', message: 'HTTP ' + r.status }; }); })
+        .then(function(res) {
+            if (res.status === 'ok') {
+                defSetMsg(okMsg || res.message || 'Saved.', 'ok');
+                if (res.abuseipdb) defRenderAbuse(res.abuseipdb);
+                return true;
+            }
+            defSetMsg(res.message || 'Update failed', 'error');
+            defenseRefresh();
+            return false;
+        })
+        .catch(function(err) { defSetMsg(String(err), 'error'); defenseRefresh(); return false; });
+}
+
+function abuseSaveKey() {
+    var inp = document.getElementById('abuse-key-input');
+    if (!inp) return;
+    var key = inp.value.trim();
+    inp.value = '';
+    if (!key) { defSetMsg('Paste an API key first.', 'warn'); return; }
+    abuseUpdate({ api_key: key }, 'API key saved.');
+}
+
+function abuseClearKey() {
+    showConfirm('Remove API key', 'Remove the stored AbuseIPDB API key? Reporting will be disabled.', function() {
+        abuseUpdate({ enabled: false, clear_api_key: true }, 'API key removed and reporting disabled.');
+    });
+}
+
+(function() {
+    if (!document.getElementById('defense-abuseipdb')) return;
+    defenseRefresh();
+    var en = document.getElementById('abuse-enabled');
+    if (en) en.addEventListener('change', function() {
+        var want = en.checked;
+        abuseUpdate({ enabled: want }, want ? 'AbuseIPDB reporting enabled.' : 'AbuseIPDB reporting disabled.');
+    });
+    var sev = document.getElementById('abuse-min-severity');
+    if (sev) sev.addEventListener('change', function() {
+        abuseUpdate({ min_severity: sev.value }, 'Minimum severity saved.');
+    });
+    var inp = document.getElementById('abuse-key-input');
+    if (inp) inp.addEventListener('keydown', function(e) { if (e.key === 'Enter') abuseSaveKey(); });
+    setInterval(defenseRefresh, 30000);
+})();

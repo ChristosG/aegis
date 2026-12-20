@@ -8,6 +8,7 @@ pub mod enrichment;
 pub mod file_integrity;
 pub mod forensic;
 pub mod honeypot;
+pub mod kernel_guard;
 pub mod network;
 pub mod process;
 pub mod rootkit;

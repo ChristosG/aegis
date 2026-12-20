@@ -1,7 +1,8 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -15,21 +16,80 @@ use crate::core::state::{AppState, BlockEntry};
 use crate::core::threat::{ThreatEvent, ThreatType};
 use crate::util::ip;
 
+pub mod crawler;
+mod iptables;
+pub mod nftset;
 pub mod notify;
+pub mod runner;
+
+use iptables::IptablesBackend;
+use nftset::{GuardOptions, NftSetBackend};
+use runner::CommandRunner;
 
 // ---------------------------------------------------------------------------
 // FirewallBackend trait and implementations
 // ---------------------------------------------------------------------------
 
+/// Per-backend statistics for the dashboard (`ResponseEngine::firewall_stats`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct FirewallStats {
+    /// Active backend name: "nftset", "iptables", "nftables", "ufw".
+    pub backend: String,
+    /// Element/rule count per set or chain. For nftset: `block4`, `block6`,
+    /// `allow4`, `allow6`, `feed4`, `feed6`, `probe4`, `probe6`.
+    pub sets: BTreeMap<String, usize>,
+}
+
+/// Outcome of the one-time legacy `AEGIS_BLOCK` → nftset migration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LegacyMigrationReport {
+    /// iptables/ip6tables families in which the legacy chain existed.
+    pub chains_found: usize,
+    /// Families whose legacy chain was deleted.
+    pub chains_removed: usize,
+    /// DROP rules found in the legacy chain(s).
+    pub found: usize,
+    /// Rules whose IP is still active in persisted state, copied to the set.
+    pub migrated: usize,
+    /// Orphan rules (not in state), not copied.
+    pub dropped: usize,
+    /// True if copying failed in some family and its chain was kept.
+    pub aborted: bool,
+}
+
 /// Abstraction over the system firewall for blocking/unblocking IPs.
 #[allow(dead_code)]
 trait FirewallBackend: Send + Sync {
+    /// Short backend name for logs and the dashboard.
+    fn name(&self) -> &'static str {
+        "custom"
+    }
     /// One-time initialisation (create chains, tables, etc.).
     fn init(&self) -> Result<()>;
     /// Add a DROP rule for the given IP.
     fn block_ip(&self, ip: &IpAddr) -> Result<()>;
+    /// Block with an optional kernel-side duration (`None` = permanent).
+    /// Backends without native timeouts ignore the duration; for them the
+    /// daemon housekeeping tick removes expired blocks.
+    fn block_ip_for(&self, ip: &IpAddr, _duration: Option<Duration>) -> Result<()> {
+        self.block_ip(ip)
+    }
     /// Remove the DROP rule for the given IP.
     fn unblock_ip(&self, ip: &IpAddr) -> Result<()>;
+    /// Re-install many blocks (startup restore). Returns how many
+    /// succeeded. Backends may batch this into one transaction.
+    fn restore_blocks(&self, entries: &[(IpAddr, Option<Duration>)]) -> usize {
+        entries
+            .iter()
+            .filter(|(ip, d)| match self.block_ip_for(ip, *d) {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!(ip = %ip, error = %e, "Failed to restore firewall block");
+                    false
+                }
+            })
+            .count()
+    }
     /// Enumerate all IPs currently blocked by this backend's managed chain.
     /// Used by the drift-detection reconciliation task (v2.6.0 Bucket D) to
     /// diff against `AppState.blocked_ips`.
@@ -40,171 +100,25 @@ trait FirewallBackend: Send + Sync {
     fn list_blocked_ips(&self) -> Result<Vec<IpAddr>> {
         Ok(Vec::new())
     }
-}
-
-// -- iptables ---------------------------------------------------------------
-
-struct IptablesBackend;
-
-impl FirewallBackend for IptablesBackend {
-    fn init(&self) -> Result<()> {
-        // Create the AEGIS_BLOCK chain (ignore error if it already exists).
-        let _ = Command::new("iptables")
-            .arg("-N")
-            .arg("AEGIS_BLOCK")
-            .output();
-
-        // ------------------------------------------------------------------
-        // Loopback safeguard (post-2026-04-10 incident).
-        //
-        // A bug in the detector path caused `-s 127.0.0.1 -j DROP` to be
-        // installed in this chain, which cut all loopback traffic and broke
-        // systemd, dbus, IPC, and localhost services on Chris's workstation.
-        // Fixing the detector bug at the Rust level is necessary but not
-        // sufficient — a future refactor could reintroduce the same class
-        // of bug. Installing unconditional RETURN rules at the top of the
-        // chain means loopback packets can NEVER be dropped here, regardless
-        // of what any later DROP rule says. The guards are idempotent
-        // (checked with -C first) so startup reruns are safe.
-        // ------------------------------------------------------------------
-        let loopback_guards: &[&[&str]] = &[
-            &["AEGIS_BLOCK", "-i", "lo", "-j", "RETURN"],
-            &["AEGIS_BLOCK", "-s", "127.0.0.0/8", "-j", "RETURN"],
-            &["AEGIS_BLOCK", "-d", "127.0.0.0/8", "-j", "RETURN"],
-        ];
-        for guard in loopback_guards {
-            let check_guard = Command::new("iptables")
-                .arg("-C")
-                .args(*guard)
-                .output()
-                .context("Failed to execute iptables -C for loopback guard")?;
-            if !check_guard.status.success() {
-                let insert_guard = Command::new("iptables")
-                    .arg("-I")
-                    .args(*guard)
-                    .output()
-                    .context("Failed to execute iptables -I for loopback guard")?;
-                if !insert_guard.status.success() {
-                    let stderr = String::from_utf8_lossy(&insert_guard.stderr);
-                    warn!(
-                        rule = ?guard,
-                        stderr = %stderr,
-                        "Failed to install loopback guard rule; continuing"
-                    );
-                }
-            }
+    /// Statistics for the dashboard. Default: the number of blocked IPs.
+    fn stats(&self) -> FirewallStats {
+        let mut sets = BTreeMap::new();
+        sets.insert(
+            "blocked".to_string(),
+            self.list_blocked_ips().map(|v| v.len()).unwrap_or(0),
+        );
+        FirewallStats {
+            backend: self.name().to_string(),
+            sets,
         }
-
-        // Check whether INPUT already jumps to AEGIS_BLOCK.
-        let check = Command::new("iptables")
-            .arg("-C")
-            .arg("INPUT")
-            .arg("-j")
-            .arg("AEGIS_BLOCK")
-            .output()
-            .context("Failed to execute iptables -C")?;
-
-        if !check.status.success() {
-            // Jump rule does not exist yet -- insert it.
-            let insert = Command::new("iptables")
-                .arg("-I")
-                .arg("INPUT")
-                .arg("-j")
-                .arg("AEGIS_BLOCK")
-                .output()
-                .context("Failed to execute iptables -I")?;
-
-            if !insert.status.success() {
-                let stderr = String::from_utf8_lossy(&insert.stderr);
-                anyhow::bail!("iptables -I INPUT -j AEGIS_BLOCK failed: {}", stderr);
-            }
-        }
-
-        Ok(())
     }
-
-    fn block_ip(&self, ip: &IpAddr) -> Result<()> {
-        // Check if rule already exists (prevents duplicate rules).
-        let check = Command::new("iptables")
-            .args(["-C", "AEGIS_BLOCK", "-s", &ip.to_string(), "-j", "DROP"])
-            .output()
-            .context("Failed to check iptables rule")?;
-        if check.status.success() {
-            return Ok(()); // already blocked
-        }
-
-        let output = Command::new("iptables")
-            .arg("-A")
-            .arg("AEGIS_BLOCK")
-            .arg("-s")
-            .arg(ip.to_string())
-            .arg("-j")
-            .arg("DROP")
-            .output()
-            .context("Failed to execute iptables block command")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("iptables block failed for {}: {}", ip, stderr);
-        }
-        Ok(())
-    }
-
-    fn unblock_ip(&self, ip: &IpAddr) -> Result<()> {
-        let output = Command::new("iptables")
-            .arg("-D")
-            .arg("AEGIS_BLOCK")
-            .arg("-s")
-            .arg(ip.to_string())
-            .arg("-j")
-            .arg("DROP")
-            .output()
-            .context("Failed to execute iptables unblock command")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("iptables unblock failed for {}: {}", ip, stderr);
-        }
-        Ok(())
-    }
-
-    fn list_blocked_ips(&self) -> Result<Vec<IpAddr>> {
-        // `iptables -S AEGIS_BLOCK` produces one line per rule:
-        //   -N AEGIS_BLOCK
-        //   -A AEGIS_BLOCK -s 1.2.3.4/32 -j DROP
-        //   -A AEGIS_BLOCK -s 2001:db8::/64 -j DROP
-        // We only care about -A lines with a -s source clause.
-        //
-        // NOTE: no `-n` flag here. Modern iptables-nft (e.g. Ubuntu 22.04+,
-        // v1.8.10) rejects `-n` with `-S` as "Illegal option", which made
-        // this function silently return an empty list for days — the
-        // v2.6.0 drift detector thought the firewall was empty when it
-        // actually held thousands of rules. `-S` emits numeric addresses
-        // natively, so `-n` was never needed.
-        let output = match Command::new("iptables")
-            .args(["-S", "AEGIS_BLOCK"])
-            .output()
-        {
-            Ok(out) => out,
-            Err(e) => {
-                // iptables may not be installed, or the chain may not exist
-                // yet (first daemon start). Treat as "no rules" rather than error.
-                debug!(error = %e, "iptables -S AEGIS_BLOCK failed; returning empty list");
-                return Ok(Vec::new());
-            }
-        };
-
-        if !output.status.success() {
-            debug!(
-                stderr = %String::from_utf8_lossy(&output.stderr),
-                "iptables -S AEGIS_BLOCK returned non-zero; returning empty list"
-            );
-            return Ok(Vec::new());
-        }
-
-        let text = String::from_utf8_lossy(&output.stdout);
-        let ips = parse_iptables_list_output(&text);
-        Ok(ips)
+    /// Migrate a legacy iptables `AEGIS_BLOCK` chain into this backend.
+    /// Only the nftset backend does anything.
+    fn migrate_legacy(
+        &self,
+        _active: &[(IpAddr, Option<Duration>)],
+    ) -> Option<LegacyMigrationReport> {
+        None
     }
 }
 
@@ -213,6 +127,10 @@ impl FirewallBackend for IptablesBackend {
 struct NftablesBackend;
 
 impl FirewallBackend for NftablesBackend {
+    fn name(&self) -> &'static str {
+        "nftables"
+    }
+
     fn init(&self) -> Result<()> {
         // Ensure the aegis table and input chain exist. Errors ignored if
         // they already exist.
@@ -411,6 +329,10 @@ impl FirewallBackend for NftablesBackend {
 struct UfwBackend;
 
 impl FirewallBackend for UfwBackend {
+    fn name(&self) -> &'static str {
+        "ufw"
+    }
+
     fn init(&self) -> Result<()> {
         // ufw manages its own chains; nothing special needed.
         Ok(())
@@ -636,6 +558,10 @@ pub enum BlockOutcome {
     /// (`expires_at = None`) regardless of strike count.
     /// Contains the threat type key that triggered it.
     BlockedPermanentZeroTolerance(String),
+    /// v4 (WP-A): the source is a search-engine crawler verified by
+    /// reverse + forward DNS (inbound threat types only). Contains the
+    /// verified host name.
+    VerifiedCrawler(String),
 }
 
 impl BlockOutcome {
@@ -670,6 +596,12 @@ impl BlockOutcome {
                 format!(
                     "Blocked IP {} PERMANENTLY (zero-tolerance threat: {})",
                     ip, threat_key
+                )
+            }
+            BlockOutcome::VerifiedCrawler(host) => {
+                format!(
+                    "IP {} is a verified search-engine crawler ({}), block skipped",
+                    ip, host
                 )
             }
         }
@@ -736,11 +668,23 @@ pub struct ResponseEngine {
     /// `whitelist`, these are "don't auto-block infrastructure" ranges
     /// shipped by the project and updated on each release. See
     /// docs/specs/2026-04-05-aegis-v2-design.md §2 for rationale.
+    ///
+    /// v4: consulted only for OUTBOUND threat types (see
+    /// [`is_outbound_threat_type`]).
     well_known_destinations: Vec<IpNet>,
+    /// v2.6.1 extra safety-pin CIDRs (`[network] excluded_destinations`:
+    /// loopback / link-local). Unlike `well_known_destinations` these are
+    /// enforced for every direction.
+    never_block_extra: Vec<IpNet>,
+    /// v4: CIDRs never auto-blocked for INBOUND threat types
+    /// (`response.inbound_never_block`, Cloudflare edges by default).
+    inbound_never_block: Vec<IpNet>,
+    /// v4: reverse+forward DNS crawler verification with a 24 h cache.
+    crawler: crawler::CrawlerVerifier,
     /// Set of threat type config keys that should trigger first-offense
     /// permanent ban (v2.6.0 Bucket B). HashSet for O(1) lookup.
     zero_tolerance_threats: HashSet<String>,
-    /// Firewall backend (iptables, nftables, or ufw).
+    /// Firewall backend (nftset, iptables, nftables, or ufw).
     firewall: Box<dyn FirewallBackend>,
     /// Parsed default block duration.
     block_duration: Duration,
@@ -752,6 +696,87 @@ pub struct ResponseEngine {
     geoip: Option<crate::util::geoip::GeoIpLookup>,
 }
 
+/// Which backend `firewall_backend = "auto"` resolves to.
+fn choose_auto_backend(nft_available: bool) -> &'static str {
+    if nft_available {
+        "nftset"
+    } else {
+        "iptables"
+    }
+}
+
+/// Allow-list for the nftset `allow4`/`allow6` sets: the user whitelist
+/// plus `inbound_never_block`.
+fn nftset_allow_nets(config: &ResponseConfig) -> Vec<IpNet> {
+    let mut nets = ip::parse_whitelist(&config.whitelist);
+    nets.extend(ip::parse_whitelist(&config.inbound_never_block));
+    nets
+}
+
+/// Build and initialise the configured firewall backend. With "auto", a
+/// failing nftset initialisation falls back to iptables so the host is
+/// never left without a working backend.
+fn select_firewall_backend(
+    config: &ResponseConfig,
+    runner: Arc<dyn CommandRunner>,
+) -> Box<dyn FirewallBackend> {
+    let nftset = || -> Box<dyn FirewallBackend> {
+        Box::new(NftSetBackend::new(
+            runner.clone(),
+            nftset_allow_nets(config),
+            GuardOptions {
+                preemptive_feed_block: config.preemptive_feed_block,
+                port_scan_detect: config.port_scan_kernel_detect,
+            },
+        ))
+    };
+    let mode = config.firewall_backend.as_str();
+    let is_auto = mode == "auto";
+    let resolved = if is_auto {
+        let choice = choose_auto_backend(nftset::is_available(&*runner));
+        info!(backend = choice, "firewall_backend = auto");
+        choice
+    } else {
+        mode
+    };
+    let firewall: Box<dyn FirewallBackend> = match resolved {
+        "nftset" => nftset(),
+        "nftables" => Box::new(NftablesBackend),
+        "ufw" => Box::new(UfwBackend),
+        _ => Box::new(IptablesBackend::new(runner.clone())), // default to iptables
+    };
+
+    // Initialise the firewall backend (best-effort; failure is logged but
+    // not fatal so non-root test runs still work).
+    match firewall.init() {
+        Ok(()) => firewall,
+        Err(e) if is_auto && firewall.name() == "nftset" => {
+            warn!(error = %e, "nftset initialisation failed; falling back to iptables");
+            let ipt = IptablesBackend::new(runner);
+            if let Err(e) = ipt.init() {
+                warn!(error = %e, "Firewall backend initialisation failed (may need root)");
+            }
+            Box::new(ipt)
+        }
+        Err(e) => {
+            warn!(error = %e, backend = firewall.name(), "Firewall backend initialisation failed (may need root)");
+            firewall
+        }
+    }
+}
+
+/// Remaining lifetime of a block entry (`None` = permanent). Entries that
+/// are already past their expiry get a 1 s floor so a kernel timeout is
+/// never zero.
+pub fn remaining_duration(entry: &BlockEntry) -> Option<Duration> {
+    entry.expires_at.map(|exp| {
+        (exp - Utc::now())
+            .to_std()
+            .unwrap_or(Duration::from_secs(1))
+            .max(Duration::from_secs(1))
+    })
+}
+
 impl ResponseEngine {
     pub fn new(config: ResponseConfig, data_dir: PathBuf) -> Self {
         Self::new_with_extra_safety_pin(config, data_dir, &[])
@@ -759,16 +784,31 @@ impl ResponseEngine {
 
     /// v2.6.1: like `new`, but the caller supplies additional CIDR strings
     /// to merge into the safety-pin list (typically
-    /// `[network] excluded_destinations`). The merged list is treated
-    /// uniformly: any block attempt against an IP in the merged list returns
-    /// `BlockOutcome::SafetyPinInfrastructure` and never installs a firewall
-    /// rule. Reusing the safety-pin mechanism rather than introducing a
-    /// parallel "loopback skip" path means there is exactly one place in
-    /// `block_ip()` that can let a never-block CIDR through.
+    /// `[network] excluded_destinations`). Any block attempt against an IP
+    /// in this list returns `BlockOutcome::SafetyPinInfrastructure` and
+    /// never installs a firewall rule, whatever the threat direction.
     pub fn new_with_extra_safety_pin(
         config: ResponseConfig,
         data_dir: PathBuf,
         extra_safety_pin_cidrs: &[String],
+    ) -> Self {
+        let firewall = select_firewall_backend(&config, runner::system_runner());
+        Self::assemble(
+            config,
+            data_dir,
+            extra_safety_pin_cidrs,
+            firewall,
+            crawler::default_resolver(),
+        )
+    }
+
+    /// Shared constructor body (also used by tests with mock backends).
+    fn assemble(
+        config: ResponseConfig,
+        data_dir: PathBuf,
+        extra_safety_pin_cidrs: &[String],
+        firewall: Box<dyn FirewallBackend>,
+        resolver: Arc<dyn crawler::CrawlerResolver>,
     ) -> Self {
         // Parse whitelist CIDRs at construction time.
         let whitelist = ip::parse_whitelist(&config.whitelist);
@@ -777,18 +817,19 @@ impl ResponseEngine {
         // same parser as whitelist — invalid entries are logged and skipped,
         // never fail the startup. See docs/specs/2026-04-05-aegis-v2-design.md §2.
         let mut well_known_destinations = ip::parse_whitelist(&config.well_known_destinations);
-        let extra = ip::parse_whitelist(extra_safety_pin_cidrs);
-        if !extra.is_empty() {
+        let never_block_extra = ip::parse_whitelist(extra_safety_pin_cidrs);
+        if !never_block_extra.is_empty() {
             info!(
-                count = extra.len(),
+                count = never_block_extra.len(),
                 "Merging [network] excluded_destinations into safety pin (loopback/link-local)"
             );
-            well_known_destinations.extend(extra);
+            well_known_destinations.extend(never_block_extra.iter().copied());
         }
         info!(
             count = well_known_destinations.len(),
             "Loaded well_known_destinations safety pin CIDR list"
         );
+        let inbound_never_block = ip::parse_whitelist(&config.inbound_never_block);
 
         // Build the zero-tolerance threat type set (v2.6.0 Bucket B).
         let zero_tolerance_threats: HashSet<String> =
@@ -798,19 +839,6 @@ impl ResponseEngine {
                 types = ?zero_tolerance_threats,
                 "Zero-tolerance threat types enabled (first offense = permanent ban)"
             );
-        }
-
-        // Select firewall backend based on configuration.
-        let firewall: Box<dyn FirewallBackend> = match config.firewall_backend.as_str() {
-            "nftables" => Box::new(NftablesBackend),
-            "ufw" => Box::new(UfwBackend),
-            _ => Box::new(IptablesBackend), // default to iptables
-        };
-
-        // Initialise the firewall backend (best-effort; failure is logged but
-        // not fatal so non-root test runs still work).
-        if let Err(e) = firewall.init() {
-            warn!(error = %e, "Firewall backend initialisation failed (may need root)");
         }
 
         // Parse default block duration; fall back to 24 hours.
@@ -836,10 +864,16 @@ impl ResponseEngine {
             None
         };
 
+        let crawler =
+            crawler::CrawlerVerifier::new(config.verified_crawler_domains.clone(), resolver);
+
         Self {
             config,
             whitelist,
             well_known_destinations,
+            never_block_extra,
+            inbound_never_block,
+            crawler,
             zero_tolerance_threats,
             firewall,
             block_duration,
@@ -847,6 +881,21 @@ impl ResponseEngine {
             data_dir,
             geoip,
         }
+    }
+
+    /// Name of the active firewall backend ("nftset", "iptables", ...).
+    pub fn firewall_backend_name(&self) -> &'static str {
+        self.firewall.name()
+    }
+
+    /// Backend name and per-set element counts, for the dashboard.
+    pub fn firewall_stats(&self) -> FirewallStats {
+        self.firewall.stats()
+    }
+
+    /// Parsed `inbound_never_block` CIDRs.
+    pub fn inbound_never_block(&self) -> &[IpNet] {
+        &self.inbound_never_block
     }
 
     /// Accessor for the safety pin CIDR list (for tests and the drift
@@ -1012,7 +1061,10 @@ impl ResponseEngine {
         // Fires before the action so the user sees it immediately even if
         // the kill/block fails. notify_action_taken() filters internally to
         // Kill/Block/BlockAndKill — for Log/Alert/Quarantine this is a no-op.
-        if self.config.desktop_notifications {
+        //
+        // Never under `cfg(test)`: unit tests must not pop real
+        // notifications in the developer's desktop session.
+        if self.config.desktop_notifications && !cfg!(test) {
             // Best-effort: never let a notification problem propagate.
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 notify::notify_action_taken(event, &action);
@@ -1022,6 +1074,12 @@ impl ResponseEngine {
 
         // Config key for the current threat type (used for zero-tolerance check).
         let threat_key = threat_type_to_config_key(&event.threat_type);
+        // v4: direction decides which safety pin applies.
+        let direction = event_direction(event);
+        if matches!(action, ResponseAction::Block | ResponseAction::BlockAndKill) {
+            // Fill the crawler cache before the (sync) block_ip consults it.
+            self.prefetch_crawler_verification(event).await;
+        }
 
         match action {
             ResponseAction::Log => {
@@ -1035,8 +1093,13 @@ impl ResponseEngine {
             }
             ResponseAction::Block => {
                 if let Some(source_ip) = event.source_ip {
-                    let outcome =
-                        self.block_ip(source_ip, &event.description, Some(&threat_key), state)?;
+                    let outcome = self.block_ip_directed(
+                        source_ip,
+                        &event.description,
+                        Some(&threat_key),
+                        direction,
+                        state,
+                    )?;
                     Ok(outcome.describe(source_ip))
                 } else {
                     Ok(format!("Alert (no IP to block): {}", event.description))
@@ -1049,8 +1112,13 @@ impl ResponseEngine {
             ResponseAction::BlockAndKill => {
                 let mut msg = String::new();
                 if let Some(source_ip) = event.source_ip {
-                    let outcome =
-                        self.block_ip(source_ip, &event.description, Some(&threat_key), state)?;
+                    let outcome = self.block_ip_directed(
+                        source_ip,
+                        &event.description,
+                        Some(&threat_key),
+                        direction,
+                        state,
+                    )?;
                     msg.push_str(&outcome.describe(source_ip));
                     msg.push_str("; ");
                 }
@@ -1065,37 +1133,88 @@ impl ResponseEngine {
         }
     }
 
+    /// v4: warm the crawler-verification cache for an event that is about
+    /// to be blocked. Cheap no-op unless the event is an inbound threat
+    /// from a public, non-exempt IP that would be blocked. Call this before
+    /// taking the state lock (DNS can take a few seconds; bounded at 4 s).
+    pub async fn prefetch_crawler_verification(&self, event: &ThreatEvent) {
+        if !self.config.enabled || self.config.dry_run {
+            return;
+        }
+        let Some(source_ip) = event.source_ip else {
+            return;
+        };
+        if !matches!(
+            self.determine_action(event),
+            ResponseAction::Block | ResponseAction::BlockAndKill
+        ) {
+            return;
+        }
+        if event_direction(event) != ThreatDirection::Inbound {
+            return;
+        }
+        let ip = ip::canonicalize(source_ip);
+        if ip::is_private(&ip)
+            || ip::is_whitelisted(&ip, &self.whitelist)
+            || ip::is_whitelisted(&ip, &self.never_block_extra)
+            || ip::is_whitelisted(&ip, &self.inbound_never_block)
+        {
+            return;
+        }
+        let _ = self.crawler.verify(ip).await;
+    }
+
     /// Block an IP address via the configured firewall backend.
     ///
-    /// ## v2.6.0 changes
-    ///
-    /// - **New parameter** `threat_type_key`: the config key (e.g. `"path_traversal"`,
-    ///   `"brute_force"`) of the detection that triggered this block. Used to
-    ///   check against `response.zero_tolerance_threats` (Bucket B). Can be
-    ///   `None` for manual/CLI blocks where zero-tolerance doesn't apply.
-    /// - **New return type** `Result<BlockOutcome, anyhow::Error>`: lets callers
-    ///   tell "actually blocked" apart from "skipped because whitelisted /
-    ///   rate-limited / safety-pinned". Old behavior of "return Ok(()) on any
-    ///   non-fatal skip" made the response log dishonest.
-    ///
-    /// ## Order of checks (matters for correctness)
-    ///
-    /// 1. Already blocked? → `AlreadyBlocked` (idempotent)
-    /// 2. In user whitelist? → `Whitelisted` (user decision wins)
-    /// 3. In well_known_destinations? → `SafetyPinInfrastructure` (Bucket A)
-    /// 4. Rate limit? → `RateLimited`
-    /// 5. Firewall call (may fail)
-    /// 6. Zero-tolerance or strike-based escalation → `Blocked` or
-    ///    `BlockedPermanentZeroTolerance` (Bucket B)
-    ///
-    /// Whitelist wins over safety pin so a user who has explicitly whitelisted
-    /// an IP sees consistent behavior. Safety pin wins over rate limit so
-    /// infrastructure hits don't consume the rate-limit budget.
+    /// The direction is derived from the threat type key alone (see
+    /// [`classify_direction`]); `respond()` uses [`Self::block_ip_directed`]
+    /// so it can also honour an event's `direction` detail. Test-only
+    /// convenience; production goes through `respond()`.
+    #[cfg(test)]
     fn block_ip(
         &self,
         ip_addr: IpAddr,
         reason: &str,
         threat_type_key: Option<&str>,
+        state: &mut AppState,
+    ) -> Result<BlockOutcome> {
+        let direction = classify_direction(threat_type_key, None);
+        self.block_ip_directed(ip_addr, reason, threat_type_key, direction, state)
+    }
+
+    /// Block an IP address via the configured firewall backend.
+    ///
+    /// ## v2.6.0 changes
+    ///
+    /// - **Parameter** `threat_type_key`: the config key (e.g. `"path_traversal"`,
+    ///   `"brute_force"`) of the detection that triggered this block. Used to
+    ///   check against `response.zero_tolerance_threats` (Bucket B). Can be
+    ///   `None` for manual/CLI blocks where zero-tolerance doesn't apply.
+    /// - **Return type** `Result<BlockOutcome, anyhow::Error>`: lets callers
+    ///   tell "actually blocked" apart from "skipped because whitelisted /
+    ///   rate-limited / safety-pinned".
+    ///
+    /// ## Order of checks (matters for correctness)
+    ///
+    /// 1. Already blocked? → `AlreadyBlocked` (idempotent)
+    /// 2. In user whitelist? → `Whitelisted` (user decision wins)
+    /// 3. In `[network] excluded_destinations` (loopback/link-local)? →
+    ///    `SafetyPinInfrastructure`, any direction
+    /// 4. v4 direction-aware pin:
+    ///    - outbound types: `well_known_destinations` → `SafetyPinInfrastructure`
+    ///    - inbound types: `inbound_never_block` → `SafetyPinInfrastructure`,
+    ///      then a cached verified crawler → `VerifiedCrawler`
+    /// 5. Rate limit? → `RateLimited`
+    /// 6. Expiry decision (zero-tolerance / strikes / default)
+    /// 7. Firewall call with that duration (may fail → state untouched)
+    /// 8. Strike bookkeeping + state entry → `Blocked` or
+    ///    `BlockedPermanentZeroTolerance`
+    fn block_ip_directed(
+        &self,
+        ip_addr: IpAddr,
+        reason: &str,
+        threat_type_key: Option<&str>,
+        direction: ThreatDirection,
         state: &mut AppState,
     ) -> Result<BlockOutcome> {
         // Validate by round-tripping through IpAddr (already guaranteed by
@@ -1106,7 +1225,7 @@ impl ResponseEngine {
             .parse()
             .context("IP address validation failed")?;
 
-        // (1) Skip if this IP is already blocked (prevents duplicate iptables rules).
+        // (1) Skip if this IP is already blocked (prevents duplicate rules).
         if state.is_ip_blocked(&validated) {
             info!(ip = %validated, "IP already blocked, skipping duplicate");
             return Ok(BlockOutcome::AlreadyBlocked);
@@ -1118,27 +1237,64 @@ impl ResponseEngine {
             return Ok(BlockOutcome::Whitelisted);
         }
 
-        // (3) v2.6.0 Bucket A safety pin — check well-known infrastructure list.
-        // If an IP is in a shipped CDN/cloud/code-host CIDR, we refuse to
-        // auto-block it. This prevents the class of bug documented in
-        // docs/TRIAGE_PHASE_A0.md where Aegis firewalls legitimate
-        // CloudFront/GitHub/Anthropic endpoints based on noisy threat intel.
-        //
-        // The detection itself still gets recorded in threats.jsonl (the
-        // caller emits the ThreatEvent before calling us). We just refuse
-        // to install the firewall rule.
-        if self.is_well_known_destination(&validated) {
+        // (3) Direction-independent never-block list (loopback/link-local).
+        if ip::is_whitelisted(&validated, &self.never_block_extra) {
             let provider = self.describe_well_known_destination(&validated);
             warn!(
                 ip = %validated,
                 provider = %provider,
                 reason = reason,
-                "SAFETY PIN ACTIVATED: refusing to auto-block well-known infrastructure IP"
+                "SAFETY PIN ACTIVATED: refusing to auto-block excluded destination"
             );
             return Ok(BlockOutcome::SafetyPinInfrastructure(provider));
         }
 
-        // (4) Rate limiting: prune entries older than 60 seconds, then check
+        // (4) v4 direction-aware safety pin.
+        match direction {
+            ThreatDirection::Outbound => {
+                // v2.6.0 Bucket A: never firewall CDN/cloud/code-host
+                // destinations the host itself talks to (TRIAGE_PHASE_A0).
+                if self.is_well_known_destination(&validated) {
+                    let provider = self.describe_well_known_destination(&validated);
+                    warn!(
+                        ip = %validated,
+                        provider = %provider,
+                        reason = reason,
+                        "SAFETY PIN ACTIVATED: refusing to auto-block well-known infrastructure IP"
+                    );
+                    return Ok(BlockOutcome::SafetyPinInfrastructure(provider));
+                }
+            }
+            ThreatDirection::Inbound => {
+                // Inbound attackers on GCP/AWS/etc. are fair game (F2);
+                // only CDN edges that proxy our own sites and verified
+                // search crawlers are exempt.
+                if ip::is_whitelisted(&validated, &self.inbound_never_block) {
+                    let provider = format!(
+                        "inbound_never_block: {}",
+                        self.describe_well_known_destination(&validated)
+                    );
+                    warn!(
+                        ip = %validated,
+                        provider = %provider,
+                        reason = reason,
+                        "SAFETY PIN ACTIVATED: refusing to auto-block inbound_never_block IP"
+                    );
+                    return Ok(BlockOutcome::SafetyPinInfrastructure(provider));
+                }
+                if let Some(host) = self.crawler.cached_crawler(&validated) {
+                    info!(
+                        ip = %validated,
+                        host = %host,
+                        reason = reason,
+                        "Verified search-engine crawler, skipping block"
+                    );
+                    return Ok(BlockOutcome::VerifiedCrawler(host));
+                }
+            }
+        }
+
+        // (5) Rate limiting: prune entries older than 60 seconds, then check
         // whether we've exceeded the configured maximum.
         {
             let mut recent = self.recent_blocks.lock().unwrap();
@@ -1160,31 +1316,39 @@ impl ResponseEngine {
             recent.push_back(Instant::now());
         }
 
-        // (5) Execute the firewall block.
+        // (6) Decide the expiry without mutating state, so a failed
+        // firewall call leaves strikes untouched (same as before v4).
+        //
+        // Zero-tolerance (Bucket B) short-circuits to a permanent ban.
+        // Otherwise the repeat-offender strike counter decides: this block
+        // will be strike number `strike_count + 1`.
+        let is_zero_tol = threat_type_key
+            .map(|k| self.is_zero_tolerance(k))
+            .unwrap_or(false);
+        let window = Scheduler::parse_duration(&self.config.repeat_offender_window)
+            .map(|d| chrono::Duration::from_std(d).unwrap_or(chrono::Duration::days(30)))
+            .unwrap_or(chrono::Duration::days(30));
+        let threshold = self.config.repeat_offender_threshold;
+        let permanent = is_zero_tol
+            || (threshold > 0
+                && (state.is_escalated(&validated)
+                    || state.strike_count(&validated, window) + 1 >= threshold as usize));
+        let kernel_duration = if permanent {
+            None
+        } else {
+            Some(self.block_duration)
+        };
+
+        // (7) Execute the firewall block (nftset: element with timeout).
         info!(ip = %validated, reason = reason, "Blocking IP address");
-        if let Err(e) = self.firewall.block_ip(&validated) {
+        if let Err(e) = self.firewall.block_ip_for(&validated, kernel_duration) {
             error!(ip = %validated, error = %e, "Firewall block failed — IP NOT added to block list");
             return Err(e);
         }
 
-        // (6) Determine expires_at: zero-tolerance, strike escalation, or default.
-        //
-        // Zero-tolerance (Bucket B) short-circuits the normal logic: if the
-        // threat type is in the user's zero_tolerance_threats list, we
-        // immediately promote to permanent ban and mark the IP as escalated.
-        //
-        // Otherwise, the existing repeat-offender strike counter decides.
-        let is_zero_tol = threat_type_key
-            .map(|k| self.is_zero_tolerance(k))
-            .unwrap_or(false);
-
-        let expires_at = if is_zero_tol {
-            // Zero-tolerance path: permanent ban on first offense.
-            let window = Scheduler::parse_duration(&self.config.repeat_offender_window)
-                .map(|d| chrono::Duration::from_std(d).unwrap_or(chrono::Duration::days(30)))
-                .unwrap_or(chrono::Duration::days(30));
-            // Record a strike so the history is complete, then immediately
-            // escalate (bypassing the threshold check).
+        // (8) Strike bookkeeping.
+        if is_zero_tol {
+            // Record a strike so the history is complete, then escalate.
             let _strike_count = state.record_strike(validated, reason, window);
             if !state.is_escalated(&validated) {
                 state.mark_escalated(&validated);
@@ -1194,42 +1358,29 @@ impl ResponseEngine {
                 threat_type = ?threat_type_key,
                 "ZERO-TOLERANCE: permanent ban on first offense"
             );
+        } else if threshold > 0 {
+            let strike_count = state.record_strike(validated, reason, window);
+            if permanent {
+                if !state.is_escalated(&validated) {
+                    state.mark_escalated(&validated);
+                }
+                info!(
+                    ip = %validated,
+                    strikes = strike_count,
+                    threshold = threshold,
+                    "Repeat offender escalated to permanent ban"
+                );
+            }
+        }
+
+        let expires_at = if permanent {
             None
         } else {
-            let threshold = self.config.repeat_offender_threshold;
-            if threshold > 0 {
-                let window = Scheduler::parse_duration(&self.config.repeat_offender_window)
-                    .map(|d| chrono::Duration::from_std(d).unwrap_or(chrono::Duration::days(30)))
-                    .unwrap_or(chrono::Duration::days(30));
-
-                let strike_count = state.record_strike(validated, reason, window);
-
-                if state.is_escalated(&validated) || strike_count >= threshold as usize {
-                    if !state.is_escalated(&validated) {
-                        state.mark_escalated(&validated);
-                    }
-                    info!(
-                        ip = %validated,
-                        strikes = strike_count,
-                        threshold = threshold,
-                        "Repeat offender escalated to permanent ban"
-                    );
-                    None // permanent
-                } else {
-                    Some(
-                        Utc::now()
-                            + chrono::Duration::from_std(self.block_duration)
-                                .unwrap_or_else(|_| chrono::Duration::hours(24)),
-                    )
-                }
-            } else {
-                // Escalation disabled — use default duration.
-                Some(
-                    Utc::now()
-                        + chrono::Duration::from_std(self.block_duration)
-                            .unwrap_or_else(|_| chrono::Duration::hours(24)),
-                )
-            }
+            Some(
+                Utc::now()
+                    + chrono::Duration::from_std(self.block_duration)
+                        .unwrap_or_else(|_| chrono::Duration::hours(24)),
+            )
         };
 
         let entry = BlockEntry {
@@ -1324,7 +1475,8 @@ impl ResponseEngine {
                         state.blocked_ips.remove(&canonical);
                         continue;
                     }
-                    if let Err(e) = self.firewall.block_ip(ip) {
+                    let duration = state.blocked_ips.get(ip).and_then(remaining_duration);
+                    if let Err(e) = self.firewall.block_ip_for(ip, duration) {
                         warn!(ip = %ip, error = %e, "Reconcile: failed to re-add missing firewall rule");
                     } else {
                         info!(ip = %ip, "Reconcile: re-added missing firewall rule");
@@ -1362,6 +1514,14 @@ impl ResponseEngine {
     /// incident happened in a related path; this guard keeps CLI and
     /// restoration honest even if persisted state has been corrupted.
     pub fn block_ip_firewall(&self, ip: &IpAddr) -> Result<()> {
+        self.block_ip_firewall_for(ip, None)
+    }
+
+    /// Like [`Self::block_ip_firewall`] with a kernel-side duration
+    /// (`None` = permanent). Only the nftset backend enforces durations in
+    /// the kernel; for the others the housekeeping tick removes expired
+    /// blocks.
+    pub fn block_ip_firewall_for(&self, ip: &IpAddr, duration: Option<Duration>) -> Result<()> {
         let validated: IpAddr = ip
             .to_string()
             .parse()
@@ -1381,7 +1541,35 @@ impl ResponseEngine {
             );
         }
         info!(ip = %validated, "Blocking IP address via firewall");
-        self.firewall.block_ip(&validated)
+        self.firewall.block_ip_for(&validated, duration)
+    }
+
+    /// Startup restore: re-install every persisted block (with its
+    /// remaining duration), skipping whitelisted entries. Backends may
+    /// batch this (nftset: one `nft -f -` transaction). Returns the number
+    /// of restored blocks.
+    pub fn restore_firewall_blocks(&self, active: &HashMap<IpAddr, BlockEntry>) -> usize {
+        let entries: Vec<(IpAddr, Option<Duration>)> = active
+            .iter()
+            .filter(|(ip, _)| !self.is_whitelisted(&ip::canonicalize(**ip)))
+            .map(|(ip, e)| (ip::canonicalize(*ip), remaining_duration(e)))
+            .collect();
+        self.firewall.restore_blocks(&entries)
+    }
+
+    /// v4: move a legacy iptables `AEGIS_BLOCK` chain into the nftset
+    /// sets (only IPs still active in `active`), then delete the chain and
+    /// its INPUT/DOCKER-USER jumps. No-op for other backends. Idempotent.
+    pub fn migrate_legacy_firewall(
+        &self,
+        active: &HashMap<IpAddr, BlockEntry>,
+    ) -> Option<LegacyMigrationReport> {
+        let entries: Vec<(IpAddr, Option<Duration>)> = active
+            .iter()
+            .filter(|(ip, _)| !self.is_whitelisted(&ip::canonicalize(**ip)))
+            .map(|(ip, e)| (ip::canonicalize(*ip), remaining_duration(e)))
+            .collect();
+        self.firewall.migrate_legacy(&entries)
     }
 
     /// Public helper so other modules (e.g. `Engine::new` during startup
@@ -1599,6 +1787,69 @@ impl ResponseEngine {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Traffic direction a threat describes, for the v4 safety pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreatDirection {
+    /// A remote host attacking us (scans, brute force, web exploits...).
+    Inbound,
+    /// The remote end of a connection this host initiated.
+    Outbound,
+}
+
+/// Threat type keys whose `source_ip` is the remote end of a connection
+/// this host opened. For these the `well_known_destinations` safety pin
+/// stays on, so a false positive can never firewall a CDN, GitHub or an
+/// API the owner depends on ("outbound connectivity must never break").
+///
+/// Spec list: `c2_beacon`, `suspicious_connection`,
+/// `new_outbound_destination`, `dns_*`, `data_exfiltration`, outbound
+/// `threat_intel_match`. Also included, for the same reason:
+/// `dga_domain` (DNS-derived), `tor_exit` (same socket matching as
+/// threat_intel_match), `reverse_shell` and `crypto_miner` (the process
+/// dials out to the remote; the process itself is killed anyway).
+pub fn is_outbound_threat_type(key: &str) -> bool {
+    matches!(
+        key,
+        "c2_beacon"
+            | "suspicious_connection"
+            | "new_outbound_destination"
+            | "data_exfiltration"
+            | "threat_intel_match"
+            | "tor_exit"
+            | "dga_domain"
+            | "reverse_shell"
+            | "crypto_miner"
+    ) || key.starts_with("dns_")
+}
+
+/// Classify a threat. `direction_hint` (an event's `direction` detail) is
+/// honoured only for feed-match types (`threat_intel_match`, `tor_exit`),
+/// whose direction depends on where the IP was seen: a feed hit on a web
+/// or auth log IP (`direction = "inbound"`) is an inbound threat. With no
+/// key (manual blocks) the conservative outbound pin applies.
+pub fn classify_direction(key: Option<&str>, direction_hint: Option<&str>) -> ThreatDirection {
+    let Some(key) = key else {
+        return ThreatDirection::Outbound;
+    };
+    if matches!(key, "threat_intel_match" | "tor_exit") && direction_hint == Some("inbound") {
+        return ThreatDirection::Inbound;
+    }
+    if is_outbound_threat_type(key) {
+        ThreatDirection::Outbound
+    } else {
+        ThreatDirection::Inbound
+    }
+}
+
+/// Direction of a concrete event (type key + `direction` detail).
+fn event_direction(event: &ThreatEvent) -> ThreatDirection {
+    let key = threat_type_to_config_key(&event.threat_type);
+    classify_direction(
+        Some(&key),
+        event.details.get("direction").map(String::as_str),
+    )
+}
+
 /// Convert a ThreatType to the config key used in response.overrides.
 fn threat_type_to_config_key(tt: &ThreatType) -> String {
     match tt {
@@ -1685,25 +1936,27 @@ mod tests {
         }
 
         fn for_test_with_extra_safety_pin(config: ResponseConfig, extra: &[String]) -> Self {
-            let whitelist = ip::parse_whitelist(&config.whitelist);
-            let mut well_known_destinations = ip::parse_whitelist(&config.well_known_destinations);
-            well_known_destinations.extend(ip::parse_whitelist(extra));
-            let zero_tolerance_threats: HashSet<String> =
-                config.zero_tolerance_threats.iter().cloned().collect();
-            let firewall: Box<dyn FirewallBackend> = Box::new(NoOpBackend);
-            let block_duration = Scheduler::parse_duration(&config.default_block_duration)
-                .unwrap_or(Duration::from_secs(86400));
-            Self {
+            Self::assemble(
                 config,
-                whitelist,
-                well_known_destinations,
-                zero_tolerance_threats,
-                firewall,
-                block_duration,
-                recent_blocks: std::sync::Mutex::new(VecDeque::new()),
-                data_dir: std::path::PathBuf::from("/tmp/aegis-test"),
-                geoip: None,
-            }
+                std::path::PathBuf::from("/tmp/aegis-test"),
+                extra,
+                Box::new(NoOpBackend),
+                Arc::new(crawler::NullResolver),
+            )
+        }
+
+        /// Test constructor with a custom crawler resolver.
+        fn for_test_with_resolver(
+            config: ResponseConfig,
+            resolver: Arc<dyn crawler::CrawlerResolver>,
+        ) -> Self {
+            Self::assemble(
+                config,
+                std::path::PathBuf::from("/tmp/aegis-test"),
+                &[],
+                Box::new(NoOpBackend),
+                resolver,
+            )
         }
     }
 
@@ -2346,6 +2599,7 @@ Anywhere (v6)              DENY IN     2001:db8::1
         pub live_ips: std::sync::Mutex<Vec<IpAddr>>,
         pub block_calls: std::sync::Mutex<Vec<IpAddr>>,
         pub unblock_calls: std::sync::Mutex<Vec<IpAddr>>,
+        pub durations: std::sync::Mutex<Vec<(IpAddr, Option<Duration>)>>,
     }
 
     impl FirewallBackend for MockFirewall {
@@ -2356,6 +2610,10 @@ Anywhere (v6)              DENY IN     2001:db8::1
             self.block_calls.lock().unwrap().push(*ip);
             self.live_ips.lock().unwrap().push(*ip);
             Ok(())
+        }
+        fn block_ip_for(&self, ip: &IpAddr, duration: Option<Duration>) -> Result<()> {
+            self.durations.lock().unwrap().push((*ip, duration));
+            self.block_ip(ip)
         }
         fn unblock_ip(&self, ip: &IpAddr) -> Result<()> {
             self.unblock_calls.lock().unwrap().push(*ip);
@@ -2375,12 +2633,8 @@ Anywhere (v6)              DENY IN     2001:db8::1
             live_ips: std::sync::Mutex::new(live_ips),
             block_calls: std::sync::Mutex::new(Vec::new()),
             unblock_calls: std::sync::Mutex::new(Vec::new()),
+            durations: std::sync::Mutex::new(Vec::new()),
         });
-        // Replicate for_test() but with our mock instead of NoOpBackend.
-        let whitelist = ip::parse_whitelist(&config.whitelist);
-        let well_known_destinations = ip::parse_whitelist(&config.well_known_destinations);
-        let zero_tolerance_threats: HashSet<String> =
-            config.zero_tolerance_threats.iter().cloned().collect();
         let firewall: Box<dyn FirewallBackend> = {
             // We need a Box<dyn FirewallBackend>, but we also want to keep
             // a handle to the mock for assertions. Use a newtype that delegates.
@@ -2392,6 +2646,9 @@ Anywhere (v6)              DENY IN     2001:db8::1
                 fn block_ip(&self, ip: &IpAddr) -> Result<()> {
                     self.0.block_ip(ip)
                 }
+                fn block_ip_for(&self, ip: &IpAddr, d: Option<Duration>) -> Result<()> {
+                    self.0.block_ip_for(ip, d)
+                }
                 fn unblock_ip(&self, ip: &IpAddr) -> Result<()> {
                     self.0.unblock_ip(ip)
                 }
@@ -2401,19 +2658,13 @@ Anywhere (v6)              DENY IN     2001:db8::1
             }
             Box::new(BackendDelegate(mock.clone()))
         };
-        let block_duration = Scheduler::parse_duration(&config.default_block_duration)
-            .unwrap_or(Duration::from_secs(86400));
-        let engine = ResponseEngine {
+        let engine = ResponseEngine::assemble(
             config,
-            whitelist,
-            well_known_destinations,
-            zero_tolerance_threats,
+            std::path::PathBuf::from("/tmp/aegis-test"),
+            &[],
             firewall,
-            block_duration,
-            recent_blocks: std::sync::Mutex::new(VecDeque::new()),
-            data_dir: std::path::PathBuf::from("/tmp/aegis-test"),
-            geoip: None,
-        };
+            Arc::new(crawler::NullResolver),
+        );
         (engine, mock)
     }
 
@@ -2665,5 +2916,444 @@ Anywhere (v6)              DENY IN     2001:db8::1
         // IPv4-mapped loopback — the original bug
         assert!(engine.is_whitelisted(&"::ffff:127.0.0.1".parse().unwrap()));
         assert!(!engine.is_whitelisted(&"8.8.8.8".parse().unwrap()));
+    }
+
+    // -----------------------------------------------------------------------
+    // v4 WP-A: direction-aware safety pin, crawler verification, backends
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_outbound_threat_type_classification() {
+        for k in [
+            "c2_beacon",
+            "suspicious_connection",
+            "new_outbound_destination",
+            "dns_tunneling",
+            "dns_anything_new",
+            "data_exfiltration",
+            "threat_intel_match",
+            "dga_domain",
+            "reverse_shell",
+            "crypto_miner",
+        ] {
+            assert!(is_outbound_threat_type(k), "{k} should be outbound");
+        }
+        for k in [
+            "scanner_probe",
+            "brute_force",
+            "port_scan",
+            "path_traversal",
+            "sqli_attempt",
+            "web_ddos",
+            "syn_flood",
+            "honeypot_connection",
+            "sensitive_file_probe",
+        ] {
+            assert!(!is_outbound_threat_type(k), "{k} should be inbound");
+        }
+    }
+
+    #[test]
+    fn test_classify_direction_hints() {
+        use ThreatDirection::*;
+        assert_eq!(classify_direction(None, None), Outbound);
+        assert_eq!(classify_direction(Some("scanner_probe"), None), Inbound);
+        assert_eq!(
+            classify_direction(Some("threat_intel_match"), None),
+            Outbound
+        );
+        assert_eq!(
+            classify_direction(Some("threat_intel_match"), Some("inbound")),
+            Inbound
+        );
+        // The hint cannot turn a genuinely outbound type inbound.
+        assert_eq!(
+            classify_direction(Some("c2_beacon"), Some("inbound")),
+            Outbound
+        );
+    }
+
+    #[test]
+    fn test_inbound_gcp_scanner_is_blocked_but_outbound_is_pinned() {
+        // F2: 34.64.0.0/10 is in well_known_destinations (GCP). An inbound
+        // scanner there must be blocked; an outbound beacon must not.
+        let engine = ResponseEngine::for_test(ResponseConfig::default());
+        let mut state = default_state();
+        let gcp: IpAddr = "34.70.12.34".parse().unwrap();
+        assert!(engine.is_well_known_destination(&gcp));
+
+        let out = engine
+            .block_ip(gcp, "beacon", Some("c2_beacon"), &mut state)
+            .unwrap();
+        assert!(matches!(out, BlockOutcome::SafetyPinInfrastructure(_)));
+        assert!(!state.is_ip_blocked(&gcp));
+
+        let out = engine
+            .block_ip(gcp, "GET /.env", Some("scanner_probe"), &mut state)
+            .unwrap();
+        assert_eq!(out, BlockOutcome::Blocked);
+        assert!(state.is_ip_blocked(&gcp));
+    }
+
+    #[test]
+    fn test_inbound_never_block_protects_cloudflare_edges() {
+        let engine = ResponseEngine::for_test(ResponseConfig::default());
+        let mut state = default_state();
+        for ip_s in ["173.245.48.10", "131.0.72.1", "2606:4700::1111"] {
+            let ip: IpAddr = ip_s.parse().unwrap();
+            let out = engine
+                .block_ip(ip, "probe via CF", Some("scanner_probe"), &mut state)
+                .unwrap();
+            match out {
+                BlockOutcome::SafetyPinInfrastructure(r) => {
+                    assert!(r.starts_with("inbound_never_block"), "{r}")
+                }
+                other => panic!("{ip_s}: expected inbound_never_block pin, got {other:?}"),
+            }
+        }
+        assert!(state.blocked_ips.is_empty());
+    }
+
+    #[test]
+    fn test_inbound_never_block_empty_allows_blocking() {
+        let mut config = ResponseConfig::default();
+        config.inbound_never_block.clear();
+        let engine = ResponseEngine::for_test(config);
+        let mut state = default_state();
+        let ip: IpAddr = "173.245.48.10".parse().unwrap();
+        let out = engine
+            .block_ip(ip, "x", Some("scanner_probe"), &mut state)
+            .unwrap();
+        assert_eq!(out, BlockOutcome::Blocked);
+    }
+
+    #[test]
+    fn test_excluded_destinations_pin_applies_to_inbound_too() {
+        let mut config = ResponseConfig::default();
+        config.whitelist.clear();
+        let engine = ResponseEngine::for_test_with_extra_safety_pin(
+            config,
+            &["127.0.0.0/8".into(), "fe80::/10".into()],
+        );
+        let mut state = default_state();
+        for ip_s in ["127.0.0.1", "fe80::1"] {
+            let out = engine
+                .block_ip(ip_s.parse().unwrap(), "x", Some("brute_force"), &mut state)
+                .unwrap();
+            assert!(matches!(out, BlockOutcome::SafetyPinInfrastructure(_)));
+        }
+        assert!(state.blocked_ips.is_empty());
+    }
+
+    #[test]
+    fn test_cached_verified_crawler_skips_inbound_block_only() {
+        let engine = ResponseEngine::for_test(ResponseConfig::default());
+        let mut state = default_state();
+        let bot: IpAddr = "66.249.66.1".parse().unwrap();
+        engine
+            .crawler
+            .insert_for_test(bot, Some("crawl-66-249-66-1.googlebot.com".into()));
+        let out = engine
+            .block_ip(bot, "404 burst", Some("scanner_probe"), &mut state)
+            .unwrap();
+        assert_eq!(
+            out,
+            BlockOutcome::VerifiedCrawler("crawl-66-249-66-1.googlebot.com".into())
+        );
+        assert!(!out.did_install_rule());
+        assert!(out.describe(bot).contains("verified search-engine crawler"));
+        assert!(!state.is_ip_blocked(&bot));
+    }
+
+    #[tokio::test]
+    async fn test_respond_verifies_crawler_before_blocking() {
+        let resolver = Arc::new(crawler::tests::MockResolver::new(
+            &[
+                ("66.249.66.1", "crawl-66-249-66-1.googlebot.com"),
+                ("34.70.1.2", "2.1.70.34.bc.googleusercontent.com"),
+            ],
+            &[
+                ("crawl-66-249-66-1.googlebot.com", "66.249.66.1"),
+                ("2.1.70.34.bc.googleusercontent.com", "34.70.1.2"),
+            ],
+        ));
+        let engine = ResponseEngine::for_test_with_resolver(ResponseConfig::default(), resolver);
+        let mut state = default_state();
+
+        let bot: IpAddr = "66.249.66.1".parse().unwrap();
+        let ev = ThreatEvent::new(ThreatType::ScannerProbe, "web", "probe")
+            .with_source_ip(bot)
+            .with_severity(ThreatSeverity::High);
+        let msg = engine.respond(&ev, &mut state).await.unwrap();
+        assert!(msg.contains("verified search-engine crawler"), "{msg}");
+        assert!(!state.is_ip_blocked(&bot));
+
+        // A GCP customer VM with a googleusercontent PTR gets blocked.
+        let vm: IpAddr = "34.70.1.2".parse().unwrap();
+        let ev = ThreatEvent::new(ThreatType::ScannerProbe, "web", "GET /.env")
+            .with_source_ip(vm)
+            .with_severity(ThreatSeverity::High);
+        let msg = engine.respond(&ev, &mut state).await.unwrap();
+        assert!(msg.contains("Blocked IP"), "{msg}");
+        assert!(state.is_ip_blocked(&vm));
+    }
+
+    #[tokio::test]
+    async fn test_respond_threat_intel_inbound_hint_bypasses_wkd() {
+        let mut config = ResponseConfig::default();
+        config
+            .overrides
+            .insert("threat_intel_match".into(), "block".into());
+        let engine = ResponseEngine::for_test(config);
+        let mut state = default_state();
+        let gcp: IpAddr = "34.70.12.34".parse().unwrap();
+
+        let outbound = ThreatEvent::new(ThreatType::ThreatIntelMatch, "threat_intel", "socket")
+            .with_source_ip(gcp);
+        engine.respond(&outbound, &mut state).await.unwrap();
+        assert!(!state.is_ip_blocked(&gcp));
+
+        let inbound = ThreatEvent::new(
+            ThreatType::ThreatIntelMatch,
+            "web",
+            "feed hit in access log",
+        )
+        .with_source_ip(gcp)
+        .with_detail("direction", "inbound");
+        engine.respond(&inbound, &mut state).await.unwrap();
+        assert!(state.is_ip_blocked(&gcp));
+    }
+
+    #[test]
+    fn test_block_ip_passes_duration_to_backend() {
+        let (engine, mock) = response_engine_with_mock_firewall(ResponseConfig::default(), vec![]);
+        let mut state = default_state();
+        let a: IpAddr = "185.156.73.233".parse().unwrap();
+        let b: IpAddr = "185.156.73.234".parse().unwrap();
+        engine
+            .block_ip(a, "bf", Some("brute_force"), &mut state)
+            .unwrap();
+        engine
+            .block_ip(b, "trav", Some("path_traversal"), &mut state)
+            .unwrap();
+        let d = mock.durations.lock().unwrap().clone();
+        assert_eq!(d, vec![(a, Some(Duration::from_secs(86400))), (b, None)]);
+    }
+
+    #[test]
+    fn test_block_ip_strike_escalation_sends_permanent_duration() {
+        let (engine, mock) = response_engine_with_mock_firewall(ResponseConfig::default(), vec![]);
+        let mut state = default_state();
+        let ip: IpAddr = "185.156.73.233".parse().unwrap();
+        // threshold = 3: third block is permanent.
+        for _ in 0..3 {
+            engine
+                .block_ip(ip, "bf", Some("brute_force"), &mut state)
+                .unwrap();
+            state.unblock_ip(&ip);
+        }
+        let d = mock.durations.lock().unwrap().clone();
+        assert_eq!(d.len(), 3);
+        assert!(d[0].1.is_some() && d[1].1.is_some());
+        assert_eq!(d[2].1, None);
+        assert!(state.is_escalated(&ip));
+    }
+
+    #[test]
+    fn test_failed_firewall_block_leaves_strikes_untouched() {
+        struct FailingBackend;
+        impl FirewallBackend for FailingBackend {
+            fn init(&self) -> Result<()> {
+                Ok(())
+            }
+            fn block_ip(&self, _ip: &IpAddr) -> Result<()> {
+                anyhow::bail!("nope")
+            }
+            fn unblock_ip(&self, _ip: &IpAddr) -> Result<()> {
+                Ok(())
+            }
+        }
+        let engine = ResponseEngine::assemble(
+            ResponseConfig::default(),
+            PathBuf::from("/tmp/aegis-test"),
+            &[],
+            Box::new(FailingBackend),
+            Arc::new(crawler::NullResolver),
+        );
+        let mut state = default_state();
+        let ip: IpAddr = "185.156.73.233".parse().unwrap();
+        assert!(engine
+            .block_ip(ip, "x", Some("path_traversal"), &mut state)
+            .is_err());
+        assert!(state.strike_history.is_empty());
+        assert!(!state.is_ip_blocked(&ip));
+    }
+
+    #[test]
+    fn test_restore_firewall_blocks_skips_whitelist_and_keeps_durations() {
+        let (engine, mock) = response_engine_with_mock_firewall(ResponseConfig::default(), vec![]);
+        let mut active = HashMap::new();
+        let perm: IpAddr = "203.0.113.1".parse().unwrap();
+        let temp: IpAddr = "203.0.113.2".parse().unwrap();
+        let lo: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        for (ip, exp) in [
+            (perm, None),
+            (temp, Some(Utc::now() + chrono::Duration::hours(1))),
+            (lo, None),
+        ] {
+            active.insert(
+                ip,
+                BlockEntry {
+                    ip,
+                    blocked_at: Utc::now(),
+                    expires_at: exp,
+                    reason: "t".into(),
+                    auto: true,
+                },
+            );
+        }
+        assert_eq!(engine.restore_firewall_blocks(&active), 2);
+        let d = mock.durations.lock().unwrap().clone();
+        assert_eq!(d.len(), 2);
+        assert!(d.contains(&(perm, None)));
+        let (_, temp_d) = d.iter().find(|(ip, _)| *ip == temp).unwrap();
+        let secs = temp_d.unwrap().as_secs();
+        assert!((3500..=3600).contains(&secs), "{secs}");
+    }
+
+    #[test]
+    fn test_remaining_duration_floor() {
+        let mut e = BlockEntry {
+            ip: "1.2.3.4".parse().unwrap(),
+            blocked_at: Utc::now(),
+            expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            reason: "t".into(),
+            auto: true,
+        };
+        assert_eq!(remaining_duration(&e), Some(Duration::from_secs(1)));
+        e.expires_at = None;
+        assert_eq!(remaining_duration(&e), None);
+    }
+
+    #[test]
+    fn test_reconcile_readds_missing_with_remaining_duration() {
+        let mut config = ResponseConfig::default();
+        config.auto_reconcile_firewall = true;
+        let (engine, mock) = response_engine_with_mock_firewall(config, vec![]);
+        let mut state = default_state();
+        let ip: IpAddr = "203.0.113.50".parse().unwrap();
+        state.block_ip(BlockEntry {
+            ip,
+            reason: "t".into(),
+            blocked_at: Utc::now(),
+            expires_at: Some(Utc::now() + chrono::Duration::minutes(10)),
+            auto: true,
+        });
+        engine.reconcile_firewall_state(&mut state);
+        let d = mock.durations.lock().unwrap().clone();
+        assert_eq!(d.len(), 1);
+        assert!(d[0].1.is_some_and(|d| d.as_secs() <= 600));
+    }
+
+    #[test]
+    fn test_choose_auto_backend() {
+        assert_eq!(choose_auto_backend(true), "nftset");
+        assert_eq!(choose_auto_backend(false), "iptables");
+    }
+
+    fn cfg_backend(mode: &str) -> ResponseConfig {
+        let mut c = ResponseConfig::default();
+        c.firewall_backend = mode.into();
+        c
+    }
+
+    #[test]
+    fn test_select_backend_auto_prefers_nftset() {
+        let m = runner::MockRunner::all_ok();
+        let fw = select_firewall_backend(&cfg_backend("auto"), m.clone());
+        assert_eq!(fw.name(), "nftset");
+        let cmds = m.cmdlines();
+        assert_eq!(cmds[0], "nft list tables");
+        assert!(cmds.contains(&"nft -f -".to_string()));
+        // The allow sets carry the whitelist and Cloudflare edges.
+        let ruleset = &m.stdins()[0];
+        assert!(ruleset.contains("192.168.0.0/16"));
+        assert!(ruleset.contains("173.245.48.0/20"));
+        assert!(ruleset.contains("2606:4700::/32"));
+    }
+
+    #[test]
+    fn test_select_backend_auto_without_nft_uses_iptables() {
+        let m = runner::MockRunner::new(|prog, _, _| {
+            if prog == "nft" {
+                Ok(runner::CmdOutput::fail("Operation not permitted"))
+            } else {
+                Ok(runner::CmdOutput::ok(""))
+            }
+        });
+        let fw = select_firewall_backend(&cfg_backend("auto"), m.clone());
+        assert_eq!(fw.name(), "iptables");
+        assert!(!m.cmdlines().iter().any(|c| c == "nft -f -"));
+    }
+
+    #[test]
+    fn test_select_backend_auto_falls_back_when_nftset_init_fails() {
+        let m = runner::MockRunner::new(|prog, args, _| {
+            if prog == "nft" && args.first() == Some(&"-f") {
+                Ok(runner::CmdOutput::fail("Error: syntax error"))
+            } else {
+                Ok(runner::CmdOutput::ok(""))
+            }
+        });
+        let fw = select_firewall_backend(&cfg_backend("auto"), m.clone());
+        assert_eq!(fw.name(), "iptables");
+        assert!(m.cmdlines().iter().any(|c| c.starts_with("iptables ")));
+    }
+
+    #[test]
+    fn test_select_backend_explicit_modes() {
+        let m = runner::MockRunner::all_ok();
+        assert_eq!(
+            select_firewall_backend(&cfg_backend("nftset"), m.clone()).name(),
+            "nftset"
+        );
+        assert!(!m.cmdlines().contains(&"nft list tables".to_string()));
+        assert_eq!(
+            select_firewall_backend(&cfg_backend("iptables"), runner::MockRunner::all_ok()).name(),
+            "iptables"
+        );
+    }
+
+    #[test]
+    fn test_default_backend_is_auto() {
+        assert_eq!(ResponseConfig::default().firewall_backend, "auto");
+    }
+
+    #[test]
+    fn test_engine_built_in_tests_never_runs_commands() {
+        // system_runner() is disabled under cfg(test): auto detection
+        // fails closed to iptables, whose init errors without spawning.
+        let engine = ResponseEngine::new(ResponseConfig::default(), PathBuf::from("/tmp/x"));
+        assert_eq!(engine.firewall_backend_name(), "iptables");
+    }
+
+    #[test]
+    fn test_firewall_stats_default_impl() {
+        let (engine, _mock) = response_engine_with_mock_firewall(
+            ResponseConfig::default(),
+            vec!["1.1.1.1".parse().unwrap(), "2.2.2.2".parse().unwrap()],
+        );
+        let stats = engine.firewall_stats();
+        assert_eq!(stats.backend, "custom");
+        assert_eq!(stats.sets.get("blocked"), Some(&2));
+    }
+
+    #[test]
+    fn test_notifications_are_disabled_in_tests() {
+        // Regression: `cargo test` used to pop real desktop notifications
+        // via notify-send from test_respond_path_traversal_*.
+        let ev = ThreatEvent::new(ThreatType::PathTraversal, "web", "x")
+            .with_source_ip("185.156.73.233".parse().unwrap());
+        assert!(!notify::notify_action_taken(&ev, &ResponseAction::Block));
     }
 }
