@@ -709,6 +709,10 @@ mod tests {
         let mut cfg = config_with_feeds(tmp.path());
         cfg.response.preemptive_feed_block = false;
         cfg.response.port_scan_kernel_action = "block".into();
+        // v4 (WP-F) default override is port_scan = "alert"; opt into block.
+        cfg.response
+            .overrides
+            .insert("port_scan".into(), "block".into());
         let runner = MockRunner::new(|_, args, _| {
             Ok(match args.get(5).copied() {
                 Some("probe4") => CmdOutput::ok(probe_json(&[("198.51.100.7", 1..=20)])),

@@ -3280,7 +3280,10 @@ Anywhere (v6)              DENY IN     2001:db8::1
 
     #[test]
     fn test_degraded_detail_routes_to_severity_defaults() {
-        let engine = ResponseEngine::for_test(ResponseConfig::default());
+        // v4 (WP-F) default override is port_scan = "alert"; opt into block.
+        let mut config = ResponseConfig::default();
+        config.overrides.insert("port_scan".into(), "block".into());
+        let engine = ResponseEngine::for_test(config);
         let ev = ThreatEvent::new(ThreatType::PortScan, "kernel_guard", "x")
             .with_source_ip("203.0.113.9".parse().unwrap())
             .with_severity(ThreatSeverity::Medium);

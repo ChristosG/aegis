@@ -158,6 +158,31 @@ fn validate_general(config: &AegisConfig, result: &mut ValidationResult) {
         }
     }
 
+    let mut intervals: Vec<_> = config.general.scan_intervals.iter().collect();
+    intervals.sort();
+    for (module, secs) in intervals {
+        if *secs < 1 {
+            result.errors.push(format!(
+                "[general.scan_intervals] '{}' = {}: minimum is 1 second",
+                module, secs
+            ));
+        }
+        if module != "default" && !valid_modules.contains(&module.as_str()) {
+            result.warnings.push(format!(
+                "[general.scan_intervals] Unknown module '{}' (ignored)",
+                module
+            ));
+        }
+    }
+
+    if config.general.config_version < crate::config::schema::CURRENT_CONFIG_VERSION {
+        result.warnings.push(format!(
+            "[general] config_version {} is older than {}: run 'sudo aegis config-upgrade'",
+            config.general.config_version,
+            crate::config::schema::CURRENT_CONFIG_VERSION
+        ));
+    }
+
     let valid_levels = ["trace", "debug", "info", "warn", "error"];
     if !valid_levels.contains(&config.general.log_level.as_str()) {
         result.errors.push(format!(
@@ -804,6 +829,69 @@ mod tests {
         config.general.log_level = "verbose".to_string();
         let result = validate_config(&config);
         assert!(result.errors.iter().any(|e| e.contains("log_level")));
+    }
+
+    #[test]
+    fn test_scan_intervals_validation() {
+        let mut config = AegisConfig::default();
+        assert!(validate_config(&config).errors.is_empty());
+        config.general.scan_intervals.insert("web".into(), 0);
+        config.general.scan_intervals.insert("bogus".into(), 5);
+        let result = validate_config(&config);
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.contains("scan_intervals") && e.contains("'web'")));
+        assert!(result.warnings.iter().any(|w| w.contains("'bogus'")));
+        // The engine never sees a zero period even when validation fails.
+        assert_eq!(
+            config.general.scan_interval_for("web"),
+            std::time::Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn test_scan_interval_defaults_and_fallbacks() {
+        use std::time::Duration;
+        let d = AegisConfig::default();
+        let g = &d.general;
+        assert_eq!(g.scan_interval_for("auth"), Duration::from_secs(2));
+        assert_eq!(g.scan_interval_for("web"), Duration::from_secs(2));
+        assert_eq!(g.scan_interval_for("network"), Duration::from_secs(15));
+        assert_eq!(g.scan_interval_for("process"), Duration::from_secs(15));
+        assert_eq!(g.scan_interval_for("threat_intel"), Duration::from_secs(30));
+        assert_eq!(g.scan_interval_for("anomaly"), Duration::from_secs(60));
+        assert_eq!(g.scan_interval_for("cert"), Duration::from_secs(60));
+
+        // A partial table overrides only what it lists.
+        let partial: AegisConfig =
+            toml::from_str("[general.scan_intervals]\nweb = 5\ndefault = 120\n").unwrap();
+        let g = &partial.general;
+        assert_eq!(g.scan_interval_for("web"), Duration::from_secs(5));
+        assert_eq!(g.scan_interval_for("auth"), Duration::from_secs(2));
+        assert_eq!(g.scan_interval_for("cert"), Duration::from_secs(120));
+
+        // Shipped file and Default agree.
+        let shipped: AegisConfig = toml::from_str(include_str!("../../aegis.toml")).unwrap();
+        assert_eq!(shipped.general.scan_intervals, d.general.scan_intervals);
+        assert_eq!(
+            shipped.general.config_version,
+            crate::config::schema::CURRENT_CONFIG_VERSION
+        );
+    }
+
+    #[test]
+    fn test_config_version_absent_is_legacy() {
+        let legacy: AegisConfig = toml::from_str("[general]\nlog_level = \"info\"\n").unwrap();
+        assert_eq!(legacy.general.config_version, 0);
+        assert!(validate_config(&legacy)
+            .warnings
+            .iter()
+            .any(|w| w.contains("config-upgrade")));
+        assert_eq!(
+            AegisConfig::default().general.config_version,
+            crate::config::schema::CURRENT_CONFIG_VERSION
+        );
     }
 
     #[test]

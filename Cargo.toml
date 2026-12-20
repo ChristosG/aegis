@@ -69,7 +69,7 @@ aya-log = { version = "0.2", optional = true }
 pnet = { version = "0.35", optional = true }
 
 # Optional YARA scanning
-yara-x = { version = "0.12", optional = true }
+yara-x = { version = "1", optional = true }
 
 # Optional gRPC server
 tonic = { version = "0.12", optional = true }

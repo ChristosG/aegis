@@ -223,14 +223,14 @@ impl ScanModule for AuthModule {
     }
 
     async fn scan(&self) -> Result<Vec<ThreatEvent>> {
-        tracing::info!(
+        tracing::debug!(
             "Running auth scan (brute_force_threshold={}, window={}s)",
             self.config.brute_force_threshold,
             self.config.brute_force_window
         );
         let threats = self.scan_files();
         self.with_analyzer(|a| a.prune(Utc::now()));
-        tracing::info!(count = threats.len(), "Auth scan complete");
+        super::log_scan_complete("auth", threats.len());
         Ok(threats)
     }
 

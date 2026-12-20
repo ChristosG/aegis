@@ -1020,7 +1020,7 @@ impl ScanModule for NetworkModule {
     }
 
     async fn scan(&self) -> Result<Vec<ThreatEvent>> {
-        info!(
+        debug!(
             "Running network scan (syn_flood_threshold={}, port_scan_threshold={})",
             self.config.syn_flood_threshold, self.config.port_scan_threshold
         );
@@ -1051,7 +1051,7 @@ impl ScanModule for NetworkModule {
             &listen_ports,
         ));
 
-        info!(count = threats.len(), "Network scan complete");
+        super::log_scan_complete("network", threats.len());
         Ok(threats)
     }
 
