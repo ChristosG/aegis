@@ -317,8 +317,9 @@ pub struct NetworkConfig {
     /// whose new outbound destinations never produce a "New Outbound
     /// Destination" event. An entry ending in `*` is a prefix match
     /// (`guardian-*` matches `guardian-2.10.8`). The ignore applies only
-    /// when the process's executable is a root-owned system binary (comm
-    /// is spoofable). Production showed ~34K of
+    /// when the process's executable is a root-owned system binary whose
+    /// basename matches the comm (or an entry) and is not an interpreter
+    /// or loader (comm is spoofable). Production showed ~34K of
     /// these events per two months from browsers, IDEs and chat apps.
     /// Only the new-outbound detector honours this list: C2 beacon,
     /// suspicious-outbound and threat-intel checks still see these processes.
@@ -492,7 +493,9 @@ pub struct ProcessConfig {
     /// treated as a build artefact only if (i) the process is root or a
     /// login user, (ii) the binary AND its directory are owned by the
     /// process uid, and (iii) a build tool (go, cargo, rustc, pytest, bazel,
-    /// nix) is an ancestor. Verified artefacts produce an Info, log-only
+    /// nix) is an ancestor whose exe basename matches its comm and whose
+    /// exe is a root-owned system binary or, owned by the same uid, lives in
+    /// ~/.cargo/bin, ~/.rustup/toolchains, ~/go, ~/sdk or ~/.local/go. Verified artefacts produce an Info, log-only
     /// event tagged `benign_build_artifact: true`; anything else is checked
     /// normally. Invalid regexes are rejected by config validation and
     /// skipped at runtime.
@@ -500,11 +503,13 @@ pub struct ProcessConfig {
     pub benign_exec_patterns: Vec<String>,
     /// v4 WP-D: never auto-kill a login user's (UID_MIN <= uid <= UID_MAX
     /// from /etc/login.defs) suspicious-binary process that descends from an
-    /// interactive session (gnome-session, gnome-shell, plasmashell,
-    /// systemd --user, tmux, screen, code, claude, cursor, terminal
-    /// emulators). A session ancestor only counts if its executable is a
-    /// root-owned system binary (comm can be spoofed); sshd and login are
-    /// not sessions (stolen credentials must not buy protection). Reverse
+    /// interactive session (gnome-session, gnome-shell, plasmashell, tmux,
+    /// screen, code, claude, cursor, terminal emulators). A session ancestor
+    /// only counts if its executable is a root-owned system binary whose
+    /// basename matches its comm (comm can be spoofed) and is not an
+    /// interpreter. Any sshd ancestor anywhere in the chain disables the
+    /// protection (stolen credentials must not buy it), and
+    /// `systemd --user` is not a session (`systemd-run --user`). Reverse
     /// shells and crypto miners are high-confidence and stay kill-bound.
     /// The detection still fires but is demoted to Medium/alert with
     /// `protected_user_session: true`.

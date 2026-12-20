@@ -124,7 +124,7 @@ pub fn read_proc_info(pid: u32) -> Result<ProcInfo> {
 /// (package manager, snap, or admin-installed under /opt).
 pub const TRUSTED_EXE_DIRS: &[&str] = &["/usr/", "/bin/", "/sbin/", "/lib/", "/opt/", "/snap/"];
 
-/// Pure check behind [`pid_exe_is_trusted_system`]: `path` (as read from
+/// Pure check behind [`pid_exe_trust`]: `path` (as read from
 /// `/proc/<pid>/exe`) lies under a [`TRUSTED_EXE_DIRS`] entry, is not a
 /// deleted file, has no `..` component, and the file is owned by root and
 /// not group- or world-writable. A process name (comm) is attacker-chosen;
@@ -137,20 +137,18 @@ pub fn is_trusted_system_exe(path: &str, owner_uid: u32, mode: u32) -> bool {
         && mode & 0o022 == 0
 }
 
-/// Whether the running executable of `pid` is a root-owned, non-writable
-/// file in a system directory. The owner/mode come from the mapped inode
-/// (`stat /proc/<pid>/exe`), so swapping the file on disk after exec does
-/// not help.
-pub fn pid_exe_is_trusted_system(pid: u32) -> bool {
+/// `(resolved exe path, is_trusted_system_exe)` for `pid`, or `None` if
+/// `/proc/<pid>/exe` cannot be read. Owner and mode come from the mapped
+/// inode (`stat /proc/<pid>/exe`), so swapping the file on disk after exec
+/// does not help.
+pub fn pid_exe_trust(pid: u32) -> Option<(String, bool)> {
     use std::os::unix::fs::MetadataExt;
     let exe_link = format!("/proc/{}/exe", pid);
-    let Ok(target) = std::fs::read_link(&exe_link) else {
-        return false;
-    };
-    let Ok(meta) = std::fs::metadata(&exe_link) else {
-        return false;
-    };
-    is_trusted_system_exe(&target.to_string_lossy(), meta.uid(), meta.mode())
+    let target = std::fs::read_link(&exe_link).ok()?;
+    let meta = std::fs::metadata(&exe_link).ok()?;
+    let path = target.to_string_lossy().to_string();
+    let trusted = is_trusted_system_exe(&path, meta.uid(), meta.mode());
+    Some((path, trusted))
 }
 
 /// List all numeric PIDs from /proc.
