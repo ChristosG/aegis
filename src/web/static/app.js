@@ -2846,7 +2846,7 @@ function defStatCards(d) {
         ]};
     }), box);
 
-    // Integration hook: d.firewall (null until the nftset backend reports).
+    // d.firewall: live kernel set sizes from the active backend (null if unavailable).
     var fw = document.getElementById('defense-firewall-sets');
     if (fw) {
         fw.textContent = '';
@@ -2854,9 +2854,18 @@ function defStatCards(d) {
         if (!sets || typeof sets !== 'object') {
             fw.textContent = 'n/a';
         } else {
+            var labels = {
+                block4: 'Blocked attackers (IPv4)', block6: 'Blocked attackers (IPv6)',
+                feed4: 'Threat-feed CIDRs dropped preemptively (IPv4)', feed6: 'Threat-feed CIDRs dropped preemptively (IPv6)',
+                allow4: 'Always-allowed ranges (IPv4)', allow6: 'Always-allowed ranges (IPv6)',
+                probe4: 'Port-probe tracking entries, 60s (IPv4)', probe6: 'Port-probe tracking entries, 60s (IPv6)'
+            };
             var specs = Object.keys(sets).map(function(k) {
-                return { tag: 'tr', children: [{ tag: 'td', text: k }, { tag: 'td', text: defNa(sets[k]) }] };
+                return { tag: 'tr', children: [{ tag: 'td', text: labels[k] || k }, { tag: 'td', text: defNa(sets[k]) }] };
             });
+            if (d.firewall.backend) {
+                specs.unshift({ tag: 'tr', children: [{ tag: 'td', text: 'Active backend' }, { tag: 'td', text: d.firewall.backend }] });
+            }
             if (d.firewall.port_scan_detections !== undefined) {
                 specs.push({ tag: 'tr', children: [{ tag: 'td', text: 'port scan detections' },
                     { tag: 'td', text: defNa(d.firewall.port_scan_detections) }] });
@@ -2864,7 +2873,7 @@ function defStatCards(d) {
             buildNodes([{ tag: 'table', cls: 'data-table', children: [{ tag: 'tbody', children: specs }] }], fw);
         }
     }
-    // Integration hook: d.reputation (null until the reputation engine reports).
+    // d.reputation: top scored IPs from the reputation engine (WP-C).
     var rep = document.getElementById('defense-reputation');
     if (rep) {
         rep.textContent = '';
@@ -2873,10 +2882,14 @@ function defStatCards(d) {
             rep.textContent = 'n/a';
         } else {
             buildNodes([{ tag: 'table', cls: 'data-table', children: [
-                { tag: 'thead', children: [{ tag: 'tr', children: [{ tag: 'th', text: 'IP' }, { tag: 'th', text: 'Score' }] }] },
+                { tag: 'thead', children: [{ tag: 'tr', children: [{ tag: 'th', text: 'IP' }, { tag: 'th', text: 'Score' }, { tag: 'th', text: 'Signals' }] }] },
                 { tag: 'tbody', children: top.map(function(r) {
+                    var sig = Array.isArray(r.signals) ? r.signals.map(function(x) {
+                        return String(x.signal) + ' ' + (typeof x.points === 'number' ? x.points.toFixed(0) : '');
+                    }).join(', ') : '';
                     return { tag: 'tr', children: [{ tag: 'td', text: defNa(r.ip) },
-                        { tag: 'td', text: typeof r.score === 'number' ? r.score.toFixed(1) : defNa(r.score) }] };
+                        { tag: 'td', text: typeof r.score === 'number' ? r.score.toFixed(1) : defNa(r.score) },
+                        { tag: 'td', text: sig }] };
                 })}
             ]}], rep);
         }

@@ -123,9 +123,14 @@ fn abuseipdb_status(config: &AegisConfig) -> serde_json::Value {
     )
 }
 
-/// Defense page payload. `firewall` and `reputation` are integration hooks
-/// (null until the nftset backend / reputation engine provide data).
-pub fn defense_json(state: &AppState, abuse: serde_json::Value) -> serde_json::Value {
+/// Defense page payload. `firewall` is the live per-set element counts from
+/// the active backend (null when unavailable); `reputation` is the top 20
+/// scored IPs.
+pub fn defense_json(
+    state: &AppState,
+    abuse: serde_json::Value,
+    firewall: serde_json::Value,
+) -> serde_json::Value {
     let now = Utc::now();
     let active: Vec<_> = state
         .blocked_ips
@@ -156,12 +161,11 @@ pub fn defense_json(state: &AppState, abuse: serde_json::Value) -> serde_json::V
             "threshold": state.config.response.repeat_offender_threshold,
         },
         "firewall_backend": state.config.response.firewall_backend,
-        // INTEGRATION HOOK (WP-A): { "backend": "nftset", "sets": { "block4": n, ... },
-        //   "port_scan_detections": n }. Rendered as "n/a" while null.
-        "firewall": serde_json::Value::Null,
-        // INTEGRATION HOOK (WP-C): { "top": [ { "ip": "...", "score": f64 } ] }.
-        // Rendered as "n/a" while null.
-        "reputation": serde_json::Value::Null,
+        // { "backend": "nftset", "sets": { "block4": n, "feed4": n, ... } }
+        "firewall": firewall,
+        // WP-C: { "top": [ { "ip", "score", "signals": [{ "signal", "points" }] } ],
+        //   "tracked_ips", "block_threshold", "half_life_minutes" }.
+        "reputation": state.reputation.top_json(20, now),
     })
 }
 
@@ -175,9 +179,45 @@ pub async fn api_abuseipdb_get(State(ctx): State<AppContext>) -> Json<serde_json
 
 /// GET /api/defense: everything the /defense page renders.
 pub async fn api_defense(State(ctx): State<AppContext>) -> Json<serde_json::Value> {
+    let firewall = cached_firewall_stats(&ctx).await;
     let state = ctx.state.read().await;
     let abuse = abuseipdb_status(&state.config);
-    Json(defense_json(&state, abuse))
+    Json(defense_json(&state, abuse, firewall))
+}
+
+/// How long one firewall stats snapshot is reused. Listing the nft table
+/// (feed sets can hold thousands of CIDRs) on every dashboard poll would be
+/// wasteful; 30 s is plenty for counters.
+const FIREWALL_STATS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+static FIREWALL_STATS_CACHE: std::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>> =
+    std::sync::Mutex::new(None);
+
+/// Firewall stats from the response engine, cached for `FIREWALL_STATS_TTL`.
+/// The backend shells out (`nft -j list table`), so it runs on the blocking
+/// pool. Returns null if the backend reports nothing.
+async fn cached_firewall_stats(ctx: &AppContext) -> serde_json::Value {
+    if let Ok(guard) = FIREWALL_STATS_CACHE.lock() {
+        if let Some((at, v)) = guard.as_ref() {
+            if at.elapsed() < FIREWALL_STATS_TTL {
+                return v.clone();
+            }
+        }
+    }
+    let engine = std::sync::Arc::clone(&ctx.response_engine);
+    let stats = tokio::task::spawn_blocking(move || engine.firewall_stats())
+        .await
+        .ok();
+    let v = match stats {
+        Some(s) if !s.backend.is_empty() => {
+            serde_json::to_value(&s).unwrap_or(serde_json::Value::Null)
+        }
+        _ => serde_json::Value::Null,
+    };
+    if let Ok(mut guard) = FIREWALL_STATS_CACHE.lock() {
+        *guard = Some((std::time::Instant::now(), v.clone()));
+    }
+    v
 }
 
 // ─── API: update ──────────────────────────────────────────────────────────
@@ -706,13 +746,31 @@ mod tests {
                 },
             );
         }
-        let v = defense_json(&state, serde_json::json!({"enabled": false}));
+        let v = defense_json(
+            &state,
+            serde_json::json!({"enabled": false}),
+            serde_json::Value::Null,
+        );
         assert_eq!(v["blocked"]["active"], 2);
         assert_eq!(v["blocked"]["permanent"], 1);
         assert_eq!(v["blocked"]["temporary"], 1);
         assert_eq!(v["blocked"]["manual"], 1);
         assert!(v["firewall"].is_null());
-        assert!(v["reputation"].is_null());
+        assert_eq!(v["reputation"]["top"].as_array().unwrap().len(), 0);
+
+        let ip: std::net::IpAddr = "203.0.113.40".parse().unwrap();
+        state.reputation.add(ip, "scanner_probe", 70.0, now);
+        let v = defense_json(
+            &state,
+            serde_json::json!({"enabled": false}),
+            serde_json::Value::Null,
+        );
+        assert_eq!(v["reputation"]["top"][0]["ip"], "203.0.113.40");
+        assert_eq!(v["reputation"]["top"][0]["score"], 70.0);
+        assert_eq!(
+            v["reputation"]["top"][0]["signals"][0]["signal"],
+            "scanner_probe"
+        );
         assert_eq!(v["abuseipdb"]["enabled"], false);
         assert!(v["firewall_backend"].is_string());
     }

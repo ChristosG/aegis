@@ -687,6 +687,32 @@ where
     false
 }
 
+/// Audit session id meaning "not set" (kernel `AUDIT_SID_UNSET`).
+const AUDIT_SID_UNSET: &str = "4294967295";
+
+/// True if a logind session file (`/run/systemd/sessions/<id>`) marks the
+/// session as remote (`REMOTE=1`, set for sshd/remote logins).
+fn logind_session_file_is_remote(content: &str) -> bool {
+    content.lines().any(|l| l.trim() == "REMOTE=1")
+}
+
+/// True if `pid`'s audit session id maps to a logind session flagged remote.
+/// The audit session id is inherited and cannot be changed by non-root
+/// processes, so daemonizing does not shed it. Unknown/unset → false (the
+/// ancestor-chain check still applies).
+fn pid_in_remote_logind_session(pid: u32) -> bool {
+    let Ok(sid) = std::fs::read_to_string(format!("/proc/{}/sessionid", pid)) else {
+        return false;
+    };
+    let sid = sid.trim();
+    if sid.is_empty() || sid == AUDIT_SID_UNSET || !sid.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    std::fs::read_to_string(format!("/run/systemd/sessions/{}", sid))
+        .map(|c| logind_session_file_is_remote(&c))
+        .unwrap_or(false)
+}
+
 /// The nearest exe-verified interactive-session ancestor of `pid`, provided
 /// the WHOLE chain up to pid 1 is readable and contains no remote-origin
 /// process (sshd, sshd-session, dropbear, mosh-server).
@@ -1704,7 +1730,16 @@ impl ScanModule for ProcessModule {
                                 && t.severity > ThreatSeverity::Medium
                                 && self.is_login_uid(uid) =>
                         {
-                            let session = find_session_ancestor(pid, read_proc_node);
+                            // A process whose audit session (inherited,
+                            // unforgeable by non-root) belongs to a REMOTE
+                            // logind session never gets session protection,
+                            // even if it was daemonized out of its sshd chain
+                            // (e.g. `tmux` started over SSH and detached).
+                            let session = if pid_in_remote_logind_session(pid) {
+                                None
+                            } else {
+                                find_session_ancestor(pid, read_proc_node)
+                            };
                             self.maybe_protect_user_session(t, uid, session)
                         }
                         _ => t,
@@ -2806,5 +2841,16 @@ mod tests {
             !threats.is_empty(),
             "Regular /tmp binary should still be flagged"
         );
+    }
+
+    #[test]
+    fn logind_remote_session_detection() {
+        let ssh = "# This is private data. Do not parse.\nUID=1000\nUSER=chris\nREMOTE=1\nSERVICE=sshd\nTYPE=tty\n";
+        let local = "UID=1000\nUSER=chris\nREMOTE=0\nTYPE=x11\nSERVICE=gdm-password\n";
+        assert!(logind_session_file_is_remote(ssh));
+        assert!(!logind_session_file_is_remote(local));
+        assert!(!logind_session_file_is_remote(""));
+        // Our own process: never panics, returns a bool.
+        let _ = pid_in_remote_logind_session(std::process::id());
     }
 }

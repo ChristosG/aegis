@@ -227,7 +227,14 @@ trust_successful_logins_days = 30
 
 [web]
 enabled = true
-# Nginx access log paths
+# Nginx access log paths. The format is auto-detected per line: nginx
+# "combined", or combined with a leading (recommended) or trailing $host.
+# With a host field, every web event gets a `vhost` detail. Recommended
+# nginx config (http {} block), then `access_log ... aegis;` per server:
+#
+#   log_format aegis '$host $remote_addr - $remote_user [$time_local] '
+#                    '"$request" $status $body_bytes_sent '
+#                    '"$http_referer" "$http_user_agent"';
 access_log_paths = ["/var/log/nginx/access.log"]
 # Request rate threshold per IP per minute for DDoS detection
 ddos_threshold = 200
@@ -235,9 +242,19 @@ ddos_threshold = 200
 detect_sqli = true
 # Enable path traversal detection
 detect_path_traversal = true
-# Enable scanner detection
+# Enable scanner detection. A probe path (/admin, /phpmyadmin, /.git, ...)
+# only counts when the server refused it (400/403/404/405/410/444), never for
+# /.well-known/*, robots.txt, sitemap.xml, favicon.ico or static assets.
+# One probe is low confidence: scanner_probe only alerts and the reputation
+# engine ([reputation]) blocks once probes add up. A scanner User-Agent from
+# the list below scores `scanner_ua` (100) and blocks on its own.
 detect_scanners = true
-# Known scanner user agents (partial match)
+# Credential/config grabs (/.env, /.git/config, .aws/credentials, /@fs/,
+# id_rsa, cloud metadata SSRF, ...) -> sensitive_file_probe (zero tolerance).
+# Not counted when the server answered 200/304 (except metadata SSRF).
+detect_sensitive_files = true
+# Known scanner user agents (case-insensitive substring; "httpx" matches only
+# the projectdiscovery tool, never the python-httpx library)
 scanner_agents = ["nikto", "sqlmap", "nmap", "masscan", "zgrab", "gobuster", "dirbuster", "wfuzz", "nuclei", "httpx"]
 # High-traffic path prefixes that use a separate (higher) DDoS threshold.
 # WebSocket upgrades and common SSE/streaming paths (/sse, /events, /stream,
@@ -370,7 +387,7 @@ whitelist = [
 # scanner_probe, or brute_force unless you're sure your thresholds won't
 # false-positive on legitimate traffic spikes.
 # See: docs/specs/2026-04-05-aegis-v2-design.md §3
-# zero_tolerance_threats = ["path_traversal", "sqli_attempt", "reverse_shell"]
+# zero_tolerance_threats = ["path_traversal", "sqli_attempt", "reverse_shell", "sensitive_file_probe"]
 
 # --------------------------------------------------------------------------
 # v2.6.0 — Bucket D drift detection
@@ -401,17 +418,27 @@ whitelist = [
 # crypto_miner). INBOUND attackers (scanners, brute force, web exploits) are
 # exempt only via `whitelist`, `inbound_never_block`, or a verified crawler.
 #
-# CIDRs never auto-blocked for inbound threats. Default: Cloudflare's
-# published edge ranges (IPv4 + IPv6), because sites proxied through
-# Cloudflare see every visitor as a Cloudflare IP. Also loaded into the
-# nftset allow sets. Leave commented to use the default list.
+# CIDRs Aegis refuses to auto-block for inbound threats. Default:
+# Cloudflare's published edge ranges (IPv4 + IPv6), because sites proxied
+# through Cloudflare see every visitor as a Cloudflare IP, and blocking one
+# edge would take your proxied sites offline for everyone behind it.
+# This is a userspace refusal only: these ranges are NOT exempted in the
+# kernel (not in the nftset allow sets), so preemptive feed blocking and
+# manually added blocks still apply to them.
+# If none of your sites is behind Cloudflare, set this to [] so attackers
+# coming from Cloudflare (e.g. Workers/WARP egress) can be blocked too.
+# Leave commented to use the default list.
 # inbound_never_block = ["173.245.48.0/20", "2606:4700::/32", ...]
 #
 # Search-engine crawlers are exempt from inbound blocks when their reverse
 # DNS (PTR) ends with one of these suffixes AND the name resolves back to
-# the same IP. Results are cached for 24h. googleusercontent.com (Google
-# Cloud customer VMs) is deliberately not in the list. Set to [] to disable.
-# verified_crawler_domains = [".googlebot.com", ".google.com", ".search.msn.com",
+# the same IP. Results are cached for 24h (lookup failures/timeouts: 1h).
+# The DNS check only runs for web events whose User-Agent names a known
+# crawler (Googlebot, bingbot, Applebot, YandexBot, Baiduspider, ...), at
+# most 4 at a time. `.googlebot.com` covers Googlebot (incl.
+# geo.googlebot.com); `.google.com` and googleusercontent.com (Google Cloud
+# customer VMs) are deliberately not in the list. Set to [] to disable.
+# verified_crawler_domains = [".googlebot.com", ".search.msn.com",
 #     ".applebot.apple.com", ".crawl.yahoo.net", ".yandex.com", ".yandex.ru",
 #     ".yandex.net", ".baidu.com", ".baidu.jp"]
 
@@ -429,9 +456,13 @@ whitelist = [
 #
 # Kernel port-scan detection: SYNs to local addresses are recorded in a
 # 60-second set; a source that hits >= port_scan_distinct_ports distinct
-# TCP ports emits a `port_scan` threat (High).
+# TCP ports emits a `port_scan` threat (Medium, evidence=syn_only).
+# SYN-only evidence is spoofable (an attacker can forge SYNs from a victim's
+# address), so by default it only alerts. "block" applies the normal
+# [response.overrides] port_scan action instead.
 # port_scan_kernel_detect = true
 # port_scan_distinct_ports = 15
+# port_scan_kernel_action = "alert"   # alert | block
 
 # Severity -> default action: info=log, low=log, medium=alert, high=block, critical=block+kill
 # Per-threat-type overrides:
@@ -442,6 +473,9 @@ reverse_shell = "kill"
 # SYN-only port scan (spoofable source) are low-confidence: they alert, and
 # the reputation engine blocks an IP once its evidence adds up.
 scanner_probe = "alert"
+# v4: per-attempt SSH signals only feed the reputation engine.
+ssh_invalid_user = "log"
+ssh_failed_auth = "log"
 syn_flood = "block"
 brute_force = "block"
 port_scan = "alert"
@@ -462,6 +496,21 @@ tor_exit = "log"
 # v4: a hidden-process hit is a forensic lead, never a kill target.
 hidden_process = "alert"
 honeypot_connection = "block"
+
+# v4 — application-layer blocklist for sites behind a CDN / reverse proxy.
+# With Cloudflare (or any proxy) + nginx `real_ip_header`, nginx logs the real
+# attacker IP but packets arrive from the proxy edge, so a kernel block of the
+# attacker does nothing for those sites. When enabled, Aegis mirrors every
+# active block into an nginx `geo` map and reloads nginx when it changes.
+# One-time nginx setup:
+#   http { ... include /etc/aegis/nginx-blocklist.conf; ... }
+#   server { ... if ($aegis_blocked) { return 444; } ... }   # each proxied vhost
+# `geo` keys on $remote_addr, which realip has already rewritten to the visitor.
+[response.nginx_blocklist]
+enabled = false
+path = "/etc/aegis/nginx-blocklist.conf"
+reload_command = ["systemctl", "reload", "nginx"]
+min_reload_interval_secs = 30
 
 [response.geoip]
 enabled = false
@@ -519,6 +568,38 @@ min_severity = "high"
 # are reported. Comments are sanitized: threat type plus the attacker's request
 # path (max 120 chars); your hostnames, vhosts, local paths and IPs are stripped.
 # Can also be toggled from the dashboard's Defense page.
+# --------------------------------------------------------------------------
+# v4 reputation engine
+# --------------------------------------------------------------------------
+# Every inbound event adds weight x count points to its source IP; scores
+# halve every half_life_minutes. At block_threshold a `reputation_block` goes
+# through the normal response path (whitelist, trusted IPs, safety pin,
+# strikes -> 1h/24h/7d/permanent, AbuseIPDB). Persisted in
+# <data_dir>/reputation.json. Top scores are on the /defense dashboard.
+[reputation]
+enabled = true
+block_threshold = 100
+half_life_minutes = 60
+# max_tracked_ips = 100000
+
+# Points per occurrence. Keys missing here use the built-in defaults.
+[reputation.weights]
+scanner_probe = 35          # refused probe path (3 -> block)
+scanner_ua = 100            # self-identifying scanner User-Agent
+http_444 = 20               # default-deny vhost, max 10 counted per 5 min
+http_404_burst = 60         # >=10 404s in 5 min, >=70% of the IP's requests
+http_404_flood = 100        # >=25 404s in 5 min, >=70% of the IP's requests
+sensitive_file_probe = 100
+path_traversal = 100
+sqli_attempt = 100
+web_ddos = 60
+ssh_invalid_user = 50       # one attempt at root / non-existent / disallowed user
+ssh_failed_auth = 20        # one failed password for a valid user
+brute_force = 100
+ssh_protocol_probe = 15     # per malformed handshake (a burst of 10 = 150)
+port_scan = 100
+honeypot_connection = 100
+
 [abuseipdb]
 enabled = false
 # AbuseIPDB v2 API key (or set the AEGIS_ABUSEIPDB_KEY env var, which wins).

@@ -522,6 +522,9 @@ mod replay {
         let mut bf_ips: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
         let mut parsed = 0usize;
+        // WP-C: run the reputation engine over the same events.
+        let mut rep = crate::core::reputation::ReplayBlocker::default();
+        let mut attempt_ips: std::collections::BTreeSet<String> = Default::default();
         for line in text.lines() {
             let Some(entry) = parse_journal_json(line) else {
                 continue;
@@ -529,10 +532,20 @@ mod replay {
             parsed += 1;
             for ev in analyzer.ingest(&entry.record) {
                 let ip = ev.source_ip.map(|i| i.to_string()).unwrap_or_default();
-                println!(
-                    "{} {:?} {} {}",
-                    entry.record.ts, ev.severity, ev.threat_type, ip
+                rep.feed(&ev, entry.record.ts);
+                let per_attempt = matches!(
+                    ev.threat_type,
+                    crate::core::threat::ThreatType::SshInvalidUser
+                        | crate::core::threat::ThreatType::SshFailedAuth
                 );
+                if per_attempt {
+                    attempt_ips.insert(ip.clone());
+                } else {
+                    println!(
+                        "{} {:?} {} {}",
+                        entry.record.ts, ev.severity, ev.threat_type, ip
+                    );
+                }
                 *by_type.entry(ev.threat_type.to_string()).or_default() += 1;
                 if ev.threat_type == crate::core::threat::ThreatType::BruteForce {
                     bf_ips
@@ -552,6 +565,19 @@ mod replay {
             assert!(
                 !bf_ips.contains_key(owner),
                 "owner IP {owner} must never produce brute_force"
+            );
+        }
+        println!(
+            "reputation: public attempt IPs={} blocked IPs={} by={:?}",
+            attempt_ips.len(),
+            rep.blocked.len(),
+            rep.summary()
+        );
+        for owner in ["127.0.0.1", "::1", "81.57.46.85"] {
+            let ip: std::net::IpAddr = owner.parse().unwrap();
+            assert!(
+                !rep.blocked.contains_key(&ip),
+                "owner IP {owner} must never be blocked by reputation"
             );
         }
         println!("trust candidates={:?}", analyzer.take_trust_candidates());

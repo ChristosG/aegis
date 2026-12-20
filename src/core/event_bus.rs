@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use tokio::sync::broadcast;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use super::threat::ThreatEvent;
 
@@ -47,7 +47,10 @@ impl EventBus {
                 debug!(receiver_count = count, "Event published successfully");
             }
             Err(_) => {
-                warn!("No active subscribers on event bus; event was dropped");
+                // Normal whenever no dashboard WebSocket client is connected
+                // (the daemon loop consumes events via its own channel), so
+                // this is debug, not warn (was 38K journal lines / 67 days).
+                debug!("No active subscribers on event bus; event was dropped");
             }
         }
     }
