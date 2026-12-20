@@ -1,0 +1,947 @@
+//! Stateful, I/O-free SSH auth analyzer (v4 WP-B).
+//!
+//! Both sources (journald stream and auth.log/secure files) feed
+//! [`LogRecord`]s into one [`AuthAnalyzer`]. The analyzer keeps per-IP
+//! sliding windows across calls, so detection no longer depends on how log
+//! lines happen to be batched.
+//!
+//! # Attempt counting (no double counting)
+//!
+//! One SSH connection can produce several lines for one guess, e.g.
+//! `Invalid user x from IP port P` followed by
+//! `Failed password for invalid user x from IP port P ssh2` and
+//! `Connection closed by invalid user x IP port P [preauth]`.
+//! Lines are grouped per connection (key: sshd PID, else IP+port, else IP)
+//! and counted like this:
+//!
+//! * `Invalid user` counts 1 attempt and leaves a *credit* on the connection.
+//! * `Failed <method>` counts 1, unless it can consume that credit (it is the
+//!   same guess as the `Invalid user` line). `Failed none` never counts: the
+//!   `none` method is the client asking which methods exist, not a guess.
+//! * `Connection closed/reset by` / `Disconnected from` an
+//!   (invalid|authenticating) user and `maximum authentication attempts
+//!   exceeded` count 1 only when nothing on the connection has counted yet.
+//!   This catches bots that try keys only against `PasswordAuthentication no`
+//!   (no `Failed` line is logged for them) without adding to real failures.
+//!
+//! So: invalid user + 1 password = 1, valid user + 6 passwords (MaxAuthTries)
+//! = 6, key-only bot = 1 per connection.
+//!
+//! Protocol probes (bad banner, failed kex, no identification string) count
+//! at most once per connection. `kex_exchange_identification` lines carry no
+//! IP; they are attributed when the same PID later logs
+//! `Connection closed by IP port N`.
+//!
+//! # Cross-source dedup
+//!
+//! On distros where journald forwards to rsyslog, the same sshd line can be
+//! seen in both sources. A record is dropped when a record with the same
+//! message and a compatible PID was seen from the *other* source within
+//! [`DEDUP_TOLERANCE_SECS`]; that earlier record is consumed, so N identical
+//! lines from one source still cancel exactly N from the other.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
+
+use chrono::{DateTime, Duration, Utc};
+
+use crate::core::threat::{ThreatEvent, ThreatSeverity, ThreatType};
+use crate::modules::auth::classify::{classify_sshd_line, SshEvent};
+use crate::util::ip::is_private;
+
+/// Protocol probes from one IP inside the window that trigger
+/// `ssh_protocol_probe`.
+pub const PROBE_THRESHOLD: usize = 10;
+/// Max timestamp distance for two records to be the same line.
+pub const DEDUP_TOLERANCE_SECS: i64 = 5;
+/// How long dedup and per-connection state is kept.
+const STATE_RETENTION_SECS: i64 = 600;
+/// Hard caps to bound memory under a flood.
+const MAX_CONNS: usize = 100_000;
+const MAX_DEDUP: usize = 50_000;
+const MAX_USERS_PER_IP: usize = 50;
+
+/// Where a record came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Journald,
+    File,
+}
+
+impl Source {
+    fn as_str(self) -> &'static str {
+        match self {
+            Source::Journald => "journald",
+            Source::File => "file",
+        }
+    }
+}
+
+/// One sshd log message with its metadata.
+#[derive(Debug, Clone)]
+pub struct LogRecord {
+    pub ts: DateTime<Utc>,
+    pub pid: Option<u32>,
+    pub message: String,
+    pub source: Source,
+}
+
+/// Analyzer settings (copied from `AuthConfig`).
+#[derive(Debug, Clone)]
+pub struct AnalyzerConfig {
+    pub threshold: usize,
+    pub window: Duration,
+    pub alert_root_login: bool,
+    pub alert_new_ip: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ConnKey {
+    Pid(u32),
+    Addr(IpAddr, u16),
+    Ip(IpAddr),
+}
+
+#[derive(Debug, Default)]
+struct ConnState {
+    ip: Option<IpAddr>,
+    counted: u32,
+    invalid_credit: bool,
+    pending_probe: Option<&'static str>,
+    probe_counted: bool,
+    last_seen: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug)]
+struct Hit {
+    ts: DateTime<Utc>,
+    user: Option<String>,
+    port: Option<u16>,
+    detail: &'static str,
+}
+
+/// Sliding window for one IP. `alerted` stays set until a full window
+/// passes without hits (re-arm).
+#[derive(Debug, Default)]
+struct IpWindow {
+    hits: VecDeque<Hit>,
+    newest: Option<DateTime<Utc>>,
+    alerted: bool,
+}
+
+impl IpWindow {
+    /// Add a hit; returns the in-window hits when the threshold is crossed
+    /// for the first time since the window last cleared.
+    fn push(&mut self, hit: Hit, window: Duration, threshold: usize) -> bool {
+        let newest = self.newest.map_or(hit.ts, |n| n.max(hit.ts));
+        self.newest = Some(newest);
+        let cutoff = newest - window;
+        self.hits.retain(|h| h.ts >= cutoff);
+        if self.hits.is_empty() {
+            self.alerted = false;
+        }
+        if hit.ts >= cutoff {
+            self.hits.push_back(hit);
+        }
+        let cap = threshold.saturating_mul(4).max(256);
+        while self.hits.len() > cap {
+            self.hits.pop_front();
+        }
+        if threshold > 0 && !self.alerted && self.hits.len() >= threshold {
+            self.alerted = true;
+            return true;
+        }
+        false
+    }
+
+    fn prune(&mut self, now: DateTime<Utc>, window: Duration) {
+        let cutoff = now - window;
+        self.hits.retain(|h| h.ts >= cutoff);
+        if self.hits.is_empty() {
+            self.alerted = false;
+        }
+    }
+}
+
+/// (timestamp, pid, source) of a record not yet matched by the other source.
+type SeenRecord = (DateTime<Utc>, Option<u32>, Source);
+
+#[derive(Debug, Default)]
+struct Dedup {
+    entries: HashMap<String, VecDeque<SeenRecord>>,
+    total: usize,
+}
+
+impl Dedup {
+    /// True when `rec` duplicates an unconsumed record from the other source.
+    fn is_duplicate(&mut self, rec: &LogRecord) -> bool {
+        let tol = Duration::seconds(DEDUP_TOLERANCE_SECS);
+        if let Some(q) = self.entries.get_mut(&rec.message) {
+            let pos = q.iter().position(|(ts, pid, src)| {
+                *src != rec.source
+                    && (*ts - rec.ts).abs() <= tol
+                    && match (pid, rec.pid) {
+                        (Some(a), Some(b)) => *a == b,
+                        _ => true,
+                    }
+            });
+            if let Some(pos) = pos {
+                q.remove(pos);
+                self.total = self.total.saturating_sub(1);
+                if q.is_empty() {
+                    self.entries.remove(&rec.message);
+                }
+                return true;
+            }
+        }
+        self.entries
+            .entry(rec.message.clone())
+            .or_default()
+            .push_back((rec.ts, rec.pid, rec.source));
+        self.total += 1;
+        false
+    }
+
+    fn prune(&mut self, now: DateTime<Utc>) {
+        let cutoff = now - Duration::seconds(STATE_RETENTION_SECS);
+        self.entries.retain(|_, q| {
+            q.retain(|(ts, _, _)| *ts >= cutoff);
+            !q.is_empty()
+        });
+        self.total = self.entries.values().map(VecDeque::len).sum();
+        if self.total > MAX_DEDUP {
+            self.entries.clear();
+            self.total = 0;
+        }
+    }
+}
+
+/// The analyzer. Feed it with [`AuthAnalyzer::ingest`]; call
+/// [`AuthAnalyzer::prune`] periodically.
+pub struct AuthAnalyzer {
+    cfg: AnalyzerConfig,
+    conns: HashMap<ConnKey, ConnState>,
+    attempts: HashMap<IpAddr, IpWindow>,
+    probes: HashMap<IpAddr, IpWindow>,
+    dedup: Dedup,
+    dedup_enabled: bool,
+    trust_candidates: Vec<(IpAddr, String)>,
+}
+
+impl AuthAnalyzer {
+    pub fn new(cfg: AnalyzerConfig) -> Self {
+        Self {
+            cfg,
+            conns: HashMap::new(),
+            attempts: HashMap::new(),
+            probes: HashMap::new(),
+            dedup: Dedup::default(),
+            dedup_enabled: true,
+            trust_candidates: Vec::new(),
+        }
+    }
+
+    /// Enable/disable cross-source dedup (pointless with a single source).
+    pub fn set_dedup(&mut self, enabled: bool) {
+        self.dedup_enabled = enabled;
+    }
+
+    /// Successful logins seen since the last call: (ip, user). The caller
+    /// decides about trust (eligibility is checked by the trust store).
+    pub fn take_trust_candidates(&mut self) -> Vec<(IpAddr, String)> {
+        std::mem::take(&mut self.trust_candidates)
+    }
+
+    /// Process one record and return any threats it triggers.
+    pub fn ingest(&mut self, rec: &LogRecord) -> Vec<ThreatEvent> {
+        let Some(ev) = classify_sshd_line(&rec.message) else {
+            return Vec::new();
+        };
+        if self.dedup_enabled && self.dedup.is_duplicate(rec) {
+            return Vec::new();
+        }
+        self.handle(ev, rec)
+    }
+
+    fn conn_key(pid: Option<u32>, ip: Option<IpAddr>, port: Option<u16>) -> Option<ConnKey> {
+        match (pid, ip, port) {
+            (Some(pid), _, _) => Some(ConnKey::Pid(pid)),
+            (None, Some(ip), Some(port)) => Some(ConnKey::Addr(ip, port)),
+            (None, Some(ip), None) => Some(ConnKey::Ip(ip)),
+            (None, None, _) => None,
+        }
+    }
+
+    fn conn(&mut self, key: ConnKey, ip: Option<IpAddr>, ts: DateTime<Utc>) -> &mut ConnState {
+        if self.conns.len() >= MAX_CONNS && !self.conns.contains_key(&key) {
+            let cutoff = ts - Duration::seconds(120);
+            self.conns
+                .retain(|_, c| c.last_seen.is_some_and(|t| t >= cutoff));
+            if self.conns.len() >= MAX_CONNS {
+                self.conns.clear();
+            }
+        }
+        let c = self.conns.entry(key).or_default();
+        // PID reuse with a different peer: start over.
+        if let (Some(old), Some(new)) = (c.ip, ip) {
+            if old != new {
+                *c = ConnState::default();
+            }
+        }
+        if c.ip.is_none() {
+            c.ip = ip;
+        }
+        c.last_seen = Some(ts);
+        c
+    }
+
+    fn handle(&mut self, ev: SshEvent, rec: &LogRecord) -> Vec<ThreatEvent> {
+        let ts = rec.ts;
+        let ip = ev.ip();
+        let port = ev.port();
+        let Some(key) = Self::conn_key(rec.pid, ip, port) else {
+            return Vec::new();
+        };
+        let keyed_by_pid = matches!(key, ConnKey::Pid(_));
+        let mut out = Vec::new();
+
+        match ev {
+            SshEvent::InvalidUser { user, ip, port } => {
+                let c = self.conn(key, Some(ip), ts);
+                c.counted += 1;
+                c.invalid_credit = true;
+                out.extend(self.attempt(ip, ts, Some(user), port, "invalid_user", rec.source));
+            }
+            SshEvent::FailedAuth {
+                user,
+                ip,
+                port,
+                method,
+                ..
+            } => {
+                let c = self.conn(key, Some(ip), ts);
+                if method == "none" {
+                    return out;
+                }
+                if c.invalid_credit {
+                    c.invalid_credit = false;
+                    return out;
+                }
+                c.counted += 1;
+                out.extend(self.attempt(ip, ts, Some(user), port, "failed_auth", rec.source));
+            }
+            SshEvent::PreauthClose { user, ip, port } => {
+                let c = self.conn(key, Some(ip), ts);
+                if c.counted == 0 {
+                    c.counted = 1;
+                    out.extend(self.attempt(ip, ts, user, port, "preauth_close", rec.source));
+                }
+            }
+            SshEvent::MaxAuthExceeded { user, ip, port } => {
+                let c = self.conn(key, Some(ip), ts);
+                if c.counted == 0 {
+                    c.counted = 1;
+                    out.extend(self.attempt(ip, ts, user, port, "max_auth_exceeded", rec.source));
+                }
+            }
+            SshEvent::ProtocolProbe { ip, port, reason } => {
+                let c = self.conn(key, ip, ts);
+                if c.probe_counted {
+                    return out;
+                }
+                match ip {
+                    Some(ip) => {
+                        c.probe_counted = true;
+                        c.pending_probe = None;
+                        out.extend(self.probe(ip, ts, port, reason, rec.source));
+                    }
+                    None => {
+                        // Only attributable through the PID.
+                        if keyed_by_pid {
+                            c.pending_probe = Some(reason);
+                        }
+                    }
+                }
+            }
+            SshEvent::ConnectionClosed { ip, port } => {
+                let c = self.conn(key, Some(ip), ts);
+                if let Some(reason) = c.pending_probe.take() {
+                    if !c.probe_counted {
+                        c.probe_counted = true;
+                        out.extend(self.probe(ip, ts, port, reason, rec.source));
+                    }
+                }
+            }
+            SshEvent::Accepted {
+                user,
+                ip,
+                port,
+                method,
+            } => {
+                out.extend(self.accepted(&user, ip, port, &method, rec.source));
+            }
+        }
+        out
+    }
+
+    fn attempt(
+        &mut self,
+        ip: IpAddr,
+        ts: DateTime<Utc>,
+        user: Option<String>,
+        port: Option<u16>,
+        kind: &'static str,
+        source: Source,
+    ) -> Option<ThreatEvent> {
+        let (window, threshold) = (self.cfg.window, self.cfg.threshold);
+        let w = self.attempts.entry(ip).or_default();
+        let hit = Hit {
+            ts,
+            user,
+            port,
+            detail: kind,
+        };
+        if !w.push(hit, window, threshold) {
+            return None;
+        }
+        let hits: Vec<&Hit> = w.hits.iter().collect();
+        let count = hits.len();
+        let mut users: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for h in &hits {
+            if let Some(u) = h.user.as_deref() {
+                if seen.len() < MAX_USERS_PER_IP && seen.insert(u) {
+                    users.push(u);
+                }
+            }
+        }
+        let sample: Vec<String> = users
+            .iter()
+            .take(20)
+            .map(|u| {
+                if u.is_empty() {
+                    "<empty>".to_string()
+                } else {
+                    u.chars().take(64).collect()
+                }
+            })
+            .collect();
+        let first = hits.iter().map(|h| h.ts).min().unwrap_or(ts);
+        let last = hits.iter().map(|h| h.ts).max().unwrap_or(ts);
+        let source_port = hits
+            .iter()
+            .rev()
+            .find_map(|h| h.port)
+            .map(|p| p.to_string())
+            .unwrap_or_default();
+        let kinds: HashSet<&str> = hits.iter().map(|h| h.detail).collect();
+        let mut kinds: Vec<&str> = kinds.into_iter().collect();
+        kinds.sort_unstable();
+
+        let event = ThreatEvent::new(
+            ThreatType::BruteForce,
+            "auth",
+            format!(
+                "SSH brute force detected: {} failed attempts from {} within {}s",
+                count,
+                ip,
+                self.cfg.window.num_seconds()
+            ),
+        )
+        .with_severity(ThreatSeverity::High)
+        .with_source_ip(ip)
+        .with_target("sshd")
+        .with_detail("failed_count", count.to_string())
+        .with_detail("threshold", threshold.to_string())
+        .with_detail("usernames_targeted", sample.join(", "))
+        .with_detail("unique_usernames_count", seen.len().to_string())
+        .with_detail("source_port", source_port)
+        .with_detail("attempt_kinds", kinds.join(","))
+        .with_detail("window_seconds", (last - first).num_seconds().to_string())
+        .with_detail("first_attempt", first.to_rfc3339())
+        .with_detail("last_attempt", last.to_rfc3339())
+        .with_detail("detection_source", source.as_str());
+        Some(event)
+    }
+
+    fn probe(
+        &mut self,
+        ip: IpAddr,
+        ts: DateTime<Utc>,
+        port: Option<u16>,
+        reason: &'static str,
+        source: Source,
+    ) -> Option<ThreatEvent> {
+        let window = self.cfg.window;
+        let w = self.probes.entry(ip).or_default();
+        let hit = Hit {
+            ts,
+            user: None,
+            port,
+            detail: reason,
+        };
+        if !w.push(hit, window, PROBE_THRESHOLD) {
+            return None;
+        }
+        let count = w.hits.len();
+        let mut reasons: Vec<&str> = w
+            .hits
+            .iter()
+            .map(|h| h.detail)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        reasons.sort_unstable();
+        // There is no dedicated ThreatType for this (adding one would require
+        // touching the response engine's exhaustive key map); it is reported
+        // as a scanner probe against sshd, tagged `ssh_protocol_probe`.
+        Some(
+            ThreatEvent::new(
+                ThreatType::ScannerProbe,
+                "auth",
+                format!(
+                    "SSH protocol probe burst: {} malformed/aborted handshakes from {} within {}s",
+                    count,
+                    ip,
+                    window.num_seconds()
+                ),
+            )
+            .with_severity(ThreatSeverity::Medium)
+            .with_source_ip(ip)
+            .with_target("sshd")
+            .with_detail("probe_type", "ssh_protocol_probe")
+            .with_detail("probe_count", count.to_string())
+            .with_detail("threshold", PROBE_THRESHOLD.to_string())
+            .with_detail("reasons", reasons.join(","))
+            .with_detail("detection_source", source.as_str()),
+        )
+    }
+
+    fn accepted(
+        &mut self,
+        user: &str,
+        ip: IpAddr,
+        port: Option<u16>,
+        method: &str,
+        source: Source,
+    ) -> Vec<ThreatEvent> {
+        let mut out = Vec::new();
+        self.trust_candidates.push((ip, user.to_string()));
+        let port_s = port.map(|p| p.to_string()).unwrap_or_default();
+
+        if self.cfg.alert_root_login && user == "root" {
+            out.push(
+                ThreatEvent::new(
+                    ThreatType::RootLogin,
+                    "auth",
+                    format!("Root login accepted from {}", ip),
+                )
+                .with_source_ip(ip)
+                .with_target("root")
+                .with_detail("auth_method", method)
+                .with_detail("source_port", port_s.clone())
+                .with_detail("detection_source", source.as_str()),
+            );
+        }
+        if self.cfg.alert_new_ip && !is_private(&ip) {
+            out.push(
+                ThreatEvent::new(
+                    ThreatType::LoginAnomaly,
+                    "auth",
+                    format!("Successful login for '{}' from external IP {}", user, ip),
+                )
+                .with_severity(ThreatSeverity::Info)
+                .with_source_ip(ip)
+                .with_target(user)
+                .with_detail("login_type", "external_ip")
+                .with_detail("auth_method", method)
+                .with_detail("source_port", port_s)
+                .with_detail("detection_source", source.as_str()),
+            );
+        }
+        out
+    }
+
+    /// Drop expired windows, connection state and dedup entries.
+    pub fn prune(&mut self, now: DateTime<Utc>) {
+        let window = self.cfg.window;
+        for map in [&mut self.attempts, &mut self.probes] {
+            map.retain(|_, w| {
+                w.prune(now, window);
+                !w.hits.is_empty()
+            });
+        }
+        let cutoff = now - Duration::seconds(STATE_RETENTION_SECS);
+        self.conns
+            .retain(|_, c| c.last_seen.is_some_and(|t| t >= cutoff));
+        self.dedup.prune(now);
+    }
+
+    /// Number of IPs currently tracked (attempts + probes). For tests/metrics.
+    pub fn tracked_ips(&self) -> usize {
+        self.attempts.len() + self.probes.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(threshold: usize) -> AnalyzerConfig {
+        AnalyzerConfig {
+            threshold,
+            window: Duration::seconds(300),
+            alert_root_login: true,
+            alert_new_ip: true,
+        }
+    }
+
+    fn rec(ts: DateTime<Utc>, pid: u32, msg: &str, source: Source) -> LogRecord {
+        LogRecord {
+            ts,
+            pid: Some(pid),
+            message: msg.to_string(),
+            source,
+        }
+    }
+
+    fn feed(a: &mut AuthAnalyzer, recs: &[LogRecord]) -> Vec<ThreatEvent> {
+        recs.iter().flat_map(|r| a.ingest(r)).collect()
+    }
+
+    fn brute(events: &[ThreatEvent]) -> Vec<&ThreatEvent> {
+        events
+            .iter()
+            .filter(|e| e.threat_type == ThreatType::BruteForce)
+            .collect()
+    }
+
+    #[test]
+    fn root_password_spray_emits_once_at_threshold() {
+        let mut a = AuthAnalyzer::new(cfg(5));
+        let t0 = Utc::now();
+        let mut events = Vec::new();
+        for i in 0..12u32 {
+            events.extend(a.ingest(&rec(
+                t0 + Duration::seconds(i as i64),
+                1000 + i,
+                &format!(
+                    "Failed password for invalid user root from 164.30.17.82 port {} ssh2",
+                    51000 + i
+                ),
+                Source::Journald,
+            )));
+        }
+        let bf = brute(&events);
+        assert_eq!(bf.len(), 1, "emit exactly once per window crossing");
+        assert_eq!(bf[0].severity, ThreatSeverity::High);
+        assert_eq!(bf[0].source_ip, Some("164.30.17.82".parse().unwrap()));
+        assert_eq!(bf[0].details["failed_count"], "5");
+        assert_eq!(bf[0].details["detection_source"], "journald");
+    }
+
+    #[test]
+    fn invalid_user_plus_failed_password_counts_once() {
+        let mut a = AuthAnalyzer::new(cfg(3));
+        let t0 = Utc::now();
+        let mut events = Vec::new();
+        // Two connections, each: Invalid user + Failed password + close.
+        for (pid, port) in [(10u32, 1u16), (11, 2)] {
+            events.extend(feed(
+                &mut a,
+                &[
+                    rec(
+                        t0,
+                        pid,
+                        &format!("Invalid user admin from 1.2.3.4 port {port}"),
+                        Source::Journald,
+                    ),
+                    rec(
+                        t0,
+                        pid,
+                        &format!(
+                            "Failed none for invalid user admin from 1.2.3.4 port {port} ssh2"
+                        ),
+                        Source::Journald,
+                    ),
+                    rec(
+                        t0,
+                        pid,
+                        &format!(
+                            "Failed password for invalid user admin from 1.2.3.4 port {port} ssh2"
+                        ),
+                        Source::Journald,
+                    ),
+                    rec(
+                        t0,
+                        pid,
+                        &format!(
+                            "Connection closed by invalid user admin 1.2.3.4 port {port} [preauth]"
+                        ),
+                        Source::Journald,
+                    ),
+                ],
+            ));
+        }
+        // 2 attempts < threshold 3
+        assert!(brute(&events).is_empty());
+        // A third connection crosses it.
+        let ev = feed(
+            &mut a,
+            &[rec(
+                t0,
+                12,
+                "Invalid user  from 1.2.3.4 port 3",
+                Source::Journald,
+            )],
+        );
+        assert_eq!(brute(&ev).len(), 1);
+        assert_eq!(brute(&ev)[0].details["failed_count"], "3");
+        assert!(brute(&ev)[0].details["usernames_targeted"].contains("<empty>"));
+    }
+
+    #[test]
+    fn max_auth_tries_counts_each_password() {
+        let mut a = AuthAnalyzer::new(cfg(6));
+        let t0 = Utc::now();
+        let mut recs: Vec<LogRecord> = (0..6)
+            .map(|_| {
+                rec(
+                    t0,
+                    77,
+                    "Failed password for root from 9.9.9.9 port 5 ssh2",
+                    Source::Journald,
+                )
+            })
+            .collect();
+        recs.push(rec(t0, 77, "error: maximum authentication attempts exceeded for root from 9.9.9.9 port 5 ssh2 [preauth]", Source::Journald));
+        recs.push(rec(t0, 77, "Disconnecting authenticating user root 9.9.9.9 port 5: Too many authentication failures [preauth]", Source::Journald));
+        let ev = feed(&mut a, &recs);
+        assert_eq!(brute(&ev).len(), 1);
+        assert_eq!(brute(&ev)[0].details["failed_count"], "6");
+    }
+
+    #[test]
+    fn key_only_bot_counts_preauth_close() {
+        let mut a = AuthAnalyzer::new(cfg(3));
+        let t0 = Utc::now();
+        let recs: Vec<LogRecord> = (0..3)
+            .map(|i| {
+                rec(
+                    t0,
+                    200 + i,
+                    &format!(
+                        "Connection closed by authenticating user root 5.6.7.8 port {} [preauth]",
+                        100 + i
+                    ),
+                    Source::Journald,
+                )
+            })
+            .collect();
+        let ev = feed(&mut a, &recs);
+        assert_eq!(brute(&ev).len(), 1);
+    }
+
+    #[test]
+    fn rearm_only_after_window_clears() {
+        let mut a = AuthAnalyzer::new(cfg(3));
+        let t0 = Utc::now();
+        let line =
+            |port: u32| format!("Failed password for root from 2001:db8::7 port {port} ssh2");
+        let mut n = 0u32;
+        let mut at = |a: &mut AuthAnalyzer, secs: i64| {
+            n += 1;
+            a.ingest(&rec(
+                t0 + Duration::seconds(secs),
+                n,
+                &line(n),
+                Source::Journald,
+            ))
+        };
+        let mut count = 0;
+        // Continuous attack every 60s for 20 minutes: one alert only.
+        for s in (0..1200).step_by(60) {
+            count += brute(&at(&mut a, s)).len();
+        }
+        assert_eq!(count, 1);
+        // Silence for > window, then a new burst: alert again.
+        let mut count2 = 0;
+        for s in [1600, 1601, 1602] {
+            count2 += brute(&at(&mut a, s)).len();
+        }
+        assert_eq!(count2, 1);
+    }
+
+    #[test]
+    fn spread_out_attempts_do_not_trigger() {
+        let mut a = AuthAnalyzer::new(cfg(3));
+        let t0 = Utc::now();
+        let mut ev = Vec::new();
+        for i in 0..5 {
+            ev.extend(a.ingest(&rec(
+                t0 + Duration::seconds(i * 400),
+                i as u32,
+                "Failed password for root from 1.1.1.1 port 1 ssh2",
+                Source::Journald,
+            )));
+        }
+        assert!(brute(&ev).is_empty());
+    }
+
+    #[test]
+    fn cross_source_dedup() {
+        let mut a = AuthAnalyzer::new(cfg(4));
+        let t0 = Utc::now();
+        let msg = "Failed password for root from 4.4.4.4 port 9 ssh2";
+        // Same connection, 3 tries: journald and a forwarded file copy.
+        let mut ev = Vec::new();
+        for _ in 0..3 {
+            ev.extend(a.ingest(&rec(t0, 55, msg, Source::Journald)));
+        }
+        for _ in 0..3 {
+            ev.extend(a.ingest(&rec(t0 + Duration::seconds(1), 55, msg, Source::File)));
+        }
+        // Only 3 attempts counted, below threshold 4.
+        assert!(brute(&ev).is_empty());
+        // The 4th real attempt (journald) crosses it.
+        let ev = a.ingest(&rec(t0, 55, msg, Source::Journald));
+        assert_eq!(brute(&ev).len(), 1);
+    }
+
+    #[test]
+    fn same_source_repeats_are_not_deduped() {
+        let mut a = AuthAnalyzer::new(cfg(3));
+        let t0 = Utc::now();
+        let msg = "Failed password for root from 4.4.4.4 port 9 ssh2";
+        let ev: Vec<_> = (0..3)
+            .flat_map(|_| a.ingest(&rec(t0, 55, msg, Source::File)))
+            .collect();
+        assert_eq!(brute(&ev).len(), 1);
+    }
+
+    #[test]
+    fn protocol_probe_burst() {
+        let mut a = AuthAnalyzer::new(cfg(5));
+        let t0 = Utc::now();
+        let mut ev = Vec::new();
+        for i in 0..10u32 {
+            let pid = 3000 + i;
+            // kex line without IP, attributed via the close line of the same PID.
+            ev.extend(a.ingest(&rec(
+                t0,
+                pid,
+                "error: kex_exchange_identification: Connection closed by remote host",
+                Source::Journald,
+            )));
+            ev.extend(a.ingest(&rec(
+                t0,
+                pid,
+                &format!("Connection closed by 45.1.1.1 port {}", 4000 + i),
+                Source::Journald,
+            )));
+        }
+        let probes: Vec<_> = ev
+            .iter()
+            .filter(|e| {
+                e.details.get("probe_type").map(String::as_str) == Some("ssh_protocol_probe")
+            })
+            .collect();
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].severity, ThreatSeverity::Medium);
+        assert_eq!(probes[0].source_ip, Some("45.1.1.1".parse().unwrap()));
+        assert!(brute(&ev).is_empty(), "probes are not auth attempts");
+    }
+
+    #[test]
+    fn probe_counted_once_per_connection() {
+        let mut a = AuthAnalyzer::new(cfg(5));
+        let t0 = Utc::now();
+        let mut ev = Vec::new();
+        for i in 0..9u32 {
+            let pid = 5000 + i;
+            ev.extend(a.ingest(&rec(
+                t0,
+                pid,
+                "error: kex_exchange_identification: banner line contains invalid characters",
+                Source::Journald,
+            )));
+            ev.extend(a.ingest(&rec(
+                t0,
+                pid,
+                &format!(
+                    "banner exchange: Connection from 45.2.2.2 port {}: invalid format",
+                    i
+                ),
+                Source::Journald,
+            )));
+            ev.extend(a.ingest(&rec(
+                t0,
+                pid,
+                &format!("Connection closed by 45.2.2.2 port {}", i),
+                Source::Journald,
+            )));
+        }
+        // 9 connections = 9 probes < 10
+        assert!(ev.is_empty());
+    }
+
+    #[test]
+    fn accepted_login_events_and_trust_candidates() {
+        let mut a = AuthAnalyzer::new(cfg(5));
+        let t0 = Utc::now();
+        let ev = a.ingest(&rec(
+            t0,
+            1,
+            "Accepted password for chris from 127.0.0.1 port 39804 ssh2",
+            Source::Journald,
+        ));
+        assert!(ev.is_empty(), "loopback non-root login is silent");
+        let ev = a.ingest(&rec(
+            t0,
+            2,
+            "Accepted publickey for root from 8.8.8.8 port 1 ssh2: ED25519 SHA256:x",
+            Source::Journald,
+        ));
+        assert!(ev.iter().any(|e| e.threat_type == ThreatType::RootLogin));
+        assert!(ev.iter().any(
+            |e| e.threat_type == ThreatType::LoginAnomaly && e.severity == ThreatSeverity::Info
+        ));
+        let cands = a.take_trust_candidates();
+        assert_eq!(cands.len(), 2);
+        assert!(a.take_trust_candidates().is_empty());
+    }
+
+    #[test]
+    fn prune_drops_old_state() {
+        let mut a = AuthAnalyzer::new(cfg(5));
+        let t0 = Utc::now();
+        a.ingest(&rec(
+            t0,
+            1,
+            "Failed password for root from 1.2.3.4 port 1 ssh2",
+            Source::Journald,
+        ));
+        assert_eq!(a.tracked_ips(), 1);
+        a.prune(t0 + Duration::seconds(1000));
+        assert_eq!(a.tracked_ips(), 0);
+        assert!(a.conns.is_empty());
+        assert_eq!(a.dedup.total, 0);
+    }
+
+    #[test]
+    fn zero_threshold_never_fires() {
+        let mut a = AuthAnalyzer::new(cfg(0));
+        let t0 = Utc::now();
+        let ev: Vec<_> = (0..20)
+            .flat_map(|i| {
+                a.ingest(&rec(
+                    t0,
+                    i,
+                    "Failed password for root from 1.2.3.4 port 1 ssh2",
+                    Source::Journald,
+                ))
+            })
+            .collect();
+        assert!(brute(&ev).is_empty());
+    }
+}

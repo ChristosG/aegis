@@ -230,6 +230,15 @@ fn validate_auth(config: &AegisConfig, result: &mut ValidationResult) {
                 .to_string(),
         );
     }
+    if !matches!(
+        config.auth.journald.trim().to_ascii_lowercase().as_str(),
+        "auto" | "on" | "off" | "true" | "false" | "yes" | "no" | "always" | "never" | ""
+    ) {
+        result.warnings.push(format!(
+            "[auth] journald = '{}' is not one of auto|on|off; using auto",
+            config.auth.journald
+        ));
+    }
     for lp in &config.auth.log_paths {
         let path = Path::new(lp);
         if !path.exists() {
