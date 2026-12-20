@@ -24,6 +24,10 @@ async fn main() -> Result<()> {
     if let Commands::ConfigUpgrade { dry_run } = cli.command {
         return cmd_config_upgrade(cli.config.as_ref(), dry_run);
     }
+    // setup edits the config itself and prints its own report.
+    if let Commands::Setup { action } = cli.command {
+        return aegis::setup::run(cli.config.as_deref(), action).await;
+    }
 
     // -----------------------------------------------------------------------
     // Load mail credentials from env file (before config, so env vars are
@@ -126,6 +130,7 @@ async fn main() -> Result<()> {
             tls_key,
         } => cmd_server(config, &bind, tls_cert.as_deref(), tls_key.as_deref()).await,
         Commands::ConfigUpgrade { dry_run } => cmd_config_upgrade(None, dry_run),
+        Commands::Setup { .. } => unreachable!("handled before the config is loaded"),
         Commands::Init {
             skip_sysctl,
             skip_baseline,
