@@ -1,152 +1,211 @@
-use std::collections::{HashMap, HashSet};
+//! Authentication monitoring (v4 WP-B).
+//!
+//! Sources:
+//! * journald (`journalctl -f -o json`, real time) when `auth.journald` is
+//!   `auto` and journalctl exists, or `on`. Ubuntu 24.04's sshd logs only
+//!   there.
+//! * `auth.log` / `secure` files via [`LogCursors`], polled every
+//!   [`FILE_POLL_SECS`] seconds inside watch mode and on every `scan()`.
+//!
+//! Both feed one [`AuthAnalyzer`] (per-IP sliding windows that persist
+//! across scans, cross-source dedup). Successful logins from public IPs are
+//! recorded in the [`TrustedIps`] store.
+
+pub mod analyzer;
+pub mod classify;
+pub mod journald;
+
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use chrono::{DateTime, Datelike, Local, NaiveDateTime, Utc};
-use regex::Regex;
+use chrono::Utc;
 
 use crate::config::schema::AuthConfig;
-use crate::core::threat::{ThreatEvent, ThreatSeverity, ThreatType};
+use crate::core::threat::ThreatEvent;
 use crate::modules::ScanModule;
 use crate::util::log_cursor::LogCursors;
+use crate::util::trusted_ips::TrustedIps;
 
-/// Authentication monitoring module: parses auth logs (auth.log / secure)
-/// to detect SSH brute force attacks, root logins, and logins from new IPs.
+pub use analyzer::{AnalyzerConfig, AuthAnalyzer, LogRecord, Source};
+pub use classify::{classify_sshd_line, SshEvent};
+
+/// File-source poll interval inside watch mode.
+pub const FILE_POLL_SECS: u64 = 5;
+
+/// Resolved `auth.journald` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournaldMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl JournaldMode {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "yes" | "always" => Self::On,
+            "off" | "false" | "no" | "never" => Self::Off,
+            "auto" | "" => Self::Auto,
+            other => {
+                tracing::warn!(value = other, "Unknown auth.journald value, using \"auto\"");
+                Self::Auto
+            }
+        }
+    }
+}
+
+/// Authentication monitoring module.
 pub struct AuthModule {
     config: AuthConfig,
     data_dir: PathBuf,
+    analyzer: Mutex<AuthAnalyzer>,
+    /// journalctl binary to run, when the journald source is enabled.
+    journalctl: Option<PathBuf>,
+    /// True while a journalctl child is running.
+    journald_live: Arc<AtomicBool>,
 }
 
 impl AuthModule {
     pub fn new(config: AuthConfig, data_dir: PathBuf) -> Self {
-        Self { config, data_dir }
-    }
-}
-
-/// Parsed representation of a single auth log entry.
-#[derive(Debug)]
-enum AuthEvent {
-    FailedLogin {
-        username: String,
-        ip: String,
-        port: String,
-    },
-    AcceptedLogin {
-        username: String,
-        ip: String,
-        port: String,
-        method: String,
-    },
-    InvalidUser {
-        username: String,
-        ip: String,
-    },
-    RootLogin {
-        ip: String,
-        method: String,
-        port: String,
-    },
-}
-
-/// Compiled set of regexes for auth log parsing.
-struct AuthPatterns {
-    failed: Regex,
-    accepted: Regex,
-    invalid_user: Regex,
-    root_login: Regex,
-    syslog_ts: Regex,
-}
-
-impl AuthPatterns {
-    fn compile() -> Self {
+        let journalctl = match JournaldMode::parse(&config.journald) {
+            JournaldMode::Off => None,
+            JournaldMode::Auto => journald::find_journalctl(),
+            JournaldMode::On => {
+                Some(journald::find_journalctl().unwrap_or_else(|| PathBuf::from("journalctl")))
+            }
+        };
+        let mut analyzer = AuthAnalyzer::new(AnalyzerConfig {
+            threshold: config.brute_force_threshold as usize,
+            window: chrono::Duration::seconds(config.brute_force_window.min(86_400 * 7) as i64),
+            alert_root_login: config.alert_root_login,
+            alert_new_ip: config.alert_new_ip,
+        });
+        analyzer.set_dedup(journalctl.is_some());
         Self {
-            failed: Regex::new(
-                r"Failed password for (?:invalid user )?(\S+) from (\S+) port (\d+)",
-            )
-            .expect("failed password regex"),
-            accepted: Regex::new(r"Accepted (password|publickey) for (\S+) from (\S+) port (\d+)")
-                .expect("accepted password regex"),
-            invalid_user: Regex::new(r"Invalid user (\S+) from (\S+)").expect("invalid user regex"),
-            root_login: Regex::new(r"Accepted (password|publickey) for root from (\S+) port (\d+)")
-                .expect("root login regex"),
-            syslog_ts: Regex::new(r"^(\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})")
-                .expect("syslog timestamp regex"),
+            config,
+            data_dir,
+            analyzer: Mutex::new(analyzer),
+            journalctl,
+            journald_live: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Parse a syslog timestamp (e.g. "Mar 12 10:15:32") from the beginning of a line.
-    /// Infers the current year since syslog format omits it.
-    fn parse_timestamp(&self, line: &str) -> Option<DateTime<Utc>> {
-        let caps = self.syslog_ts.captures(line)?;
-        let ts_str = caps.get(1)?.as_str();
-        let now = Local::now();
-        let year = now.year();
-
-        let with_year = format!("{} {}", ts_str, year);
-        let naive = NaiveDateTime::parse_from_str(&with_year, "%b %e %H:%M:%S %Y").ok()?;
-
-        // Handle year rollover: if parsed date is in the future by more than a day,
-        // it's probably from December of the previous year
-        let dt = naive.and_utc();
-        if dt > Utc::now() + chrono::Duration::days(1) {
-            let with_prev_year = format!("{} {}", ts_str, year - 1);
-            NaiveDateTime::parse_from_str(&with_prev_year, "%b %e %H:%M:%S %Y")
-                .ok()
-                .map(|n| n.and_utc())
-        } else {
-            Some(dt)
-        }
+    /// Whether the journald source is enabled for this module.
+    pub fn journald_enabled(&self) -> bool {
+        self.journalctl.is_some()
     }
 
-    /// Parse a single log line into zero or more AuthEvents.
-    fn parse_line(&self, line: &str) -> Vec<AuthEvent> {
-        let mut events = Vec::new();
+    fn with_analyzer<T>(&self, f: impl FnOnce(&mut AuthAnalyzer) -> T) -> T {
+        let mut guard = self
+            .analyzer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard)
+    }
 
-        // Check for root login first (before generic accepted) so we capture it specifically.
-        if let Some(caps) = self.root_login.captures(line) {
-            let method = caps[1].to_string();
-            let ip = caps[2].to_string();
-            let port = caps[3].to_string();
-            events.push(AuthEvent::RootLogin { ip, method, port });
+    /// Feed records into the analyzer, then persist trust for any accepted
+    /// logins.
+    fn ingest(&self, records: &[LogRecord]) -> Vec<ThreatEvent> {
+        let (events, candidates) = self.with_analyzer(|a| {
+            let ev: Vec<ThreatEvent> = records.iter().flat_map(|r| a.ingest(r)).collect();
+            (ev, a.take_trust_candidates())
+        });
+        if !candidates.is_empty() {
+            self.record_trust(&candidates);
         }
-
-        if let Some(caps) = self.failed.captures(line) {
-            let username = caps[1].to_string();
-            let ip = caps[2].to_string();
-            let port = caps[3].to_string();
-            events.push(AuthEvent::FailedLogin { username, ip, port });
-        } else if let Some(caps) = self.accepted.captures(line) {
-            let method = caps[1].to_string();
-            let username = caps[2].to_string();
-            let ip = caps[3].to_string();
-            let port = caps[4].to_string();
-            events.push(AuthEvent::AcceptedLogin {
-                username,
-                ip,
-                port,
-                method,
-            });
-        } else if let Some(caps) = self.invalid_user.captures(line) {
-            let username = caps[1].to_string();
-            let ip = caps[2].to_string();
-            events.push(AuthEvent::InvalidUser { username, ip });
-        }
-
         events
+    }
+
+    fn record_trust(&self, candidates: &[(IpAddr, String)]) {
+        let days = self.config.trust_successful_logins_days;
+        if days == 0 {
+            return;
+        }
+        let eligible: Vec<_> = candidates
+            .iter()
+            .filter(|(ip, _)| crate::util::trusted_ips::is_trust_eligible(ip))
+            .collect();
+        if eligible.is_empty() {
+            return;
+        }
+        let path = TrustedIps::path_in(&self.data_dir);
+        let mut store = TrustedIps::load(&path);
+        let now = Utc::now();
+        store.prune(now);
+        for (ip, user) in eligible {
+            if store.mark(*ip, user, now, days) {
+                tracing::info!(ip = %ip, user = %user, days, "Successful SSH login: IP trusted");
+            }
+        }
+        if let Err(e) = store.save(&path) {
+            tracing::warn!(error = %e, "Failed to persist trusted_ips.json");
+        }
+    }
+
+    /// Read new lines from the file sources and turn sshd lines into records.
+    fn read_file_records(&self) -> Vec<LogRecord> {
+        let cursor_path = LogCursors::path_for_module("auth", &self.data_dir);
+        let mut cursors = LogCursors::load(&cursor_path);
+        let journald_live = self.journald_live.load(Ordering::SeqCst);
+        let mut records = Vec::new();
+
+        for log_path_str in &self.config.log_paths {
+            let log_path = Path::new(log_path_str);
+            if !log_path.exists() {
+                tracing::debug!(path = %log_path_str, "Auth log file not found, skipping");
+                continue;
+            }
+            let lines = match cursors.read_lines(log_path, 10_000) {
+                Ok(lines) => lines,
+                Err(e) => {
+                    tracing::warn!(path = %log_path_str, error = %e, "Failed to read auth log");
+                    continue;
+                }
+            };
+            for line in &lines {
+                let parsed = classify::parse_syslog_line(line);
+                if parsed.program.is_some_and(|p| !p.starts_with("sshd")) {
+                    continue;
+                }
+                let ts = parsed.ts.unwrap_or_else(Utc::now);
+                let (message, repeat) = match classify::expand_repeated(parsed.message) {
+                    // journald has the individual lines; the compressed
+                    // summary would defeat dedup.
+                    Some(_) if journald_live => continue,
+                    Some((inner, n)) => (inner, n),
+                    None => (parsed.message, 1),
+                };
+                for _ in 0..repeat {
+                    records.push(LogRecord {
+                        ts,
+                        pid: parsed.pid,
+                        message: message.to_string(),
+                        source: Source::File,
+                    });
+                }
+            }
+        }
+
+        if let Err(e) = cursors.save(&cursor_path) {
+            tracing::warn!(error = %e, "Failed to save auth log cursor");
+        }
+        records
+    }
+
+    fn scan_files(&self) -> Vec<ThreatEvent> {
+        let records = self.read_file_records();
+        self.ingest(&records)
     }
 }
 
 /// Returns true if the IP address is in a private/reserved range.
+#[cfg(test)]
 fn is_private_ip(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.octets()[0] == 0
-            // 0.0.0.0/8
-        }
-        IpAddr::V6(v6) => v6.is_loopback(),
-    }
+    crate::util::ip::is_private(ip)
 }
 
 #[async_trait]
@@ -156,287 +215,167 @@ impl ScanModule for AuthModule {
     }
 
     async fn scan(&self) -> Result<Vec<ThreatEvent>> {
-        let mut threats = Vec::new();
         tracing::info!(
             "Running auth scan (brute_force_threshold={}, window={}s)",
             self.config.brute_force_threshold,
             self.config.brute_force_window
         );
-
-        let patterns = AuthPatterns::compile();
-
-        // Load log cursor for incremental reading (only new lines since last scan)
-        let cursor_path = LogCursors::path_for_module("auth", &self.data_dir);
-        let mut cursors = LogCursors::load(&cursor_path);
-
-        // Track failed attempts per IP: ip -> list of (username, port, timestamp)
-        let mut failed_by_ip: HashMap<String, Vec<(String, String, Option<DateTime<Utc>>)>> =
-            HashMap::new();
-        // Track successful logins: (username, ip, port, method)
-        let mut successful_logins: Vec<(String, String, String, String)> = Vec::new();
-        // Track root logins: (ip, method, port)
-        let mut root_login_ips: Vec<(String, String, String)> = Vec::new();
-        // Track IPs we've already seen for dedup of root login alerts
-        let mut root_alerted: HashSet<String> = HashSet::new();
-
-        for log_path_str in &self.config.log_paths {
-            let log_path = Path::new(log_path_str);
-            if !log_path.exists() {
-                tracing::debug!(path = %log_path_str, "Auth log file not found, skipping");
-                continue;
-            }
-
-            let lines = match cursors.read_lines(log_path, 10_000) {
-                Ok(lines) => lines,
-                Err(e) => {
-                    tracing::warn!(path = %log_path_str, error = %e, "Failed to read auth log");
-                    continue;
-                }
-            };
-
-            for line in &lines {
-                let ts = patterns.parse_timestamp(line);
-                let events = patterns.parse_line(line);
-                for event in events {
-                    match event {
-                        AuthEvent::FailedLogin { username, ip, port } => {
-                            failed_by_ip
-                                .entry(ip)
-                                .or_default()
-                                .push((username, port, ts));
-                        }
-                        AuthEvent::AcceptedLogin {
-                            username,
-                            ip,
-                            port,
-                            method,
-                        } => {
-                            successful_logins.push((username, ip, port, method));
-                        }
-                        AuthEvent::InvalidUser { username, ip } => {
-                            // Count invalid user attempts as failed logins too
-                            failed_by_ip
-                                .entry(ip)
-                                .or_default()
-                                .push((username, String::new(), ts));
-                        }
-                        AuthEvent::RootLogin { ip, method, port } => {
-                            root_login_ips.push((ip, method, port));
-                        }
-                    }
-                }
-            }
-        }
-
-        // --- Brute Force Detection ---
-        let threshold = self.config.brute_force_threshold as usize;
-        let window = chrono::Duration::seconds(self.config.brute_force_window as i64);
-
-        for (ip_str, entries) in &failed_by_ip {
-            // Find the latest timestamp in this batch to use as reference point.
-            // This handles both real-time and historical log analysis correctly.
-            let latest_ts = entries.iter().filter_map(|(_, _, ts)| *ts).max();
-
-            // Filter entries to only those within brute_force_window of the latest entry.
-            // If no timestamps are parseable, include all entries conservatively.
-            let in_window: Vec<&(String, String, Option<DateTime<Utc>>)> = match latest_ts {
-                Some(latest) => entries
-                    .iter()
-                    .filter(|(_, _, ts)| match ts {
-                        Some(t) => latest - *t <= window,
-                        None => true,
-                    })
-                    .collect(),
-                None => entries.iter().collect(),
-            };
-
-            let count = in_window.len();
-            if count >= threshold {
-                let unique_users: HashSet<&str> =
-                    in_window.iter().map(|(u, _, _)| u.as_str()).collect();
-                let users_sample: Vec<&str> = unique_users.iter().take(20).copied().collect();
-
-                // Determine the target port from the first entry with a non-empty port
-                let target_port = in_window
-                    .iter()
-                    .map(|(_, p, _)| p.as_str())
-                    .find(|p| !p.is_empty())
-                    .unwrap_or("22");
-
-                // Compute attack window timestamps
-                let earliest_ts_in_window = in_window.iter().filter_map(|(_, _, ts)| *ts).min();
-
-                let description = format!(
-                    "SSH brute force detected: {} failed attempts from {}",
-                    count, ip_str
-                );
-
-                let mut event = ThreatEvent::new(ThreatType::BruteForce, "auth", description)
-                    .with_detail("failed_count", count.to_string())
-                    .with_detail("usernames_targeted", users_sample.join(", "))
-                    .with_detail("threshold", threshold.to_string())
-                    .with_detail("unique_usernames_count", unique_users.len().to_string())
-                    .with_detail("target_port", target_port.to_string());
-
-                // Add window duration and edge timestamps if we have timestamps
-                if let (Some(earliest), Some(latest)) = (earliest_ts_in_window, latest_ts) {
-                    let window_secs = (latest - earliest).num_seconds();
-                    event = event
-                        .with_detail("window_seconds", window_secs.to_string())
-                        .with_detail("first_attempt", earliest.to_rfc3339())
-                        .with_detail("last_attempt", latest.to_rfc3339());
-                }
-
-                if let Ok(ip) = ip_str.parse::<IpAddr>() {
-                    event = event.with_source_ip(ip);
-                }
-
-                event = event.with_target("sshd");
-
-                threats.push(event);
-            }
-        }
-
-        // --- Root Login Detection ---
-        if self.config.alert_root_login {
-            for (ip_str, method, port) in &root_login_ips {
-                if root_alerted.contains(ip_str) {
-                    continue;
-                }
-                root_alerted.insert(ip_str.clone());
-
-                let description = format!("Root login accepted from {}", ip_str);
-
-                let mut event = ThreatEvent::new(ThreatType::RootLogin, "auth", description)
-                    .with_target("root")
-                    .with_detail("auth_method", method.clone())
-                    .with_detail("target_port", port.clone());
-
-                if let Ok(ip) = ip_str.parse::<IpAddr>() {
-                    event = event.with_source_ip(ip);
-                }
-
-                threats.push(event);
-            }
-        }
-
-        // --- Login Anomaly Detection ---
-        // In scan mode, report successful logins from non-private IPs as informational.
-        if self.config.alert_new_ip {
-            let mut seen_login_ips: HashSet<String> = HashSet::new();
-            for (username, ip_str, port, method) in &successful_logins {
-                // Deduplicate by IP within this scan
-                if seen_login_ips.contains(ip_str) {
-                    continue;
-                }
-                seen_login_ips.insert(ip_str.clone());
-
-                if let Ok(ip) = ip_str.parse::<IpAddr>() {
-                    if !is_private_ip(&ip) {
-                        let description = format!(
-                            "Successful login for '{}' from external IP {}",
-                            username, ip_str
-                        );
-
-                        let event = ThreatEvent::new(ThreatType::LoginAnomaly, "auth", description)
-                            .with_severity(ThreatSeverity::Info)
-                            .with_source_ip(ip)
-                            .with_target(username.as_str())
-                            .with_detail("login_type", "external_ip")
-                            .with_detail("auth_method", method.clone())
-                            .with_detail("target_port", port.clone());
-
-                        threats.push(event);
-                    }
-                }
-            }
-        }
-
-        // Save cursor so next scan only reads new lines
-        if let Err(e) = cursors.save(&cursor_path) {
-            tracing::warn!(error = %e, "Failed to save auth log cursor");
-        }
-
+        let threats = self.scan_files();
+        self.with_analyzer(|a| a.prune(Utc::now()));
         tracing::info!(count = threats.len(), "Auth scan complete");
         Ok(threats)
     }
 
+    async fn watch(
+        &self,
+        tx: tokio::sync::mpsc::Sender<ThreatEvent>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        let (rec_tx, mut rec_rx) = tokio::sync::mpsc::channel::<LogRecord>(4096);
+        let child_cancel = cancel.child_token();
+        let journal_task = self.journalctl.clone().map(|program| {
+            tracing::info!(program = %program.display(), "auth: journald source enabled");
+            tokio::spawn(journald::run_supervisor(
+                journald::JournalctlSpawner { program },
+                journald::SupervisorConfig::new(self.config.journald_matches.clone()),
+                rec_tx.clone(),
+                child_cancel.clone(),
+                Arc::clone(&self.journald_live),
+            ))
+        });
+        drop(rec_tx);
+        let mut journal_open = journal_task.is_some();
+
+        let mut file_tick = tokio::time::interval(std::time::Duration::from_secs(FILE_POLL_SECS));
+        file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut prune_tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        'outer: loop {
+            let events = tokio::select! {
+                _ = cancel.cancelled() => break,
+                rec = rec_rx.recv(), if journal_open => match rec {
+                    Some(rec) => {
+                        // Drain whatever else is already queued in one lock.
+                        let mut batch = vec![rec];
+                        while batch.len() < 256 {
+                            match rec_rx.try_recv() {
+                                Ok(r) => batch.push(r),
+                                Err(_) => break,
+                            }
+                        }
+                        self.ingest(&batch)
+                    }
+                    None => {
+                        journal_open = false;
+                        tracing::warn!("auth: journald source stopped; file sources continue");
+                        Vec::new()
+                    }
+                },
+                _ = file_tick.tick() => self.scan_files(),
+                _ = prune_tick.tick() => {
+                    self.with_analyzer(|a| a.prune(Utc::now()));
+                    Vec::new()
+                }
+            };
+            for ev in events {
+                if tx.send(ev).await.is_err() {
+                    break 'outer;
+                }
+            }
+        }
+
+        child_cancel.cancel();
+        if let Some(task) = journal_task {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+        }
+        Ok(())
+    }
+
     fn supports_watch(&self) -> bool {
-        false
+        self.journald_enabled()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::threat::ThreatType;
+
+    /// Classify the sshd message of a full syslog line.
+    fn parse_line(line: &str) -> Option<SshEvent> {
+        classify_sshd_line(classify::parse_syslog_line(line).message)
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn file_config(log_path: &Path, threshold: u32, root: bool, new_ip: bool) -> AuthConfig {
+        AuthConfig {
+            enabled: true,
+            brute_force_threshold: threshold,
+            brute_force_window: 300,
+            alert_root_login: root,
+            alert_new_ip: new_ip,
+            log_paths: vec![log_path.to_str().unwrap().to_string()],
+            journald: "off".into(),
+            ..AuthConfig::default()
+        }
+    }
 
     #[test]
     fn test_parse_failed_password() {
-        let patterns = AuthPatterns::compile();
         let line =
             "Mar 12 10:15:32 server sshd[12345]: Failed password for admin from 192.168.1.100 port 22";
-        let events = patterns.parse_line(line);
-        assert!(events.iter().any(
-            |e| matches!(e, AuthEvent::FailedLogin { username, ip, port }
-            if username == "admin" && ip == "192.168.1.100" && port == "22")
-        ));
+        assert!(matches!(parse_line(line),
+            Some(SshEvent::FailedAuth { user, ip: i, port: Some(22), .. })
+            if user == "admin" && i == ip("192.168.1.100")));
     }
 
     #[test]
     fn test_parse_failed_password_invalid_user() {
-        let patterns = AuthPatterns::compile();
         let line = "Mar 12 10:15:32 server sshd[12345]: Failed password for invalid user test from 10.0.0.5 port 2222";
-        let events = patterns.parse_line(line);
-        assert!(events.iter().any(
-            |e| matches!(e, AuthEvent::FailedLogin { username, ip, port }
-            if username == "test" && ip == "10.0.0.5" && port == "2222")
-        ));
+        assert!(matches!(parse_line(line),
+            Some(SshEvent::FailedAuth { user, ip: i, port: Some(2222), invalid_user: true, .. })
+            if user == "test" && i == ip("10.0.0.5")));
     }
 
     #[test]
     fn test_parse_accepted_password() {
-        let patterns = AuthPatterns::compile();
         let line =
             "Mar 12 10:16:00 server sshd[12346]: Accepted password for admin from 10.0.0.1 port 22";
-        let events = patterns.parse_line(line);
-        assert!(events.iter().any(
-            |e| matches!(e, AuthEvent::AcceptedLogin { username, ip, port, method }
-            if username == "admin" && ip == "10.0.0.1" && port == "22" && method == "password")
-        ));
+        assert!(matches!(parse_line(line),
+            Some(SshEvent::Accepted { user, ip: i, port: Some(22), method })
+            if user == "admin" && i == ip("10.0.0.1") && method == "password"));
     }
 
     #[test]
     fn test_parse_accepted_publickey() {
-        let patterns = AuthPatterns::compile();
         let line = "Mar 12 10:16:00 server sshd[12346]: Accepted publickey for deploy from 203.0.113.5 port 44100";
-        let events = patterns.parse_line(line);
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, AuthEvent::AcceptedLogin { username, ip, port, method }
-            if username == "deploy" && ip == "203.0.113.5" && port == "44100" && method == "publickey")));
+        assert!(matches!(parse_line(line),
+            Some(SshEvent::Accepted { user, ip: i, port: Some(44100), method })
+            if user == "deploy" && i == ip("203.0.113.5") && method == "publickey"));
     }
 
     #[test]
     fn test_parse_invalid_user() {
-        let patterns = AuthPatterns::compile();
         let line = "Mar 12 10:15:30 server sshd[12344]: Invalid user ghost from 192.168.1.50";
-        let events = patterns.parse_line(line);
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, AuthEvent::InvalidUser { username, ip }
-            if username == "ghost" && ip == "192.168.1.50")));
+        assert!(matches!(parse_line(line),
+            Some(SshEvent::InvalidUser { user, ip: i, port: None })
+            if user == "ghost" && i == ip("192.168.1.50")));
     }
 
     #[test]
     fn test_parse_root_login() {
-        let patterns = AuthPatterns::compile();
         let line =
             "Mar 12 10:20:00 server sshd[12350]: Accepted password for root from 45.33.32.156 port 22";
-        let events = patterns.parse_line(line);
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, AuthEvent::RootLogin { ip, method, port }
-            if ip == "45.33.32.156" && method == "password" && port == "22")));
+        assert!(matches!(parse_line(line),
+            Some(SshEvent::Accepted { user, ip: i, port: Some(22), method })
+            if user == "root" && i == ip("45.33.32.156") && method == "password"));
     }
 
     #[test]
@@ -452,31 +391,91 @@ mod tests {
         }
         std::fs::write(&log_path, content).unwrap();
 
-        let config = AuthConfig {
-            enabled: true,
-            brute_force_threshold: 5,
-            brute_force_window: 300,
-            alert_root_login: false,
-            alert_new_ip: false,
-            log_paths: vec![log_path.to_str().unwrap().to_string()],
-        };
+        let module = AuthModule::new(file_config(&log_path, 5, false, false), dir.path().into());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let threats = rt.block_on(module.scan()).unwrap();
+        let bf: Vec<_> = threats
+            .iter()
+            .filter(|t| t.threat_type == ThreatType::BruteForce)
+            .collect();
+        // v4: emitted once, when the threshold is crossed (not per batch).
+        assert_eq!(bf.len(), 1);
+        let bf = bf[0];
+        assert_eq!(bf.details.get("failed_count").unwrap(), "5");
+        assert_eq!(bf.details.get("source_port").unwrap(), "22");
+        assert_eq!(bf.details.get("unique_usernames_count").unwrap(), "1");
+        assert_eq!(bf.details.get("detection_source").unwrap(), "file");
+        assert!(bf.details.contains_key("window_seconds"));
+        assert!(bf.details.contains_key("first_attempt"));
+        assert!(bf.details.contains_key("last_attempt"));
+    }
 
-        let module = AuthModule::new(config, dir.path().to_path_buf());
+    #[test]
+    fn test_window_persists_across_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("auth.log");
+        let line = |i: usize| {
+            format!(
+                "2026-12-20T10:15:{:02}+00:00 host sshd-session[{}]: Failed password for invalid user root from 164.30.17.82 port {} ssh2\n",
+                i, 100 + i, 51000 + i
+            )
+        };
+        std::fs::write(&log_path, (0..3).map(line).collect::<String>()).unwrap();
+        let module = AuthModule::new(file_config(&log_path, 5, false, false), dir.path().into());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert!(rt.block_on(module.scan()).unwrap().is_empty());
+
+        // Two more lines arrive: the window carries the first three.
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        f.write_all((3..5).map(line).collect::<String>().as_bytes())
+            .unwrap();
+        drop(f);
+        let threats = rt.block_on(module.scan()).unwrap();
+        assert_eq!(
+            threats
+                .iter()
+                .filter(|t| t.threat_type == ThreatType::BruteForce)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_non_sshd_lines_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("auth.log");
+        let mut content = String::new();
+        for i in 0..10 {
+            content.push_str(&format!(
+                "Mar 12 10:15:{:02} server sudo[{}]: Failed password for admin from 10.0.0.99 port 22\n",
+                i, 1 + i
+            ));
+        }
+        std::fs::write(&log_path, content).unwrap();
+        let module = AuthModule::new(file_config(&log_path, 5, false, false), dir.path().into());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert!(rt.block_on(module.scan()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_repeated_message_expanded_without_journald() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("auth.log");
+        std::fs::write(
+            &log_path,
+            "Mar 12 10:15:00 server sshd[9]: message repeated 5 times: [ Failed password for root from 9.8.7.6 port 22 ssh2]\n",
+        )
+        .unwrap();
+        let module = AuthModule::new(file_config(&log_path, 5, false, false), dir.path().into());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let threats = rt.block_on(module.scan()).unwrap();
         assert!(threats
             .iter()
             .any(|t| t.threat_type == ThreatType::BruteForce));
-        let bf = threats
-            .iter()
-            .find(|t| t.threat_type == ThreatType::BruteForce)
-            .unwrap();
-        assert_eq!(bf.details.get("failed_count").unwrap(), "10");
-        assert_eq!(bf.details.get("target_port").unwrap(), "22");
-        assert_eq!(bf.details.get("unique_usernames_count").unwrap(), "1");
-        assert!(bf.details.contains_key("window_seconds"));
-        assert!(bf.details.contains_key("first_attempt"));
-        assert!(bf.details.contains_key("last_attempt"));
     }
 
     #[test]
@@ -489,27 +488,60 @@ mod tests {
         )
         .unwrap();
 
-        let config = AuthConfig {
-            enabled: true,
-            brute_force_threshold: 100,
-            brute_force_window: 300,
-            alert_root_login: true,
-            alert_new_ip: false,
-            log_paths: vec![log_path.to_str().unwrap().to_string()],
-        };
-
-        let module = AuthModule::new(config, dir.path().to_path_buf());
+        let module = AuthModule::new(file_config(&log_path, 100, true, false), dir.path().into());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let threats = rt.block_on(module.scan()).unwrap();
-        assert!(threats
-            .iter()
-            .any(|t| t.threat_type == ThreatType::RootLogin));
         let rl = threats
             .iter()
             .find(|t| t.threat_type == ThreatType::RootLogin)
             .unwrap();
         assert_eq!(rl.details.get("auth_method").unwrap(), "password");
-        assert_eq!(rl.details.get("target_port").unwrap(), "22");
+        assert_eq!(rl.details.get("source_port").unwrap(), "22");
+    }
+
+    #[test]
+    fn test_public_login_creates_trust_loopback_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("auth.log");
+        std::fs::write(
+            &log_path,
+            "Mar 12 10:20:00 server sshd[99]: Accepted publickey for chris from 8.8.8.8 port 22 ssh2\n\
+             Mar 12 10:20:01 server sshd[100]: Accepted password for chris from 127.0.0.1 port 39804 ssh2\n\
+             Mar 12 10:20:02 server sshd[101]: Accepted password for chris from ::1 port 39805 ssh2\n",
+        )
+        .unwrap();
+        let module = AuthModule::new(file_config(&log_path, 5, false, true), dir.path().into());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let threats = rt.block_on(module.scan()).unwrap();
+        // Login anomaly only for the public IP.
+        let anomalies: Vec<_> = threats
+            .iter()
+            .filter(|t| t.threat_type == ThreatType::LoginAnomaly)
+            .collect();
+        assert_eq!(anomalies.len(), 1);
+        assert_eq!(anomalies[0].source_ip, Some(ip("8.8.8.8")));
+
+        let store = TrustedIps::load(&TrustedIps::path_in(dir.path()));
+        assert!(store.is_trusted(&ip("8.8.8.8"), Utc::now()));
+        assert!(!store.is_trusted(&ip("127.0.0.1"), Utc::now()));
+        assert_eq!(store.entries.len(), 1);
+    }
+
+    #[test]
+    fn test_trust_disabled_with_zero_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("auth.log");
+        std::fs::write(
+            &log_path,
+            "Mar 12 10:20:00 server sshd[99]: Accepted publickey for chris from 8.8.8.8 port 22 ssh2\n",
+        )
+        .unwrap();
+        let mut cfg = file_config(&log_path, 5, false, false);
+        cfg.trust_successful_logins_days = 0;
+        let module = AuthModule::new(cfg, dir.path().into());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(module.scan()).unwrap();
+        assert!(!TrustedIps::path_in(dir.path()).exists());
     }
 
     #[test]
@@ -525,16 +557,7 @@ mod tests {
         }
         std::fs::write(&log_path, content).unwrap();
 
-        let config = AuthConfig {
-            enabled: true,
-            brute_force_threshold: 5,
-            brute_force_window: 300,
-            alert_root_login: false,
-            alert_new_ip: false,
-            log_paths: vec![log_path.to_str().unwrap().to_string()],
-        };
-
-        let module = AuthModule::new(config, dir.path().to_path_buf());
+        let module = AuthModule::new(file_config(&log_path, 5, false, false), dir.path().into());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let threats = rt.block_on(module.scan()).unwrap();
         assert!(threats.is_empty());
@@ -543,19 +566,39 @@ mod tests {
     #[test]
     fn test_missing_log_file_is_handled() {
         let dir = tempfile::tempdir().unwrap();
-        let config = AuthConfig {
-            enabled: true,
-            brute_force_threshold: 5,
-            brute_force_window: 300,
-            alert_root_login: true,
-            alert_new_ip: true,
-            log_paths: vec!["/nonexistent/path/auth.log".to_string()],
-        };
-
+        let config = file_config(Path::new("/nonexistent/path/auth.log"), 5, true, true);
         let module = AuthModule::new(config, dir.path().to_path_buf());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let threats = rt.block_on(module.scan()).unwrap();
         assert!(threats.is_empty());
+    }
+
+    #[test]
+    fn test_journald_mode_parse_and_off() {
+        assert_eq!(JournaldMode::parse("auto"), JournaldMode::Auto);
+        assert_eq!(JournaldMode::parse("ON"), JournaldMode::On);
+        assert_eq!(JournaldMode::parse("off"), JournaldMode::Off);
+        assert_eq!(JournaldMode::parse("bogus"), JournaldMode::Auto);
+        let dir = tempfile::tempdir().unwrap();
+        let module = AuthModule::new(
+            file_config(Path::new("/nonexistent"), 5, true, true),
+            dir.path().into(),
+        );
+        assert!(!module.journald_enabled());
+        assert!(!module.supports_watch());
+    }
+
+    #[test]
+    fn test_config_defaults_and_partial_toml() {
+        let c = AuthConfig::default();
+        assert_eq!(c.journald, "auto");
+        assert_eq!(c.journald_matches, vec!["_COMM=sshd", "_COMM=sshd-session"]);
+        assert_eq!(c.trust_successful_logins_days, 30);
+        // Old config without the new keys still loads.
+        let c: AuthConfig = toml::from_str("enabled = true\nbrute_force_threshold = 7\n").unwrap();
+        assert_eq!(c.brute_force_threshold, 7);
+        assert_eq!(c.journald, "auto");
+        assert_eq!(c.trust_successful_logins_days, 30);
     }
 
     #[test]

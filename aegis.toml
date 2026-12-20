@@ -174,8 +174,21 @@ brute_force_window = 300
 alert_root_login = true
 # Detect logins from new IPs
 alert_new_ip = true
-# Auth log paths to check
+# Auth log paths to check (polled every 5s in daemon mode; keeps working on
+# distros without journald)
 log_paths = ["/var/log/auth.log", "/var/log/secure"]
+# Real-time sshd events from journald ("auto" | "on" | "off").
+# auto = use it when the journalctl binary exists. Needed on Ubuntu 24.04+,
+# where sshd logs only to the journal and auth.log has no sshd lines.
+# Lines seen in both journald and the files are counted once.
+journald = "auto"
+# journalctl matches (FIELD=value), OR-ed together with "+".
+journald_matches = ["_COMM=sshd", "_COMM=sshd-session"]
+# An "Accepted ..." login from a public IP marks that IP trusted for this many
+# days: it is never auto-blocked (block downgraded to alert, tagged
+# trusted_ip). Loopback/private logins (e.g. via cloudflared) never create
+# trust. Stored in <data_dir>/trusted_ips.json. 0 disables.
+trust_successful_logins_days = 30
 
 [web]
 enabled = true

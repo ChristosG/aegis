@@ -652,6 +652,17 @@ pub struct AuthConfig {
     pub alert_new_ip: bool,
     /// Auth log files to monitor.
     pub log_paths: Vec<String>,
+    /// v4 (WP-B): stream sshd events from journald in real time.
+    /// `"auto"` (use it when the `journalctl` binary exists), `"on"`, or `"off"`.
+    /// The file sources in `log_paths` keep running either way.
+    pub journald: String,
+    /// journalctl match expressions (`FIELD=value`). They are joined with `+`
+    /// (logical OR) on the journalctl command line.
+    pub journald_matches: Vec<String>,
+    /// An `Accepted ...` login from a public IP marks that IP trusted for this
+    /// many days (never auto-blocked). Loopback and private IPs never become
+    /// trusted. 0 disables the feature.
+    pub trust_successful_logins_days: u64,
 }
 
 impl Default for AuthConfig {
@@ -663,6 +674,9 @@ impl Default for AuthConfig {
             alert_root_login: true,
             alert_new_ip: true,
             log_paths: vec!["/var/log/auth.log".into(), "/var/log/secure".into()],
+            journald: "auto".into(),
+            journald_matches: vec!["_COMM=sshd".into(), "_COMM=sshd-session".into()],
+            trust_successful_logins_days: 30,
         }
     }
 }
