@@ -713,12 +713,23 @@ pub struct FileIntegrityConfig {
     pub use_inotify: bool,
     /// Days before auto-accepting detected changes into baseline (0 = disabled).
     pub auto_accept_days: u64,
+    /// v4.3: `"smart"` (default) watches the files attackers use to keep
+    /// access plus the system binaries, and checks changed binaries against
+    /// the package manager's checksums, so apt upgrades stay silent.
+    /// `"classic"` hashes everything under `watch_paths` (noisy: every
+    /// upgrade alerts). `watch_paths`, `use_inotify` and `auto_accept_days`
+    /// apply to classic only.
+    pub mode: String,
+    /// Smart mode: judge changed system files by dpkg's recorded MD5s.
+    pub verify_packages: bool,
+    /// Smart mode: more files or directories to watch; any change alerts.
+    pub extra_paths: Vec<String>,
 }
 
 impl Default for FileIntegrityConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             watch_paths: vec![
                 "/etc".into(),
                 "/usr/bin".into(),
@@ -735,6 +746,9 @@ impl Default for FileIntegrityConfig {
             baseline_path: "~/.aegis/baseline.json".into(),
             use_inotify: true,
             auto_accept_days: 3,
+            mode: "smart".into(),
+            verify_packages: true,
+            extra_paths: Vec::new(),
         }
     }
 }
@@ -1273,6 +1287,9 @@ impl Default for ResponseConfig {
         overrides.insert("nginx_config_issue".into(), "alert".into());
         // A failing integration (expired Cloudflare token, ...) only alerts.
         overrides.insert("integration_failure".into(), "alert".into());
+        // File integrity findings name a file, not an attacker: alert only.
+        overrides.insert("package_file_tampered".into(), "alert".into());
+        overrides.insert("persistence_change".into(), "alert".into());
 
         Self {
             enabled: true,

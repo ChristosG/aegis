@@ -1,5 +1,10 @@
+pub mod accounts;
+pub mod dpkg;
+pub mod smart;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -18,11 +23,14 @@ use crate::util::hash::sha256_file;
 /// and deletions. Supports inotify-based real-time monitoring in daemon mode.
 pub struct FileIntegrityModule {
     config: FileIntegrityConfig,
+    /// Smart mode (v4.3 default); None in classic mode.
+    smart: Option<Arc<smart::SmartScanner>>,
 }
 
 impl FileIntegrityModule {
     pub fn new(config: FileIntegrityConfig) -> Self {
-        Self { config }
+        let smart = (config.mode != "classic").then(|| Arc::new(smart_scanner(&config)));
+        Self { config, smart }
     }
 
     /// Load the baseline from disk. If no baseline exists, automatically
@@ -501,6 +509,31 @@ impl FileIntegrityModule {
     }
 }
 
+/// Where smart mode keeps its baseline: `fi_smart.json` next to
+/// `baseline_path` (the classic baseline stays untouched).
+pub fn smart_baseline_path(config: &FileIntegrityConfig) -> PathBuf {
+    resolve_path(&config.baseline_path)
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("fi_smart.json")
+}
+
+/// The smart scanner for the real system.
+pub fn smart_scanner(config: &FileIntegrityConfig) -> smart::SmartScanner {
+    smart::SmartScanner::new(
+        PathBuf::from("/"),
+        dpkg::DpkgPaths::default(),
+        smart_baseline_path(config),
+        config.verify_packages,
+        config.extra_paths.iter().map(|p| resolve_path(p)).collect(),
+        config
+            .exclude_paths
+            .iter()
+            .map(|p| resolve_path(p))
+            .collect(),
+    )
+}
+
 #[async_trait]
 impl ScanModule for FileIntegrityModule {
     fn name(&self) -> &str {
@@ -508,6 +541,15 @@ impl ScanModule for FileIntegrityModule {
     }
 
     async fn scan(&self) -> Result<Vec<ThreatEvent>> {
+        if let Some(s) = &self.smart {
+            // Blocking file IO (and on the first run, hashing ~5k files).
+            let s = Arc::clone(s);
+            let threats = tokio::task::spawn_blocking(move || s.scan())
+                .await
+                .unwrap_or_default();
+            super::log_scan_complete("file_integrity", threats.len());
+            return Ok(threats);
+        }
         debug!(
             "Running file integrity scan (watch_paths={:?})",
             self.config.watch_paths
@@ -537,7 +579,8 @@ impl ScanModule for FileIntegrityModule {
     }
 
     fn supports_watch(&self) -> bool {
-        self.config.use_inotify
+        // Smart mode is a cheap periodic scan ([general.scan_intervals]).
+        self.smart.is_none() && self.config.use_inotify
     }
 
     async fn watch(

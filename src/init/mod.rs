@@ -92,7 +92,8 @@ pub fn run_init(config: &AegisConfig, flags: &InitFlags) -> Result<()> {
         println!("\n  {}", "Phase 4: File Integrity Baseline".bold());
         println!("  {}", "-".repeat(40).dimmed());
         println!(
-            "    Enable file integrity monitoring? (scans /etc, /usr/bin, etc. for changes) [y/N] "
+            "    Enable file integrity monitoring? (sudoers, SSH keys, cron, services, accounts and \
+             system binaries; apt upgrades stay silent) [y/N] "
         );
 
         let mut answer = String::new();
@@ -402,6 +403,15 @@ fn setup_directories(config: &AegisConfig) -> Result<(String, PathBuf)> {
 fn generate_baseline(config: &AegisConfig, data_dir: &Path) -> Result<String> {
     println!("\n  {}", "Phase 4: File Integrity Baseline".bold());
     println!("  {}", "-".repeat(40).dimmed());
+
+    if config.file_integrity.mode != "classic" {
+        println!(
+            "    {} Smart mode: the daemon records the watched files and checks them against the \
+             package database on its first scan. Check now with: sudo aegis integrity",
+            "OK".green().bold()
+        );
+        return Ok("smart mode (built by the daemon)".to_string());
+    }
 
     let storage = Storage::new(data_dir);
 

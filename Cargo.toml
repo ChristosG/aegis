@@ -1,6 +1,6 @@
 [package]
 name = "aegis"
-version = "4.2.0"
+version = "4.3.0"
 edition = "2021"
 description = "Linux Security Monitoring & Response Tool"
 license = "MIT"
@@ -31,6 +31,7 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-feature
 lettre = { version = "0.11", features = ["tokio1-rustls-tls", "builder", "smtp-transport"], default-features = false }
 ipnet = "2"
 sha2 = "0.10"
+md-5 = "0.11"
 regex = "1"
 colored = "3"
 tabled = "0.17"

@@ -113,6 +113,14 @@ pub enum ThreatType {
     /// the Cloudflare token expired, was revoked or lost a permission).
     /// No source IP; never blocks (default action "alert").
     IntegrationFailure,
+    /// v4.3: a file a package installed no longer matches the MD5 dpkg
+    /// recorded for it (a replaced binary, a trojaned PAM module). Never
+    /// blocks: there is no source IP.
+    PackageFileTampered,
+    /// v4.3: a change to something attackers use to keep access: sudoers,
+    /// SSH keys and config, cron, systemd units, ld.so.preload, accounts.
+    /// Never blocks.
+    PersistenceChange,
 }
 
 impl fmt::Display for ThreatType {
@@ -164,6 +172,8 @@ impl fmt::Display for ThreatType {
             ThreatType::SshFailedAuth => write!(f, "SSH Failed Auth"),
             ThreatType::NginxConfigIssue => write!(f, "nginx Config Issue"),
             ThreatType::IntegrationFailure => write!(f, "Integration Failure"),
+            ThreatType::PackageFileTampered => write!(f, "Package File Tampered"),
+            ThreatType::PersistenceChange => write!(f, "Persistence Change"),
         }
     }
 }
@@ -218,6 +228,8 @@ impl ThreatType {
             ThreatType::SshFailedAuth => ThreatSeverity::Low,
             ThreatType::NginxConfigIssue => ThreatSeverity::Medium,
             ThreatType::IntegrationFailure => ThreatSeverity::High,
+            ThreatType::PackageFileTampered => ThreatSeverity::Critical,
+            ThreatType::PersistenceChange => ThreatSeverity::High,
         }
     }
 
@@ -270,6 +282,8 @@ impl ThreatType {
             "ssh_failed_auth" => Some(ThreatType::SshFailedAuth),
             "nginx_config_issue" => Some(ThreatType::NginxConfigIssue),
             "integration_failure" => Some(ThreatType::IntegrationFailure),
+            "package_file_tampered" => Some(ThreatType::PackageFileTampered),
+            "persistence_change" => Some(ThreatType::PersistenceChange),
             _ => None,
         }
     }
@@ -465,6 +479,18 @@ mod tests {
                 ThreatType::IntegrationFailure,
                 "integration_failure",
                 "Integration Failure",
+                ThreatSeverity::High,
+            ),
+            (
+                ThreatType::PackageFileTampered,
+                "package_file_tampered",
+                "Package File Tampered",
+                ThreatSeverity::Critical,
+            ),
+            (
+                ThreatType::PersistenceChange,
+                "persistence_change",
+                "Persistence Change",
                 ThreatSeverity::High,
             ),
         ] {

@@ -736,6 +736,8 @@ mod tests {
             "response.overrides.ssh_failed_auth",
             "response.overrides.nginx_config_issue",
             "response.overrides.integration_failure",
+            "response.overrides.package_file_tampered",
+            "response.overrides.persistence_change",
             "nginx_audit",
         ] {
             assert_eq!(

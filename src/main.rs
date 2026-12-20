@@ -124,6 +124,7 @@ async fn main() -> Result<()> {
             cmd_cloudflare(config, config_path.as_deref(), action).await
         }
         Commands::Fi { on, off } => cmd_fi(config, on, off).await,
+        Commands::Integrity => cmd_integrity(config).await,
         Commands::Update { check, force } => cmd_update(config, check, force).await,
         Commands::InitMail => cmd_init_mail(config),
         Commands::Audit {
@@ -973,9 +974,15 @@ async fn cmd_fi(config: aegis::config::schema::AegisConfig, on: bool, off: bool)
             config_path.display()
         );
 
-        // Generate baseline if one doesn't exist
+        // Smart mode: the daemon builds its baseline on the first scan.
         let baseline_path = resolve_path(&config.file_integrity.baseline_path);
-        if !baseline_path.exists() {
+        if config.file_integrity.mode != "classic" {
+            println!(
+                "  Smart mode: after the restart, the daemon records the watched files and \
+                 checks them against the package database (seconds, once). \
+                 Run `sudo aegis integrity` any time for a full check."
+            );
+        } else if !baseline_path.exists() {
             println!("  Generating baseline (no existing baseline found)...\n");
             cmd_baseline(config.clone()).await?;
         }
@@ -1003,12 +1010,78 @@ async fn cmd_fi(config: aegis::config::schema::AegisConfig, on: bool, off: bool)
         if let Ok(resp) = reqwest::Client::new().post(&url).send().await {
             if resp.status().is_success() {
                 println!("  Dashboard notified of config change.");
-                return Ok(());
             }
         }
     }
 
+    // The daemon reads its config at start: nothing changes until then.
     println!("  Restart aegis for changes to take effect: sudo systemctl restart aegis");
+    Ok(())
+}
+
+/// `aegis integrity`: audit the system as it is now (read-only).
+async fn cmd_integrity(config: aegis::config::schema::AegisConfig) -> Result<()> {
+    use aegis::core::threat::ThreatSeverity;
+    use colored::Colorize;
+
+    if !aegis::util::privileges::check_root() {
+        println!(
+            "  {} not root: /etc/shadow, /root and the cron spools are skipped (use sudo)",
+            "NOTE".yellow()
+        );
+    }
+    println!("\n  Checking system files against the package database...");
+    let fi = config.file_integrity.clone();
+    let started = std::time::Instant::now();
+    let (mut findings, files) = tokio::task::spawn_blocking(move || {
+        aegis::modules::file_integrity::smart_scanner(&fi).audit_now()
+    })
+    .await?;
+    findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
+    println!(
+        "  Checked {files} watched files in {:.1}s.\n",
+        started.elapsed().as_secs_f32()
+    );
+    if findings.is_empty() {
+        println!(
+            "  {} every package file matches its package, no extra root account, \
+             no system account with a password, no ld.so.preload.",
+            "CLEAN".green().bold()
+        );
+    }
+    for f in &findings {
+        let label = match f.severity {
+            ThreatSeverity::Critical => "CRITICAL".red().bold(),
+            ThreatSeverity::High => "HIGH".red(),
+            ThreatSeverity::Medium => "MEDIUM".yellow(),
+            _ => "LOW".normal(),
+        };
+        println!("  {label:>8}  {}", f.message);
+    }
+    let baseline = aegis::modules::file_integrity::smart_baseline_path(&config.file_integrity);
+    println!();
+    if !config.file_integrity.enabled {
+        println!(
+            "  Continuous watching is off. Turn it on: sudo aegis fi --on && sudo systemctl restart aegis"
+        );
+    } else if let Ok(m) = std::fs::metadata(&baseline) {
+        let when = m
+            .modified()
+            .ok()
+            .map(|t| {
+                chrono::DateTime::<chrono::Local>::from(t)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        println!("  The daemon watches these files continuously (baseline updated {when}).");
+    }
+    if findings.iter().any(|f| f.severity >= ThreatSeverity::High) {
+        println!(
+            "  Not you or apt? Verify a package with `dpkg -V <package>` and reinstall it from apt; \
+             treat the machine as compromised until you know."
+        );
+    }
     Ok(())
 }
 

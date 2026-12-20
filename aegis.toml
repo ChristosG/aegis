@@ -190,14 +190,30 @@ benign_exec_patterns = [
 protect_user_sessions = true
 
 [file_integrity]
-enabled = false
-# Directories to monitor
-watch_paths = ["/etc", "/usr/bin", "/usr/sbin", "/bin", "/sbin"]
-# Paths to exclude from monitoring
+enabled = true
+# "smart" (recommended): every minute, a metadata-only check (a few ms) of
+#   the files attackers change to keep access (sudoers, SSH keys and config,
+#   cron, systemd units, ld.so.preload, PAM, profile scripts, accounts) and
+#   of the system binaries. A changed binary is checked against the checksum
+#   dpkg recorded for it: an apt upgrade stays silent, a replaced binary is a
+#   Critical alert. Account changes are judged by meaning (a new uid-0 user,
+#   a system account with a password, a user added to sudo/docker), not by
+#   bytes. Baseline: fi_smart.json next to baseline_path. First run hashes
+#   ~5k files once (a few seconds, in the background) and reports anything
+#   that already doesn't match its package.
+# "classic": hash everything under watch_paths (every upgrade alerts).
+mode = "smart"
+# Smart: judge changed system files by dpkg's recorded checksums.
+verify_packages = true
+# Smart: more files/directories to watch; any change alerts (Medium).
+extra_paths = []
+# Paths to exclude from monitoring (both modes)
 exclude_paths = ["/etc/mtab", "/etc/resolv.conf", "/etc/hosts.allow", "/etc/hosts.deny"]
 # Baseline file location
 baseline_path = "~/.aegis/baseline.json"
-# Use inotify in daemon mode
+# Classic only: directories to monitor
+watch_paths = ["/etc", "/usr/bin", "/usr/sbin", "/bin", "/sbin"]
+# Classic only: use inotify in daemon mode
 use_inotify = true
 
 [auth]
@@ -531,6 +547,9 @@ honeypot_connection = "block"
 nginx_config_issue = "alert"
 # A failing integration (e.g. an expired Cloudflare token) has no source IP: it only alerts.
 integration_failure = "alert"
+# File integrity findings name a file, not an attacker IP: they only alert.
+package_file_tampered = "alert"
+persistence_change = "alert"
 
 # v4 — application-layer blocklist for sites behind a CDN / reverse proxy.
 # With Cloudflare (or any proxy) + nginx `real_ip_header`, nginx logs the real

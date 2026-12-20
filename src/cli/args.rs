@@ -250,6 +250,13 @@ pub enum Commands {
         force: bool,
     },
 
+    /// Check the system right now: every package file against dpkg's
+    /// checksums, accounts, ld.so.preload, unowned files in system paths.
+    ///
+    /// Read-only: the daemon's baseline is not touched. Run with sudo to
+    /// cover /etc/shadow, /root and the cron spools.
+    Integrity,
+
     /// Enable or disable file integrity monitoring.
     ///
     /// Updates aegis.toml and optionally generates a baseline when enabling.

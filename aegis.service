@@ -23,8 +23,10 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 
-# Allow necessary capabilities
-AmbientCapabilities=CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_KILL CAP_NET_BIND_SERVICE
+# Allow necessary capabilities. CAP_SETUID/CAP_SETGID let the daemon hand a
+# desktop alert to an administrator's session (setpriv): systemd 255 drops
+# CAP_SETUID from a sandboxed root service unless it is listed here.
+AmbientCapabilities=CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_KILL CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID
 
 # Logging
 StandardOutput=journal

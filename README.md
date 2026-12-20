@@ -11,7 +11,7 @@
 <h3 align="center">Linux host intrusion detection and automated response</h3>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-4.2.0-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-4.3.0-blue">
   <img alt="Language" src="https://img.shields.io/badge/language-Rust-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux-green">
@@ -59,6 +59,25 @@ journal and a week of its nginx logs.
 ---
 
 ## What's new
+
+### 4.3.0
+
+- **Smart file integrity, on by default.** Every minute Aegis checks (~20 ms) the files attackers change to
+  keep access: sudoers, SSH keys and server config, cron, systemd units, `ld.so.preload`, PAM, login
+  scripts, accounts, plus the system binaries. A changed binary is checked against the checksum dpkg
+  recorded when its package was installed: an `apt upgrade` stays silent, a replaced binary is a Critical
+  alert. Account changes are judged by meaning (a second uid-0 account, a system account that gets a
+  password, a user added to `sudo` or `docker`). `sudo aegis integrity` runs the full check on demand.
+  See [File integrity](#file-integrity-smart-mode).
+- **Desktop alerts that say why they failed.** `aegis notify-test` now reports the reason a popup did not
+  arrive. The shipped unit adds `CAP_SETUID CAP_SETGID` to `AmbientCapabilities`: systemd 255 drops
+  `CAP_SETUID` from a sandboxed root service otherwise, and the daemon cannot reach your session.
+
+### 4.2.0
+
+Health alerts (an expired or revoked Cloudflare token pops up and shows a dashboard banner),
+`aegis block`/`unblock` routed through the running daemon, `aegis setup cloudflare` and
+`aegis setup nginx-blocklist`. See the [changelog](CHANGELOG.md).
 
 ### 4.1.0
 
@@ -138,7 +157,7 @@ and to hear about anything serious.
  nginx access logs            ──┤                                       ┌─> kernel: nftset table
  /proc/net (connections)      ──┤      ┌────────────────────────┐      │   inet aegis_hd (or iptables)
  /proc (processes)            ──┼────> │ per-threat action      │      │   drops direct traffic,
- file integrity (opt-in)      ──┤      │  + reputation score    │──────┤   incl. Docker ports
+ file integrity (smart)       ──┤      │  + reputation score    │──────┤   incl. Docker ports
  threat-intel feeds (6)       ──┤      │  + strike escalation   │      │
  kernel port-scan sets        ──┤      │  + safety checks       │      ├─> nginx: geo map, 444
  nginx config audit           ──┘      └───────────┬────────────┘      │   (proxied / tunnelled sites)
@@ -559,8 +578,9 @@ Global options: `-c, --config <path>` (default search: `/etc/aegis/aegis.toml`,
 | `aegis cloudflare sync [--dry-run]` | push the current block list to Cloudflare now |
 | `aegis setup nginx-blocklist [--dry-run] [--nginx-conf PATH]` | turn on the nginx blocklist: enable it in the config, load the map in `http {}`, add the check to the shared real-IP snippet, `nginx -t`, reload; rolls back on failure ([step 3](#3-enforce-blocks-in-nginx-responsenginx_blocklist)) |
 | `aegis setup cloudflare [--dry-run] [--name N] [--account-id ID] [--zones a.com,b.com] [--token-file PATH]` | turn on Cloudflare edge blocking: store the token (0600, never echoed), add the account, read-only check (restores the config if it fails), first push, restart ([step 5](#5-block-at-cloudflares-edge-optional)) |
-| `aegis baseline` | create or refresh the file integrity baseline |
-| `aegis fi --on\|--off` | turn file integrity monitoring on/off in the config (`--on` offers a baseline) |
+| `aegis integrity` | check the system now: every package file against dpkg's checksums, accounts, `ld.so.preload`, unowned files in system paths (read-only; use sudo) |
+| `aegis fi --on\|--off` | turn file integrity monitoring on/off in the config (restart aegis afterwards) |
+| `aegis baseline` | classic mode only: create or refresh the classic baseline |
 | `aegis audit [--profile server\|workstation] [--format text\|json\|html] [-o FILE]` | CIS-style compliance audit (SSH, firewall, permissions, services, kernel params) |
 | `aegis init-mail` | interactive SMTP setup: credentials go to `/etc/aegis/mail.env` (0600) |
 | `aegis update [--check] [--force]` | self-update from GitHub releases (tarball installs) |
@@ -608,7 +628,7 @@ means the shipped `aegis.toml`.
 | `threat_intel` | 6 public feeds (FireHOL L1, Spamhaus DROP, blocklist.de, CINS Army, Emerging Threats, Tor exits), refreshed every 6 h and checked against live connections. Feed hits on web and SSH IPs add reputation. | on |
 | `kernel_guard` | with the nftset backend: drops new inbound connections from feed CIDRs with weight >= 90, and detects port scans in the kernel (15 distinct ports in 60 s, alert only). | on with nftset |
 | `nginx_audit` | the nginx config ([see above](#6-keep-new-sites-honest-the-nginx-audit)) | on if `/etc/nginx/nginx.conf` exists |
-| `file_integrity` | SHA-256 baseline of `/etc`, `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin`, plus inotify in the daemon | off (`aegis fi --on`) |
+| `file_integrity` | smart mode: persistence files and system binaries, package-verified ([details](#file-integrity-smart-mode)) | on (fresh installs; upgrades: `aegis fi --on`) |
 | `anomaly` | logins outside `normal_login_hours`, cron, sudoers, new users, kernel modules | off |
 | `honeypot` | decoy listeners on ports 2222, 2223, 8022; any connection blocks | off |
 | `cert` | TLS certificate expiry of listed domains (`warn_days = 14`) | off |
@@ -622,6 +642,60 @@ short interval is cheap.
 
 Optional build features `ebpf`, `tls-fingerprint` and `yara` add experimental modules. They are not in
 the published packages and are not covered by this README.
+
+### File integrity (smart mode)
+
+Classic file integrity hashes all of `/etc` and `/usr/bin` and alerts on every `apt upgrade`, so people
+turn it off. Smart mode watches less, and asks the package manager before raising an alarm.
+
+**What is watched** (about 5,000 paths on a desktop Ubuntu):
+
+| Area | Paths | Unexplained change |
+|------|-------|--------------------|
+| Accounts | `/etc/passwd`, `/etc/shadow`, `/etc/group` (judged by meaning, below) | up to Critical |
+| sudo | `/etc/sudoers`, `/etc/sudoers.d/` | High |
+| SSH | `/etc/ssh/` (config, CA keys, host keys); `authorized_keys` of root and every regular user | High (key added), Low (key removed) |
+| Preload | `/etc/ld.so.preload`, `/etc/ld.so.conf(.d)` | Critical / High |
+| Scheduled jobs | `/etc/crontab`, `/etc/cron.*`, `/var/spool/cron/crontabs`, `/etc/anacrontab` | High |
+| Services | `/etc/systemd/system`, `/usr/lib/systemd/system`, `/etc/init.d`, `rc.local`, user units | High |
+| PAM | `/etc/pam.d`, PAM modules (`/usr/lib/*/security`) | High |
+| Login hooks | `/etc/profile(.d)`, `/etc/bash.bashrc`, `/etc/environment`, root's `.bashrc`/`.profile`, autostart | Medium |
+| Binaries | `/usr/bin`, `/usr/sbin` (package-verified) | High (not from a package) |
+| `/usr/local/bin`, `/usr/local/sbin` | a file shadowing `sudo`, `ssh`, `ls`, ... (PATH hijack) | Critical; other shadowing Medium, new tools Low |
+| Yours | `extra_paths = [...]` | Medium |
+
+**How a change is judged:**
+
+1. Every minute, `lstat` each path (~20 ms) and compare size, mtime, ctime, inode, mode and owner.
+   Only files whose metadata moved are read and hashed.
+2. Same content, new metadata: silent, unless the file **became setuid/setgid** (Critical), **writable by
+   everyone** (High) or **no longer owned by root** (High).
+3. New content: look the file up in dpkg's records (`/var/lib/dpkg/info/*.md5sums`, conffiles,
+   diversions).
+   - **Matches its package:** an apt update, silent. If dpkg did *not* run since the last scan yet the file
+     matches, the dpkg database itself may have been edited to hide a swap: High.
+   - **Differs from its package:** `package_file_tampered`, **Critical**. Check with `dpkg -V <package>`.
+   - **Not a package file, or an edited conffile:** judged by its area (table above). While dpkg is running,
+     scans wait; changes made during a package run are lowered to Low, with "(during a package
+     install/upgrade)" in the message. Preload and account backdoors are never lowered.
+4. **Accounts by meaning**, never by bytes: a new uid-0 account or an empty password is Critical, and so
+   is a system account (uid 1-999) given a password. A system account that gets a login shell, or a user
+   added to `sudo`, `admin`, `wheel`, `docker`, `lxd`, `libvirt`, `disk`, `shadow` or `root`, is High.
+   A new user with a login shell is High, or Low during a package run (e.g. `postgres`). Root's password
+   changing is Medium. Password hashes are never stored, only a SHA-256 of each shadow field.
+5. Each finding is reported once, and the baseline takes the new state.
+
+**First run:** hashes the watched files once (seconds; minutes on a cold disk with big binaries in
+`/usr/local/bin`), in the background, and reports what is *already* wrong: package files that do not match,
+unowned files in `/usr/bin`/`/usr/sbin`/PAM directories, an `ld.so.preload`, extra uid-0 accounts.
+`sudo aegis integrity` runs the same check at any time and changes nothing.
+
+High and Critical findings also pop up on the desktop. snapd's own units (`X-Snappy=yes`), masked units
+(`-> /dev/null`) and links to package units are ignored. Without dpkg (non-Debian systems), binaries are
+not watched; the persistence files still are. `mode = "classic"` restores the old behaviour.
+
+**Limits:** a root attacker who rewrites a file *and* its md5sums *and* touches dpkg.log during a package
+run would pass. Aegis is a tripwire on the same machine, not a remote attestation.
 
 ---
 
@@ -834,7 +908,7 @@ enable, each with its own `min_severity` (default `high`):
 
 | Channel | Config | Notes |
 |---------|--------|-------|
-| Desktop | `[response] desktop_notifications` | kills and health problems, via `notify-send` into administrators' sessions; best-effort; test with `sudo aegis notify-test` |
+| Desktop | `[response] desktop_notifications` | kills, health problems and High/Critical integrity findings, via `notify-send` into administrators' sessions; test with `sudo aegis notify-test` (it says why if nothing arrives) |
 | Dashboard banner | always (aegis-full) | a red banner on every page while an integration is failing, e.g. "Cloudflare token not working" |
 | Email | `[alerting.email]` | SMTP over TLS, HTML body, per-threat-type `cooldown` (5 m). Run `sudo aegis init-mail` to store credentials in `/etc/aegis/mail.env` instead of the config (env `AEGIS_SMTP_PASSWORD` or `SMTP_PASSWORD` also work). |
 | Webhook | `[alerting.webhook] url` | POSTs the threat event as JSON |
@@ -920,7 +994,8 @@ Under `data_dir` (`/root/.aegis` for the service):
 | `trusted_ips.json` | IPs trusted after a successful SSH login |
 | `seen_fingerprints.json` | deduplication cache |
 | `feeds/` | downloaded threat-intel feeds |
-| `baseline.json` | file integrity baseline (if enabled) |
+| `fi_smart.json` | smart file integrity baseline: metadata and SHA-256 of watched files, account summary (no password hashes), 0600 |
+| `baseline.json` | classic file integrity baseline (classic mode only) |
 | `beacon_history.json`, `outbound_baseline.json` | network module state |
 | `abuseipdb_state.json`, `email_cooldowns.json` | reporter and email rate-limit state |
 | `state.json`, `cursors.json`, `asn_cache.json`, ... | engine snapshot, log read offsets, caches |
@@ -943,7 +1018,8 @@ PrivateTmp=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-AmbientCapabilities=CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_KILL CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_KILL CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID
+                                           # SETUID/SETGID: hand desktop alerts to your session (setpriv)
 Restart=on-failure                         # at most 5 restarts in 300 s
 TimeoutStopSec=30
 ```
