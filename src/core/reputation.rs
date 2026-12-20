@@ -131,7 +131,13 @@ pub fn reputation_key(event: &ThreatEvent) -> String {
             return pt.clone();
         }
     }
-    let key = serde_json::to_value(&event.threat_type)
+    config_key(&event.threat_type)
+}
+
+/// Threat config key (snake_case serde name; `sqli_attempt` for SQL
+/// injection), matching the response engine's override keys.
+fn config_key(tt: &ThreatType) -> String {
+    let key = serde_json::to_value(tt)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default();
@@ -142,21 +148,21 @@ pub fn reputation_key(event: &ThreatEvent) -> String {
     }
 }
 
-/// True for event types whose `source_ip` is a remote party talking TO us.
-/// Outbound-destination types (C2, DNS, new destinations, feed matches on
-/// live sockets) never feed the inbound reputation score.
-fn is_inbound(tt: &ThreatType) -> bool {
-    !matches!(
-        tt,
-        ThreatType::C2Beacon
-            | ThreatType::SuspiciousConnection
-            | ThreatType::NewOutboundDestination
-            | ThreatType::DgaDomain
-            | ThreatType::DnsTunneling
-            | ThreatType::ThreatIntelMatch
-            | ThreatType::TorExit
-            | ThreatType::ReputationBlock
-    )
+/// True for events whose `source_ip` is a remote party talking TO us.
+/// Uses the response engine's direction classification (WP-A), so
+/// outbound-destination types (C2, DNS, new destinations, feed matches on
+/// live sockets, ...) never feed the inbound reputation score. A feed match
+/// tagged `direction = "inbound"` (web/auth log IP) does count.
+fn is_inbound(event: &ThreatEvent, key: &str) -> bool {
+    if event.threat_type == ThreatType::ReputationBlock {
+        return false;
+    }
+    let base = config_key(&event.threat_type);
+    crate::response::classify_direction(
+        Some(&base),
+        event.details.get("direction").map(String::as_str),
+    ) == crate::response::ThreatDirection::Inbound
+        && (key == base || !crate::response::is_outbound_threat_type(key))
 }
 
 impl ReputationEngine {
@@ -245,10 +251,10 @@ impl ReputationEngine {
             return None;
         }
         let ip = event.source_ip?;
-        if !is_inbound(&event.threat_type) {
+        let key = reputation_key(event);
+        if !is_inbound(event, &key) {
             return None;
         }
-        let key = reputation_key(event);
         let weight = self.config.weight(&key);
         if weight <= 0.0 {
             return None;
@@ -448,6 +454,65 @@ impl ReputationEngine {
     }
 }
 
+/// Replay helper: does the response engine's per-event decision block?
+/// Mirrors `ResponseEngine::determine_action` (overrides, then severity)
+/// without constructing a firewall backend.
+#[cfg(test)]
+pub(crate) fn sim_event_blocks(
+    cfg: &crate::config::schema::ResponseConfig,
+    ev: &ThreatEvent,
+) -> bool {
+    use crate::core::threat::ThreatSeverity;
+    match cfg.overrides.get(&config_key(&ev.threat_type)) {
+        Some(a) => matches!(a.as_str(), "block" | "block_and_kill" | "blockandkill"),
+        None => matches!(ev.severity, ThreatSeverity::High | ThreatSeverity::Critical),
+    }
+}
+
+/// Replay helper: feeds events into a reputation engine and records which
+/// IPs would be blocked (directly or via a synthesized reputation_block).
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ReplayBlocker {
+    pub engine: ReputationEngine,
+    pub response: crate::config::schema::ResponseConfig,
+    /// ip -> (first blocking key, time)
+    pub blocked: BTreeMap<IpAddr, (String, DateTime<Utc>)>,
+}
+
+#[cfg(test)]
+impl ReplayBlocker {
+    pub fn feed(&mut self, ev: &ThreatEvent, now: DateTime<Utc>) {
+        let Some(ip) = ev.source_ip else { return };
+        if crate::util::ip::is_private(&ip) {
+            return; // whitelisted by default
+        }
+        let blocks = sim_event_blocks(&self.response, ev);
+        let already = self.blocked.contains_key(&ip);
+        let synth = self.engine.evaluate(ev, now, blocks, already);
+        if already {
+            return;
+        }
+        if blocks {
+            self.blocked.insert(ip, (reputation_key(ev), now));
+        } else if let Some(s) = synth {
+            let top = s.details.get("top_signals").cloned().unwrap_or_default();
+            let first = top.split(',').next().unwrap_or("").trim();
+            let first = first.rsplit_once(' ').map(|(k, _)| k).unwrap_or(first);
+            self.blocked
+                .insert(ip, (format!("reputation_block({})", first), now));
+        }
+    }
+
+    pub fn summary(&self) -> BTreeMap<String, usize> {
+        let mut m = BTreeMap::new();
+        for (k, _) in self.blocked.values() {
+            *m.entry(k.clone()).or_insert(0) += 1;
+        }
+        m
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,6 +628,7 @@ mod tests {
             ThreatType::ThreatIntelMatch,
             ThreatType::ReputationBlock,
             ThreatType::RootLogin,
+            ThreatType::ReverseShell,
         ] {
             let e = ThreatEvent::new(tt, "x", "x").with_source_ip(ip("203.0.113.16"));
             assert!(r.evaluate(&e, t0(), false, false).is_none());
@@ -572,6 +638,18 @@ mod tests {
         // No source IP -> nothing.
         let e = ThreatEvent::new(ThreatType::ScannerProbe, "web", "x");
         assert!(r.evaluate(&e, t0(), false, false).is_none());
+
+        // A feed match seen on an inbound log IP counts once weighted.
+        let mut cfg = ReputationConfig::default();
+        cfg.weights.insert("threat_intel_match".into(), 40.0);
+        let mut r = ReputationEngine::new(cfg);
+        let e = ThreatEvent::new(ThreatType::ThreatIntelMatch, "web", "x")
+            .with_source_ip(ip("203.0.113.16"));
+        r.evaluate(&e, t0(), false, false);
+        assert_eq!(r.score(&ip("203.0.113.16"), t0()), 0.0);
+        let e = e.with_detail("direction", "inbound");
+        r.evaluate(&e, t0(), false, false);
+        assert_eq!(r.score(&ip("203.0.113.16"), t0()), 40.0);
     }
 
     #[test]

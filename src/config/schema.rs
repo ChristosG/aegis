@@ -1103,6 +1103,10 @@ impl Default for ResponseConfig {
         // v4 WP-C: a single probe path is low confidence. The reputation
         // engine accumulates probes (+35 each) and blocks at the threshold.
         overrides.insert("scanner_probe".into(), "alert".into());
+        // v4 WP-C: per-attempt SSH signals never block on their own; they
+        // feed the reputation engine (ssh_invalid_user 50, ssh_failed_auth 20).
+        overrides.insert("ssh_invalid_user".into(), "log".into());
+        overrides.insert("ssh_failed_auth".into(), "log".into());
         overrides.insert("syn_flood".into(), "block".into());
         overrides.insert("brute_force".into(), "block".into());
         overrides.insert("port_scan".into(), "block".into());
@@ -1665,8 +1669,8 @@ impl Default for ForensicConfig {
 /// Weight keys are threat config keys (`scanner_probe`, `path_traversal`,
 /// `sqli_attempt`, ...) plus signal keys: `http_444`, `http_404_burst`,
 /// `http_404_flood` (web module) and `ssh_protocol_probe` (auth module).
-/// `ssh_invalid_user` / `ssh_failed_auth` are reserved for per-attempt SSH
-/// signals. A key missing from a configured `[reputation.weights]` table
+/// `ssh_invalid_user` / `ssh_failed_auth` are the per-attempt SSH events from
+/// public IPs (auth module). A key missing from a configured `[reputation.weights]` table
 /// falls back to the built-in default, so old configs keep new keys.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1688,6 +1692,9 @@ pub fn default_reputation_weights() -> std::collections::BTreeMap<String, f64> {
     [
         // Web
         ("scanner_probe", 35.0),
+        // A self-identifying scanner User-Agent (nikto, zgrab, sqlmap, ...)
+        // blocks on its own.
+        ("scanner_ua", 100.0),
         ("http_444", 20.0),
         ("http_404_burst", 60.0),
         ("http_404_flood", 100.0),
@@ -1699,6 +1706,8 @@ pub fn default_reputation_weights() -> std::collections::BTreeMap<String, f64> {
         ("ssh_invalid_user", 50.0),
         ("ssh_failed_auth", 20.0),
         ("brute_force", 100.0),
+        // Per malformed handshake; the auth module's burst event carries
+        // signal_count >= 10, so a real burst scores >= 150.
         ("ssh_protocol_probe", 15.0),
         // Network
         ("port_scan", 100.0),

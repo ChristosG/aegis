@@ -1895,6 +1895,8 @@ fn threat_type_to_config_key(tt: &ThreatType) -> String {
         ThreatType::SensitiveFileProbe => "sensitive_file_probe".into(),
         ThreatType::HttpAnomaly => "http_anomaly".into(),
         ThreatType::ReputationBlock => "reputation_block".into(),
+        ThreatType::SshInvalidUser => "ssh_invalid_user".into(),
+        ThreatType::SshFailedAuth => "ssh_failed_auth".into(),
     }
 }
 

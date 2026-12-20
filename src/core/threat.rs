@@ -97,6 +97,13 @@ pub enum ThreatType {
     /// v4 WP-C: synthesized by the reputation engine when an IP's decayed
     /// score crosses `[reputation] block_threshold`.
     ReputationBlock,
+    /// v4 WP-C: one SSH attempt from a public IP at a non-existent user,
+    /// root, or a user sshd does not allow. Low severity, log only; feeds
+    /// the reputation engine (`ssh_invalid_user`).
+    SshInvalidUser,
+    /// v4 WP-C: one failed SSH authentication for a valid user from a public
+    /// IP. Low severity, log only; feeds reputation (`ssh_failed_auth`).
+    SshFailedAuth,
 }
 
 impl fmt::Display for ThreatType {
@@ -144,6 +151,8 @@ impl fmt::Display for ThreatType {
             ThreatType::SensitiveFileProbe => write!(f, "Sensitive File Probe"),
             ThreatType::HttpAnomaly => write!(f, "HTTP Anomaly"),
             ThreatType::ReputationBlock => write!(f, "Reputation Block"),
+            ThreatType::SshInvalidUser => write!(f, "SSH Invalid User"),
+            ThreatType::SshFailedAuth => write!(f, "SSH Failed Auth"),
         }
     }
 }
@@ -194,6 +203,8 @@ impl ThreatType {
             ThreatType::SensitiveFileProbe => ThreatSeverity::High,
             ThreatType::HttpAnomaly => ThreatSeverity::Low,
             ThreatType::ReputationBlock => ThreatSeverity::High,
+            ThreatType::SshInvalidUser => ThreatSeverity::Low,
+            ThreatType::SshFailedAuth => ThreatSeverity::Low,
         }
     }
 
@@ -242,6 +253,8 @@ impl ThreatType {
             "sensitive_file_probe" => Some(ThreatType::SensitiveFileProbe),
             "http_anomaly" => Some(ThreatType::HttpAnomaly),
             "reputation_block" => Some(ThreatType::ReputationBlock),
+            "ssh_invalid_user" => Some(ThreatType::SshInvalidUser),
+            "ssh_failed_auth" => Some(ThreatType::SshFailedAuth),
             _ => None,
         }
     }
@@ -414,6 +427,18 @@ mod tests {
                 "reputation_block",
                 "Reputation Block",
                 ThreatSeverity::High,
+            ),
+            (
+                ThreatType::SshInvalidUser,
+                "ssh_invalid_user",
+                "SSH Invalid User",
+                ThreatSeverity::Low,
+            ),
+            (
+                ThreatType::SshFailedAuth,
+                "ssh_failed_auth",
+                "SSH Failed Auth",
+                ThreatSeverity::Low,
             ),
         ] {
             assert_eq!(serde_json::to_value(&tt).unwrap(), key);
