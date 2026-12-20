@@ -476,7 +476,7 @@ scanner_probe = "alert"
 # v4: per-attempt SSH signals only feed the reputation engine.
 ssh_invalid_user = "log"
 ssh_failed_auth = "log"
-syn_flood = "block"
+syn_flood = "alert"   # v4: flood sources are spoofable; blocking them is unsafe
 brute_force = "block"
 port_scan = "alert"
 # TEMPORARY downgrade to "alert" until v2.6.0's time-series beacon detector

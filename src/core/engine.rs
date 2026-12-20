@@ -875,8 +875,8 @@ impl Engine {
     /// daemon path (`respond()`: whitelist, safety pin, trusted IPs, strikes,
     /// AbuseIPDB, notifications).
     ///
-    // TODO(integration): WP-A threat-feed check for web/auth log IPs goes
-    // here (feed hit adds `feed_weight x feed_hit_multiplier` to the score).
+    /// Threat-feed listing (any enabled feed, max weight) adds a one-off
+    /// `threat_feed` bonus to the score before the event itself is scored.
     async fn observe_reputation(&self, threat: &ThreatEvent) {
         let Some(ip) = threat.source_ip else {
             return;
@@ -888,6 +888,13 @@ impl Engine {
             let mut state = self.state.write().await;
             let now = Utc::now();
             let ip_blocked = state.is_ip_blocked(&ip);
+            let feed_weight = state.threat_intel.as_ref().and_then(|l| l.lookup(&ip));
+            if let Some(w) = feed_weight {
+                let pts = state.reputation.note_feed_listing(threat, w, now);
+                if pts > 0.0 {
+                    tracing::debug!(ip = %ip, feed_weight = w, points = pts, "Threat-feed listing added to reputation");
+                }
+            }
             let ev = state
                 .reputation
                 .evaluate(threat, now, event_blocks, ip_blocked);

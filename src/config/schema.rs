@@ -1227,7 +1227,9 @@ impl Default for ResponseConfig {
         // feed the reputation engine (ssh_invalid_user 50, ssh_failed_auth 20).
         overrides.insert("ssh_invalid_user".into(), "log".into());
         overrides.insert("ssh_failed_auth".into(), "log".into());
-        overrides.insert("syn_flood".into(), "block".into());
+        // v4: SYN-flood sources come from half-open connections and are
+        // trivially spoofed; blocking them lets an attacker choose victims.
+        overrides.insert("syn_flood".into(), "alert".into());
         overrides.insert("brute_force".into(), "block".into());
         overrides.insert("port_scan".into(), "alert".into());
         // TEMPORARY downgrade to "alert" until v2.6.0's time-series beacon
@@ -1837,6 +1839,9 @@ pub fn default_reputation_weights() -> std::collections::BTreeMap<String, f64> {
         // Network
         ("port_scan", 100.0),
         ("honeypot_connection", 100.0),
+        // One-off bonus when a scoring inbound event comes from an IP listed
+        // in a threat feed, scaled by the feed weight (firehol 90 -> 36).
+        ("threat_feed", 40.0),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
