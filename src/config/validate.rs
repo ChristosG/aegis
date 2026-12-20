@@ -466,16 +466,24 @@ fn validate_response(config: &AegisConfig, result: &mut ValidationResult) {
 
     let nb = &config.response.nginx_blocklist;
     if nb.enabled {
-        if !std::path::Path::new(&nb.path).is_absolute() {
+        use crate::response::nginx_blocklist as nbl;
+        if !nbl::blocklist_path_allowed(&nb.path) {
             result.errors.push(format!(
-                "[response.nginx_blocklist] path must be absolute: '{}'",
-                nb.path
+                "[response.nginx_blocklist] path '{}' not allowed: must be an absolute .conf file under {}",
+                nb.path,
+                nbl::ALLOWED_PATH_DIRS.join(" or ")
             ));
         }
-        if nb.reload_command.is_empty() || nb.reload_command[0].trim().is_empty() {
-            result
-                .errors
-                .push("[response.nginx_blocklist] reload_command must not be empty".to_string());
+        if !nbl::reload_command_allowed(&nb.reload_command) {
+            result.errors.push(format!(
+                "[response.nginx_blocklist] reload_command {:?} not allowed. Allowed: {}",
+                nb.reload_command,
+                nbl::ALLOWED_RELOAD_COMMANDS
+                    .iter()
+                    .map(|c| format!("{:?}", c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
     }
 

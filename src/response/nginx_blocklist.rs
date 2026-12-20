@@ -31,6 +31,39 @@ use tracing::{debug, info, warn};
 use crate::config::schema::NginxBlocklistConfig;
 use crate::response::runner::CommandRunner;
 
+/// The only reload commands Aegis will run (exact argv). The daemon runs as
+/// root, so an arbitrary configured command would be a privilege-escalation
+/// path for anyone who can edit the config; a fixed allowlist removes that.
+pub const ALLOWED_RELOAD_COMMANDS: &[&[&str]] = &[
+    &["systemctl", "reload", "nginx"],
+    &["/usr/bin/systemctl", "reload", "nginx"],
+    &["/bin/systemctl", "reload", "nginx"],
+    &["nginx", "-s", "reload"],
+    &["/usr/sbin/nginx", "-s", "reload"],
+];
+
+/// Directories the generated map may be written to.
+pub const ALLOWED_PATH_DIRS: &[&str] = &["/etc/aegis/", "/etc/nginx/"];
+
+/// True if `cmd` is exactly one of `ALLOWED_RELOAD_COMMANDS`.
+pub fn reload_command_allowed(cmd: &[String]) -> bool {
+    ALLOWED_RELOAD_COMMANDS
+        .iter()
+        .any(|a| a.len() == cmd.len() && a.iter().zip(cmd).all(|(x, y)| *x == y))
+}
+
+/// True if `path` is an absolute `.conf` file directly or below one of
+/// `ALLOWED_PATH_DIRS`, with no `..` / `.` components.
+pub fn blocklist_path_allowed(path: &str) -> bool {
+    let p = Path::new(path);
+    p.is_absolute()
+        && path.ends_with(".conf")
+        && !path.split('/').any(|c| c == ".." || c == ".")
+        && ALLOWED_PATH_DIRS
+            .iter()
+            .any(|d| path.starts_with(d) && path.len() > d.len())
+}
+
 /// Render the nginx `geo` map for the given IPs (sorted, deduplicated).
 pub fn render_geo_map(ips: &BTreeSet<IpAddr>) -> String {
     let mut s = String::new();
@@ -93,7 +126,31 @@ pub struct NginxBlocklist {
 }
 
 impl NginxBlocklist {
-    pub fn new(cfg: &NginxBlocklistConfig, runner: Arc<dyn CommandRunner>) -> Self {
+    /// Returns `None` (feature stays off) if the configured path or reload
+    /// command is not on the allowlists; validation reports the same.
+    pub fn new(cfg: &NginxBlocklistConfig, runner: Arc<dyn CommandRunner>) -> Option<Self> {
+        if !blocklist_path_allowed(&cfg.path) {
+            warn!(path = %cfg.path, "nginx blocklist path not allowed; feature disabled");
+            return None;
+        }
+        if !reload_command_allowed(&cfg.reload_command) {
+            warn!(cmd = ?cfg.reload_command, "nginx reload command not allowed; feature disabled");
+            return None;
+        }
+        Some(Self {
+            path: PathBuf::from(&cfg.path),
+            reload_command: cfg.reload_command.clone(),
+            min_reload_interval: Duration::from_secs(cfg.min_reload_interval_secs.max(1)),
+            runner,
+            last_content: std::fs::read_to_string(&cfg.path).ok(),
+            last_reload: None,
+            pending_reload: false,
+        })
+    }
+
+    /// Test-only constructor that skips the path allowlist (temp dirs).
+    #[cfg(test)]
+    fn new_unchecked_path(cfg: &NginxBlocklistConfig, runner: Arc<dyn CommandRunner>) -> Self {
         Self {
             path: PathBuf::from(&cfg.path),
             reload_command: cfg.reload_command.clone(),
@@ -203,6 +260,53 @@ mod tests {
     }
 
     #[test]
+    fn reload_command_allowlist_is_exact() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(reload_command_allowed(&v(&[
+            "systemctl",
+            "reload",
+            "nginx"
+        ])));
+        assert!(reload_command_allowed(&v(&[
+            "/usr/sbin/nginx",
+            "-s",
+            "reload"
+        ])));
+        assert!(!reload_command_allowed(&v(&["sh", "-c", "id"])));
+        assert!(!reload_command_allowed(&v(&[
+            "systemctl",
+            "reload",
+            "nginx",
+            "; id"
+        ])));
+        assert!(!reload_command_allowed(&v(&["systemctl", "stop", "nginx"])));
+        assert!(!reload_command_allowed(&v(&["/tmp/nginx", "-s", "reload"])));
+        assert!(!reload_command_allowed(&[]));
+    }
+
+    #[test]
+    fn path_allowlist() {
+        assert!(blocklist_path_allowed("/etc/aegis/nginx-blocklist.conf"));
+        assert!(blocklist_path_allowed("/etc/nginx/conf.d/aegis.conf"));
+        assert!(!blocklist_path_allowed("/etc/aegis/../shadow.conf"));
+        assert!(!blocklist_path_allowed("/etc/cron.d/x.conf"));
+        assert!(!blocklist_path_allowed("/etc/aegis/x.sh"));
+        assert!(!blocklist_path_allowed("etc/aegis/x.conf"));
+        assert!(!blocklist_path_allowed("/etc/aegisx/x.conf"));
+    }
+
+    #[test]
+    fn constructor_refuses_disallowed_settings() {
+        let runner: Arc<dyn CommandRunner> = Arc::new(RecordingRunner::default());
+        let mut c = cfg(Path::new("/etc/aegis/nginx-blocklist.conf"));
+        assert!(NginxBlocklist::new(&c, runner.clone()).is_some());
+        c.reload_command = vec!["sh".into(), "-c".into(), "id".into()];
+        assert!(NginxBlocklist::new(&c, runner.clone()).is_none());
+        let c2 = cfg(Path::new("/tmp/evil.conf"));
+        assert!(NginxBlocklist::new(&c2, runner).is_none());
+    }
+
+    #[test]
     fn render_is_sorted_and_valid_shape() {
         let out = render_geo_map(&ips(&["203.0.113.9", "198.51.100.1", "2001:db8::1"]));
         assert!(out.contains("geo $aegis_blocked {\n    default 0;\n"));
@@ -225,7 +329,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nginx-blocklist.conf");
         let runner = Arc::new(RecordingRunner::default());
-        let mut nb = NginxBlocklist::new(&cfg(&path), runner.clone());
+        let mut nb = NginxBlocklist::new_unchecked_path(&cfg(&path), runner.clone());
         let t0 = Instant::now();
 
         assert!(nb.sync(&ips(&["203.0.113.1"]), t0).unwrap());
@@ -268,7 +372,7 @@ mod tests {
             fail: true,
             ..Default::default()
         });
-        let mut nb = NginxBlocklist::new(&cfg(&path), runner.clone());
+        let mut nb = NginxBlocklist::new_unchecked_path(&cfg(&path), runner.clone());
         let t0 = Instant::now();
         nb.sync(&ips(&["203.0.113.1"]), t0).unwrap();
         nb.sync(&ips(&["203.0.113.1"]), t0 + Duration::from_secs(31))
@@ -282,7 +386,7 @@ mod tests {
         let path = dir.path().join("bl.conf");
         std::fs::write(&path, render_geo_map(&ips(&["203.0.113.1"]))).unwrap();
         let runner = Arc::new(RecordingRunner::default());
-        let mut nb = NginxBlocklist::new(&cfg(&path), runner.clone());
+        let mut nb = NginxBlocklist::new_unchecked_path(&cfg(&path), runner.clone());
         assert!(!nb.sync(&ips(&["203.0.113.1"]), Instant::now()).unwrap());
         assert!(runner.calls.lock().unwrap().is_empty());
     }

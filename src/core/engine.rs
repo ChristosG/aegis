@@ -988,10 +988,10 @@ fn spawn_nginx_blocklist_sync(
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     use crate::response::nginx_blocklist::NginxBlocklist;
-    let nb = Arc::new(std::sync::Mutex::new(NginxBlocklist::new(
-        cfg,
-        crate::response::runner::system_runner(),
-    )));
+    let Some(nb) = NginxBlocklist::new(cfg, crate::response::runner::system_runner()) else {
+        return tokio::spawn(async {});
+    };
+    let nb = Arc::new(std::sync::Mutex::new(nb));
     info!(path = %cfg.path, "nginx blocklist sync enabled");
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));

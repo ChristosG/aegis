@@ -111,9 +111,34 @@ pub struct ConfigUpdateRequest {
 
 /// POST /api/config — Update a config section.
 pub async fn api_config_update(
-    State(_ctx): State<AppContext>,
+    State(ctx): State<AppContext>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<ConfigUpdateRequest>,
 ) -> Json<serde_json::Value> {
+    // Same CSRF / DNS-rebinding guards as the AbuseIPDB settings endpoint:
+    // this handler rewrites the root-owned daemon config.
+    if !crate::web::routes::defense::is_same_origin(&headers)
+        || !crate::web::routes::defense::host_allowed(&headers, &ctx.config.dashboard.bind)
+    {
+        return Json(serde_json::json!({
+            "status": "error",
+            "message": "Cross-origin or unexpected Host: request refused"
+        }));
+    }
+    // Keys are single TOML keys; nested tables are edited via `section`.
+    // Reject anything that isn't a plain identifier so a key can never be
+    // smuggled into a sub-table that isn't on ALLOWED_SECTIONS (e.g.
+    // response.nginx_blocklist, whose reload command runs as root).
+    if let Some(bad) = payload
+        .updates
+        .keys()
+        .find(|k| k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        return Json(serde_json::json!({
+            "status": "error",
+            "message": format!("Invalid key: '{}'", bad)
+        }));
+    }
     // Validate section name (static list + dynamic threat_intel.feeds.*)
     let is_feed_section = payload.section.starts_with("threat_intel.feeds.");
     if !ALLOWED_SECTIONS.contains(&payload.section.as_str()) && !is_feed_section {

@@ -2126,12 +2126,7 @@ mod tests {
         let engine = ResponseEngine::for_test(ResponseConfig::default());
         // Random IPs that should NOT be in the safety pin list — if any of
         // these somehow match, the CIDR list is too broad and needs fixing.
-        for ip_str in &[
-            "1.2.3.4",
-            "203.0.113.233",
-            "79.124.40.174",
-            "45.148.10.187",
-        ] {
+        for ip_str in &["1.2.3.4", "203.0.113.233", "79.124.40.174", "45.148.10.187"] {
             let ip: IpAddr = ip_str.parse().unwrap();
             assert!(
                 !engine.is_well_known_destination(&ip),
