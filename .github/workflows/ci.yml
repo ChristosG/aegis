@@ -103,20 +103,22 @@ jobs:
         run: cargo install cargo-audit
 
       - name: Run cargo audit
-        # Ignored advisories are all transitive deps we can't upgrade without
-        # waiting on upstream (yara-x → intaglio / bincode, genpdf → lopdf →
-        # encoding / lzw, etc.). Review these quarterly; remove from the list
-        # as upstream fixes land.
-        run: |
-          cargo audit \
-            --ignore RUSTSEC-2023-0071 \
-            --ignore RUSTSEC-2025-0046 \
-            --ignore RUSTSEC-2025-0118 \
-            --ignore RUSTSEC-2026-0020 \
-            --ignore RUSTSEC-2026-0021 \
-            --ignore RUSTSEC-2026-0044 \
-            --ignore RUSTSEC-2026-0048 \
-            --ignore RUSTSEC-2026-0078
+        # Every ignore needs a reason and is reviewed each release; remove it
+        # as soon as a fixed version is reachable.
+        #
+        # RUSTSEC-2026-0187 lopdf 0.26 (stack overflow on deeply nested PDF
+        #   objects): pulled in by genpdf 0.2 (latest; no release on lopdf
+        #   >= 0.42). The bug is in lopdf's PDF *parser*; Aegis only *writes*
+        #   PDF reports from its own data and never parses a PDF.
+        #
+        # Not ignored, fixed instead (v4.0): wasmtime 26, rsa 0.9
+        # (RUSTSEC-2023-0071) and crypto-bigint 0.5 (RUSTSEC-2026-0387) came
+        # only from yara-x 0.12 in the optional, unpublished `yara` feature;
+        # yara-x 1.x pulls patched wasmtime 48 / rsa 0.10 / crypto-bigint 0.7.
+        # Unmaintained-crate warnings (genpdf's font stack: rusttype,
+        # stb_truetype, stdweb, lzw, encoding; chrono; proc-macro-error2)
+        # are informational and do not fail the job.
+        run: cargo audit --ignore RUSTSEC-2026-0187
 
       - name: Gitleaks secret scan
         uses: gitleaks/gitleaks-action@v2
