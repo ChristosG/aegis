@@ -53,6 +53,28 @@ c2_beacon_window = 300
 # [response] well_known_destinations.
 # excluded_destinations = ["127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10"]
 
+# --------------------------------------------------------------------------
+# v4 — "New Outbound Destination" noise controls
+# --------------------------------------------------------------------------
+# Processes (matched on /proc/<pid>/comm, case-insensitive; a trailing `*`
+# is a prefix match) whose new outbound destinations produce NO event.
+# Only this detector honours the list: C2-beacon, suspicious-outbound and
+# threat-intel checks still cover these processes.
+# Generic interpreters (python3, node) are deliberately not listed: a new
+# destination is one of the few signals left for a script implant. Add them
+# here if you accept that trade-off.
+new_outbound_ignore_processes = [
+  "chrome*", "chromium*", "firefox*", "brave*", "msedge", "opera", "vivaldi*",
+  "code", "code-insiders", "cursor", "zed", "claude",
+  "viber", "slack", "discord", "telegram-deskto", "signal-desktop", "teams*",
+  "zoom", "thunderbird", "spotify", "steam*",
+  "dockerd", "containerd", "docker-proxy", "snapd", "ollama",
+  "guardian-*", "pm-bot*", "pm-dash*",
+]
+# Severity of New Outbound Destination events from all other processes:
+# info, low, medium, high or critical. "info" = recorded, never actioned.
+new_outbound_alert_severity = "info"
+
 [process]
 enabled = true
 # CPU usage threshold (%) for crypto miner detection
@@ -82,11 +104,16 @@ detect_reverse_shells = true
 # Entries must be bare process basenames (no paths, no whitespace);
 # path-like entries are rejected at startup with a warning.
 # Leave commented out to use the shipped default list.
+# v4 adds build tools / JS runtimes (go, cargo, rustc, make, cmake, ninja,
+# gradle, mvn, npm, pnpm, yarn, bun, deno, node): test suites they spawn
+# routinely probe ports. Demotion only, never ignore.
 # dev_parent_allowlist = [
 #   "claude", "code", "code-insiders", "cursor", "zed",
 #   "vim", "nvim", "tmux", "screen",
 #   "jupyter", "jupyter-lab", "jupyter-notebook", "ipython",
 #   "android-studio", "studio", "idea", "fleet", "rider", "pycharm",
+#   "go", "cargo", "rustc", "make", "cmake", "ninja", "gradle", "mvn",
+#   "npm", "pnpm", "yarn", "bun", "deno", "node",
 # ]
 
 # Set to true to ignore dev_parent_allowlist and treat every reverse-shell
@@ -94,6 +121,37 @@ detect_reverse_shells = true
 # dev tool. Use in environments where dev-tool processes shouldn't be
 # running (production servers, container images).
 # strict_under_dev_tools = false
+
+# --------------------------------------------------------------------------
+# v4 — owner protection
+# --------------------------------------------------------------------------
+# Regexes matched against a process's executable path. Matching binaries are
+# build/test artefacts and are never flagged as suspicious binaries (this is
+# what stops Aegis killing `go test` binaries in /tmp/go-build*/).
+# Honoured only for root and login users (uid >= UID_MIN in
+# /etc/login.defs), never for service accounts such as www-data, so a
+# compromised daemon cannot hide a payload in a lookalike directory.
+benign_exec_patterns = [
+  '^/tmp/go-build\d+/',
+  '^/tmp/\.mount_',
+  '^/tmp/cargo-install',
+  '^/tmp/rustc',
+  '^/tmp/pytest-of-',
+  '^/tmp/nix-build-',
+  '^/tmp/bazel',
+  '^/tmp/\.org\.chromium\.',
+  '^/tmp/tmp\w+/target/(debug|release)/',
+]
+
+# Never auto-kill a login user's process (UID_MIN <= uid <= UID_MAX from
+# /etc/login.defs; default 1000..60000) that descends from an interactive
+# session: gnome-session*, gnome-shell, plasmashell, `systemd --user`, sshd,
+# sshd-session, login, tmux, screen, code, claude, cursor, or any terminal
+# emulator (comm containing "term", konsole, kitty, alacritty, ...).
+# The detection still fires; it is demoted to medium/alert and tagged
+# `protected_user_session: true`. Root and service-account processes are
+# unaffected. Set to false on servers where nobody works interactively.
+protect_user_sessions = true
 
 [file_integrity]
 enabled = false
@@ -297,6 +355,8 @@ file_added = "alert"
 file_deleted = "alert"
 suspicious_binary = "kill"
 tor_exit = "log"
+# v4: a hidden-process hit is a forensic lead, never a kill target.
+hidden_process = "alert"
 honeypot_connection = "block"
 
 [response.geoip]

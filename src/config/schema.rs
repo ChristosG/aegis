@@ -313,6 +313,72 @@ pub struct NetworkConfig {
     /// logged and skipped.
     #[serde(default = "default_excluded_destinations")]
     pub excluded_destinations: Vec<String>,
+    /// v4 WP-D: process names (from `/proc/<pid>/comm`, case-insensitive)
+    /// whose new outbound destinations never produce a "New Outbound
+    /// Destination" event. An entry ending in `*` is a prefix match
+    /// (`guardian-*` matches `guardian-2.10.8`). Production showed ~34K of
+    /// these events per two months from browsers, IDEs and chat apps.
+    /// Only the new-outbound detector honours this list: C2 beacon,
+    /// suspicious-outbound and threat-intel checks still see these processes.
+    #[serde(default = "default_new_outbound_ignore_processes")]
+    pub new_outbound_ignore_processes: Vec<String>,
+    /// v4 WP-D: severity of "New Outbound Destination" events for processes
+    /// that are not ignored. One of info, low, medium, high, critical.
+    /// Default "info" (record only).
+    #[serde(default = "default_new_outbound_alert_severity")]
+    pub new_outbound_alert_severity: String,
+}
+
+/// v4 WP-D default for `NetworkConfig::new_outbound_ignore_processes`:
+/// browsers, IDEs, chat apps, container daemons, package managers and the
+/// maintainer's own long-running tools. Generic interpreters (python3, node)
+/// are deliberately absent: their first contact with a new host is one of
+/// the few signals left for a script-based implant.
+pub fn default_new_outbound_ignore_processes() -> Vec<String> {
+    [
+        // Browsers (comm is truncated to 15 chars by the kernel).
+        "chrome*",
+        "chromium*",
+        "firefox*",
+        "brave*",
+        "msedge",
+        "opera",
+        "vivaldi*",
+        // IDEs / AI coding tools.
+        "code",
+        "code-insiders",
+        "cursor",
+        "zed",
+        "claude",
+        // Chat / media apps.
+        "viber",
+        "slack",
+        "discord",
+        "telegram-deskto",
+        "signal-desktop",
+        "teams*",
+        "zoom",
+        "thunderbird",
+        "spotify",
+        "steam*",
+        // Container / system daemons.
+        "dockerd",
+        "containerd",
+        "docker-proxy",
+        "snapd",
+        "ollama",
+        // Maintainer's own tools.
+        "guardian-*",
+        "pm-bot*",
+        "pm-dash*",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn default_new_outbound_alert_severity() -> String {
+    "info".into()
 }
 
 /// Default loopback + link-local CIDRs that are excluded from network
@@ -384,6 +450,8 @@ impl Default for NetworkConfig {
             c2_beacon_max_keys: default_c2_beacon_max_keys(),
             c2_beacon_max_samples_per_key: default_c2_beacon_max_samples_per_key(),
             excluded_destinations: default_excluded_destinations(),
+            new_outbound_ignore_processes: default_new_outbound_ignore_processes(),
+            new_outbound_alert_severity: default_new_outbound_alert_severity(),
         }
     }
 }
@@ -415,6 +483,41 @@ pub struct ProcessConfig {
     /// in environments where dev-tool processes shouldn't be running.
     #[serde(default)]
     pub strict_under_dev_tools: bool,
+    /// v4 WP-D: regexes matched against a process's executable path
+    /// (` (deleted)` suffix stripped). A match means the binary is a known
+    /// build/test artefact (e.g. `go test` binaries in `/tmp/go-build*/`) and
+    /// it is never flagged as a suspicious binary. Honoured only for root and
+    /// login users (uid >= UID_MIN), not for service accounts, so a
+    /// compromised daemon cannot hide a payload by naming its directory
+    /// `/tmp/go-build1/`. Invalid regexes are rejected by config validation
+    /// and skipped at runtime.
+    #[serde(default = "default_benign_exec_patterns")]
+    pub benign_exec_patterns: Vec<String>,
+    /// v4 WP-D: never auto-kill a login user's (UID_MIN <= uid <= UID_MAX
+    /// from /etc/login.defs) process that descends from an interactive
+    /// session (gnome-session, systemd --user, sshd, login, tmux, screen,
+    /// code, claude, cursor, terminal emulators). The detection still fires
+    /// but is demoted to Medium/alert with `protected_user_session: true`.
+    #[serde(default = "default_true")]
+    pub protect_user_sessions: bool,
+}
+
+/// v4 WP-D default for `ProcessConfig::benign_exec_patterns`.
+pub fn default_benign_exec_patterns() -> Vec<String> {
+    [
+        r"^/tmp/go-build\d+/",
+        r"^/tmp/\.mount_",
+        r"^/tmp/cargo-install",
+        r"^/tmp/rustc",
+        r"^/tmp/pytest-of-",
+        r"^/tmp/nix-build-",
+        r"^/tmp/bazel",
+        r"^/tmp/\.org\.chromium\.",
+        r"^/tmp/tmp\w+/target/(debug|release)/",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 /// v2.6.2 default list of interactive dev-tool process names whose child
@@ -443,6 +546,22 @@ pub fn default_dev_parent_allowlist() -> Vec<String> {
         "fleet".into(),
         "rider".into(),
         "pycharm".into(),
+        // v4 WP-D: build tools and JS runtimes. Test suites they spawn
+        // routinely open loopback sockets and probe ports.
+        "go".into(),
+        "cargo".into(),
+        "rustc".into(),
+        "make".into(),
+        "cmake".into(),
+        "ninja".into(),
+        "gradle".into(),
+        "mvn".into(),
+        "npm".into(),
+        "pnpm".into(),
+        "yarn".into(),
+        "bun".into(),
+        "deno".into(),
+        "node".into(),
     ]
 }
 
@@ -472,6 +591,8 @@ impl Default for ProcessConfig {
             detect_reverse_shells: true,
             dev_parent_allowlist: default_dev_parent_allowlist(),
             strict_under_dev_tools: false,
+            benign_exec_patterns: default_benign_exec_patterns(),
+            protect_user_sessions: true,
         }
     }
 }
@@ -856,6 +977,10 @@ impl Default for ResponseConfig {
         overrides.insert("file_deleted".into(), "alert".into());
         overrides.insert("suspicious_binary".into(), "kill".into());
         overrides.insert("tor_exit".into(), "log".into());
+        // v4 WP-D: a hidden-process hit is a forensic lead, never a kill
+        // target (pre-v4 the check misreported thread IDs, and the default
+        // critical->block+kill sent SIGTERM to the owning process).
+        overrides.insert("hidden_process".into(), "alert".into());
 
         Self {
             enabled: true,
