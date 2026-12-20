@@ -44,6 +44,8 @@ pub struct Engine {
     storage: Arc<Storage>,
     /// v4 WP-B: IPs with a recent successful SSH login (never auto-blocked).
     trusted_ips: TrustedIpsReader,
+    /// WP-E: opt-in AbuseIPDB reporter (no-op unless `[abuseipdb] enabled`).
+    abuseipdb: crate::alerting::abuseipdb::AbuseIpdbReporter,
 }
 
 impl Engine {
@@ -69,6 +71,7 @@ impl Engine {
         );
         let alert_manager = AlertManager::new(config.alerting.clone());
         let enabled_modules = modules::create_modules(&config);
+        let abuseipdb = crate::alerting::abuseipdb::AbuseIpdbReporter::new(&data_dir);
 
         info!(
             module_count = enabled_modules.len(),
@@ -181,6 +184,7 @@ impl Engine {
             alert_manager: Arc::new(alert_manager),
             storage: Arc::new(storage),
             trusted_ips: TrustedIpsReader::new(&data_dir),
+            abuseipdb,
         }
     }
 
@@ -756,6 +760,7 @@ impl Engine {
                 );
             } else if action != ResponseAction::Log {
                 let mut state = self.state.write().await;
+                let was_blocked = threat.source_ip.is_some_and(|ip| state.is_ip_blocked(&ip));
                 match self.response_engine.respond(&threat, &mut state).await {
                     Ok(msg) => {
                         info!(action = %msg, "Auto-response executed");
@@ -764,6 +769,16 @@ impl Engine {
                             .details
                             .insert("response_action".to_string(), format!("{}", action));
                         println!("    {} {}", "RESPONSE:".green().bold(), msg);
+                        // WP-E: fire-and-forget AbuseIPDB report (opt-in). A
+                        // block "installed" iff the IP became blocked just now.
+                        let installed = !was_blocked
+                            && threat.source_ip.is_some_and(|ip| state.is_ip_blocked(&ip));
+                        self.abuseipdb.submit(
+                            &state.config.abuseipdb,
+                            &state.config.response,
+                            &threat,
+                            installed.into(),
+                        );
                     }
                     Err(e) => error!(error = %e, "Auto-response failed"),
                 }

@@ -47,8 +47,88 @@ pub fn validate_config(config: &AegisConfig) -> ValidationResult {
     validate_honeypot(config, &mut result);
     // Dashboard (if present in config)
     validate_dashboard(config, &mut result);
+    // AbuseIPDB reporting (opt-in)
+    validate_abuseipdb(config, &mut result);
 
     result
+}
+
+/// Lenient AbuseIPDB key format check: real keys are 80 hex chars, but we
+/// accept 20..=128 ASCII alphanumerics so a future format change does not
+/// lock users out.
+pub fn is_plausible_abuseipdb_key(key: &str) -> bool {
+    (20..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn validate_abuseipdb(config: &AegisConfig, result: &mut ValidationResult) {
+    let cfg = &config.abuseipdb;
+    if !cfg.enabled {
+        return;
+    }
+    let env_key = std::env::var("AEGIS_ABUSEIPDB_KEY")
+        .ok()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    let key = env_key.unwrap_or_else(|| cfg.api_key.trim().to_string());
+    if key.is_empty() {
+        result.errors.push(
+            "[abuseipdb] Reporting enabled but api_key is empty (set it or AEGIS_ABUSEIPDB_KEY)"
+                .to_string(),
+        );
+    } else if !is_plausible_abuseipdb_key(&key) {
+        // Never echo the key itself.
+        result.errors.push(format!(
+            "[abuseipdb] api_key does not look valid (expected 20-128 alphanumeric characters, got {})",
+            key.len()
+        ));
+    }
+    if ThreatSeverity::from_str_loose(&cfg.min_severity).is_none() {
+        result.errors.push(format!(
+            "[abuseipdb] Invalid min_severity: '{}'",
+            cfg.min_severity
+        ));
+    }
+    if cfg.daily_limit == 0 {
+        result
+            .errors
+            .push("[abuseipdb] daily_limit must be greater than 0".to_string());
+    }
+    if cfg.cooldown_minutes < 15 {
+        result.warnings.push(format!(
+            "[abuseipdb] cooldown_minutes = {} is below AbuseIPDB's 15-minute per-IP limit; duplicates will be rejected",
+            cfg.cooldown_minutes
+        ));
+    }
+    const SPOOFABLE_OR_INDIRECT: &[&str] = &[
+        "port_scan",
+        "syn_flood",
+        "threat_intel_match",
+        "tor_exit",
+        "c2_beacon",
+        "suspicious_connection",
+        "new_outbound_destination",
+    ];
+    for t in &cfg.report_threat_types {
+        if SPOOFABLE_OR_INDIRECT.contains(&t.trim()) {
+            result.warnings.push(format!(
+                "[abuseipdb] report_threat_types includes '{}', which may be spoofed or not an observed inbound attack; reports could hit innocent IPs",
+                t
+            ));
+        }
+    }
+    if cfg.report_threat_types.is_empty() {
+        result.warnings.push(
+            "[abuseipdb] report_threat_types is empty, so nothing will be reported".to_string(),
+        );
+    }
+    for (key, cats) in &cfg.categories {
+        if cats.is_empty() || cats.iter().any(|c| !(1..=23).contains(c)) {
+            result.errors.push(format!(
+                "[abuseipdb] categories.{} must be a non-empty list of ids 1-23",
+                key
+            ));
+        }
+    }
 }
 
 fn validate_general(config: &AegisConfig, result: &mut ValidationResult) {
@@ -750,5 +830,69 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.contains("Webhook enabled but URL")));
+    }
+
+    #[test]
+    fn test_abuseipdb_disabled_never_errors() {
+        let mut config = AegisConfig::default();
+        config.abuseipdb.api_key = "bad key!".into();
+        config.abuseipdb.min_severity = "bogus".into();
+        let result = validate_config(&config);
+        assert!(!result.errors.iter().any(|e| e.contains("[abuseipdb]")));
+    }
+
+    #[test]
+    fn test_abuseipdb_key_format() {
+        assert!(is_plausible_abuseipdb_key(&"a1".repeat(40)));
+        assert!(is_plausible_abuseipdb_key(&"x".repeat(20)));
+        assert!(!is_plausible_abuseipdb_key(&"x".repeat(19)));
+        assert!(!is_plausible_abuseipdb_key(&"x".repeat(129)));
+        assert!(!is_plausible_abuseipdb_key("abcdefghijklmnopqrst-uvw"));
+        assert!(!is_plausible_abuseipdb_key(""));
+    }
+
+    #[test]
+    fn test_abuseipdb_enabled_validation() {
+        // Only meaningful when the env override is absent.
+        if std::env::var("AEGIS_ABUSEIPDB_KEY").is_ok() {
+            return;
+        }
+        let mut config = AegisConfig::default();
+        config.abuseipdb.enabled = true;
+        let result = validate_config(&config);
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.contains("[abuseipdb]") && e.contains("api_key is empty")));
+
+        config.abuseipdb.api_key = "short".into();
+        let result = validate_config(&config);
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.contains("does not look valid") && !e.contains("short")));
+
+        config.abuseipdb.api_key = "0123456789abcdef".repeat(5);
+        config
+            .abuseipdb
+            .categories
+            .insert("port_scan".into(), vec![99]);
+        config.abuseipdb.cooldown_minutes = 5;
+        let result = validate_config(&config);
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.contains("categories.port_scan")));
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.contains("cooldown_minutes")));
+
+        config
+            .abuseipdb
+            .categories
+            .insert("port_scan".into(), vec![14]);
+        let result = validate_config(&config);
+        assert!(!result.errors.iter().any(|e| e.contains("[abuseipdb]")));
     }
 }
