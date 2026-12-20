@@ -278,7 +278,7 @@ impl NetworkModule {
         if syn_recv_count > self.config.syn_flood_threshold {
             // Find top source IPs
             let mut top_sources: Vec<(IpAddr, u32)> = source_ip_counts.into_iter().collect();
-            top_sources.sort_by(|a, b| b.1.cmp(&a.1));
+            top_sources.sort_by_key(|a| std::cmp::Reverse(a.1));
             top_sources.truncate(10);
 
             let top_ips_str = top_sources

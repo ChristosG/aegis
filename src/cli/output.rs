@@ -352,7 +352,7 @@ pub fn print_response_summary(threats: &[ThreatEvent]) {
             blocked_ips.len().to_string().red().bold()
         );
         let mut sorted_ips: Vec<(&IpAddr, &String)> = blocked_ips.iter().collect();
-        sorted_ips.sort_by(|a, b| a.0.to_string().cmp(&b.0.to_string()));
+        sorted_ips.sort_by_key(|a| *a.0);
         for (ip, reason) in &sorted_ips {
             println!(
                 "    {} {} ({})",
