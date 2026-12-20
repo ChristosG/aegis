@@ -75,7 +75,7 @@ const MIGRATIONS_TO_V4: &[Migration] = &[
         path: &["response", "overrides", "port_scan"],
         legacy: "block",
         new: "alert",
-        reason: "SYN-only evidence is spoofable; the reputation engine accumulates it instead",
+        reason: "SYN-only evidence is spoofable; handshake-verified scans still add reputation",
     },
     Migration {
         path: &["response", "firewall_backend"],
