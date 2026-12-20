@@ -10,6 +10,86 @@ use crate::config::schema::RootkitConfig;
 use crate::core::threat::{ThreatEvent, ThreatType};
 use crate::modules::ScanModule;
 
+/// Every PID listed by `readdir(proc_root)` plus every thread ID listed in
+/// each `<proc_root>/<tgid>/task`. `None` if `proc_root` is unreadable.
+fn visible_pids_and_tids(proc_root: &Path) -> Option<HashSet<u32>> {
+    let tgids: Vec<u32> = fs::read_dir(proc_root)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .collect();
+    let mut known: HashSet<u32> = tgids.iter().copied().collect();
+    for tgid in tgids {
+        if let Ok(tasks) = fs::read_dir(proc_root.join(tgid.to_string()).join("task")) {
+            known.extend(
+                tasks
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok()),
+            );
+        }
+    }
+    Some(known)
+}
+
+/// `kill(pid, 0)`: the process exists if the call succeeds or is refused
+/// with EPERM (exists, but owned by someone else).
+fn pid_exists(pid: u32) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None) {
+        Ok(()) => true,
+        Err(e) => e == nix::errno::Errno::EPERM,
+    }
+}
+
+/// Second look at a hidden-process candidate: it is explained (not hidden)
+/// if it is now listed in `proc_root` (born after the first listing), or if
+/// its `status` names a different `Tgid` that is listed (a thread created
+/// after the task scan).
+fn explained_on_recheck(proc_root: &Path, pid: u32) -> bool {
+    let listed = |p: u32| {
+        proc_root.join(p.to_string()).is_dir()
+            && fs::read_dir(proc_root)
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .any(|e| e.file_name().to_str() == Some(p.to_string().as_str()))
+                })
+                .unwrap_or(false)
+    };
+    if listed(pid) {
+        return true;
+    }
+    let status = fs::read_to_string(proc_root.join(pid.to_string()).join("status"));
+    match status.ok().as_deref().and_then(parse_status_tgid) {
+        Some(tgid) if tgid != pid => listed(tgid),
+        _ => false,
+    }
+}
+
+/// `Tgid:` field of a `/proc/<pid>/status` file.
+fn parse_status_tgid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Tgid:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// Core of the hidden-process check, over injectable probes: PIDs in
+/// `1..probe_max` that are not `known` (listed PIDs and thread IDs), do
+/// `exist`, and are not `explained` on a second look.
+fn find_hidden_pids<E, X>(probe_max: u32, known: &HashSet<u32>, exists: E, explained: X) -> Vec<u32>
+where
+    E: Fn(u32) -> bool,
+    X: Fn(u32) -> bool,
+{
+    (1..probe_max)
+        .filter(|pid| !known.contains(pid))
+        .filter(|pid| exists(*pid))
+        .filter(|pid| !explained(*pid))
+        .collect()
+}
+
 pub struct RootkitModule {
     config: RootkitConfig,
 }
@@ -20,16 +100,16 @@ impl RootkitModule {
     }
 
     /// Check for hidden processes by comparing readdir(/proc) vs kill(pid, 0).
+    ///
+    /// v4 WP-D: `readdir(/proc)` lists only thread-group leaders, but
+    /// `kill(tid, 0)` also succeeds for every thread ID, so pre-v4 each
+    /// thread of a multi-threaded process was reported as "hidden" (and the
+    /// default critical -> block+kill response then signalled it). Thread IDs
+    /// under `/proc/<tgid>/task` are now known, and each candidate is
+    /// re-checked so threads and processes born mid-scan are not reported.
     fn check_hidden_processes(&self) -> Vec<ThreatEvent> {
-        let mut threats = Vec::new();
-
-        // Get PIDs visible via readdir
-        let visible_pids: HashSet<u32> = match fs::read_dir("/proc") {
-            Ok(entries) => entries
-                .filter_map(|e| e.ok())
-                .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-                .collect(),
-            Err(_) => return threats,
+        let Some(known) = visible_pids_and_tids(Path::new("/proc")) else {
+            return Vec::new();
         };
 
         // Probe PID range with kill(pid, 0) - returns 0 if process exists
@@ -41,29 +121,23 @@ impl RootkitModule {
         // Only probe a reasonable range to avoid performance issues
         let probe_max = max_pid.min(65536);
 
-        for pid in 1..probe_max {
-            if !visible_pids.contains(&pid) {
-                // Check if process actually exists
-                let result = unsafe { libc::kill(pid as i32, 0) };
-                if result == 0 {
-                    // Process exists but not visible in /proc readdir
-                    threats.push(
-                        ThreatEvent::new(
-                            ThreatType::HiddenProcess,
-                            "rootkit",
-                            format!(
-                                "Hidden process detected: PID {} exists but not visible in /proc",
-                                pid
-                            ),
-                        )
-                        .with_detail("pid", pid.to_string())
-                        .with_detail("detection_method", "readdir_vs_kill"),
-                    );
-                }
-            }
-        }
-
-        threats
+        find_hidden_pids(probe_max, &known, pid_exists, |pid| {
+            explained_on_recheck(Path::new("/proc"), pid)
+        })
+        .into_iter()
+        .map(|pid| {
+            ThreatEvent::new(
+                ThreatType::HiddenProcess,
+                "rootkit",
+                format!(
+                    "Hidden process detected: PID {} exists but not visible in /proc",
+                    pid
+                ),
+            )
+            .with_detail("pid", pid.to_string())
+            .with_detail("detection_method", "readdir_vs_kill")
+        })
+        .collect()
     }
 
     /// Check for LD_PRELOAD hooks in process environments.
@@ -308,6 +382,63 @@ impl ScanModule for RootkitModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_thread_ids_are_not_hidden() {
+        // pid 100 is listed; 101 and 102 are its threads (in task/); 200
+        // exists but is listed nowhere -> hidden.
+        let known: HashSet<u32> = [1, 100, 101, 102].into_iter().collect();
+        let exists = |pid: u32| matches!(pid, 1 | 100 | 101 | 102 | 200);
+        let hidden = find_hidden_pids(1000, &known, exists, |_| false);
+        assert_eq!(hidden, vec![200]);
+    }
+
+    #[test]
+    fn test_recheck_explains_late_threads_and_processes() {
+        let known: HashSet<u32> = [1].into_iter().collect();
+        let exists = |pid: u32| matches!(pid, 1 | 300 | 301);
+        // 300 was born after the listing / is a late thread; 301 is not.
+        let hidden = find_hidden_pids(1000, &known, exists, |pid| pid == 300);
+        assert_eq!(hidden, vec![301]);
+    }
+
+    #[test]
+    fn test_visible_pids_include_task_dirs() {
+        let root = std::env::temp_dir().join(format!("aegis-wpd-proc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("100/task/100")).unwrap();
+        fs::create_dir_all(root.join("100/task/105")).unwrap();
+        fs::create_dir_all(root.join("200/task/200")).unwrap();
+        fs::create_dir_all(root.join("self")).unwrap();
+        let known = visible_pids_and_tids(&root).unwrap();
+        assert_eq!(known, [100, 105, 200].into_iter().collect());
+
+        // Recheck: an unlisted TID whose status names a listed Tgid.
+        fs::create_dir_all(root.join("106")).unwrap();
+        fs::write(root.join("106/status"), "Name:\tx\nTgid:\t100\nPid:\t106\n").unwrap();
+        // 106 is itself listed now (we created the dir), so it is explained.
+        assert!(explained_on_recheck(&root, 106));
+        assert!(!explained_on_recheck(&root, 999));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_parse_status_tgid() {
+        assert_eq!(
+            parse_status_tgid("Name:\tbash\nTgid:\t4242\nPid:\t4243\n"),
+            Some(4242)
+        );
+        assert_eq!(parse_status_tgid("Name:\tbash\n"), None);
+    }
+
+    #[test]
+    fn test_hidden_process_defaults_to_alert() {
+        let rc = crate::config::schema::ResponseConfig::default();
+        assert_eq!(
+            rc.overrides.get("hidden_process").map(String::as_str),
+            Some("alert")
+        );
+    }
 
     #[test]
     fn test_rootkit_module_creation() {

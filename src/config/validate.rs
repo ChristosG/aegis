@@ -132,6 +132,14 @@ fn validate_network(config: &AegisConfig, result: &mut ValidationResult) {
             );
         }
     }
+    // v4 WP-D: new_outbound_alert_severity must be a known severity.
+    if ThreatSeverity::from_str_loose(&config.network.new_outbound_alert_severity).is_none() {
+        result.errors.push(format!(
+            "[network] new_outbound_alert_severity '{}' is invalid; expected one of \
+             info, low, medium, high, critical",
+            config.network.new_outbound_alert_severity
+        ));
+    }
     // v2.6.1: validate excluded_destinations CIDRs and refuse public ranges.
     // This list is meant for "obviously not a remote attacker" address space
     // (loopback, link-local, optionally an internal management VLAN). Letting
@@ -185,6 +193,17 @@ fn validate_process(config: &AegisConfig, result: &mut ValidationResult) {
             result.warnings.push(format!(
                 "[process] suspicious_dirs entry '{}' is not an absolute path",
                 dir
+            ));
+        }
+    }
+    // v4 WP-D: benign_exec_patterns must be valid regexes. An invalid entry
+    // is skipped at runtime, which would silently re-enable kills of the
+    // binaries it was meant to exempt.
+    for pat in &config.process.benign_exec_patterns {
+        if let Err(e) = regex::Regex::new(pat) {
+            result.errors.push(format!(
+                "[process] benign_exec_patterns entry '{}' is not a valid regex: {}",
+                pat, e
             ));
         }
     }
@@ -601,6 +620,47 @@ mod tests {
         let result = validate_config(&config);
         // Default config should have no errors (may have warnings for missing files)
         assert!(result.errors.is_empty(), "Errors: {:?}", result.errors);
+    }
+
+    #[test]
+    fn test_shipped_toml_matches_wpd_defaults() {
+        let shipped: AegisConfig = toml::from_str(include_str!("../../aegis.toml")).unwrap();
+        let d = AegisConfig::default();
+        assert_eq!(
+            shipped.process.benign_exec_patterns,
+            d.process.benign_exec_patterns
+        );
+        assert!(shipped.process.protect_user_sessions);
+        assert_eq!(
+            shipped.network.new_outbound_ignore_processes,
+            d.network.new_outbound_ignore_processes
+        );
+        assert_eq!(shipped.network.new_outbound_alert_severity, "info");
+        assert_eq!(
+            shipped
+                .response
+                .overrides
+                .get("hidden_process")
+                .map(String::as_str),
+            Some("alert")
+        );
+        assert!(validate_config(&shipped).errors.is_empty());
+    }
+
+    #[test]
+    fn test_wpd_invalid_benign_pattern_and_severity() {
+        let mut config = AegisConfig::default();
+        config.process.benign_exec_patterns.push("([".into());
+        config.network.new_outbound_alert_severity = "loud".into();
+        let result = validate_config(&config);
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.contains("benign_exec_patterns")));
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.contains("new_outbound_alert_severity")));
     }
 
     #[test]
