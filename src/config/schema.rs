@@ -681,6 +681,12 @@ pub struct AuthConfig {
     /// many days (never auto-blocked). Loopback and private IPs never become
     /// trusted. 0 disables the feature.
     pub trust_successful_logins_days: u64,
+    /// Low-and-slow brute force: weighted attempts per IP within
+    /// `slow_brute_force_window` (attempts against invalid/disallowed users
+    /// or root weigh 2). 0 disables.
+    pub slow_brute_force_threshold: u32,
+    /// Window for the low-and-slow detector ("24h", "2d", "3600s", ...).
+    pub slow_brute_force_window: String,
 }
 
 impl Default for AuthConfig {
@@ -695,6 +701,8 @@ impl Default for AuthConfig {
             journald: "auto".into(),
             journald_matches: vec!["_COMM=sshd".into(), "_COMM=sshd-session".into()],
             trust_successful_logins_days: 30,
+            slow_brute_force_threshold: 8,
+            slow_brute_force_window: "24h".into(),
         }
     }
 }

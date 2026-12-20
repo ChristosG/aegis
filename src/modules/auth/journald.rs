@@ -54,8 +54,19 @@ fn field_string(v: &serde_json::Value) -> Option<String> {
 }
 
 /// Parse one line of `journalctl -o json` output.
+///
+/// Provenance: only records whose trusted `_UID` field is `"0"` are
+/// accepted. journald fills underscore-prefixed fields itself from the
+/// sender's kernel credentials and drops client-supplied ones, so an
+/// unprivileged process cannot fake a root-sshd record (e.g. via
+/// `logger -t sshd` or `systemd-cat`). Every attack-relevant sshd record is
+/// logged by root; per-user post-login session records (`_UID=1000`) are not
+/// needed and are dropped.
 pub fn parse_journal_json(line: &str) -> Option<JournalEntry> {
     let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("_UID").and_then(field_string).as_deref() != Some("0") {
+        return None;
+    }
     let message = field_string(v.get("MESSAGE")?)?;
     let ts = v
         .get("__REALTIME_TIMESTAMP")
@@ -70,12 +81,7 @@ pub fn parse_journal_json(line: &str) -> Option<JournalEntry> {
     let cursor = v.get("__CURSOR").and_then(field_string);
     let comm = v.get("_COMM").and_then(field_string);
     Some(JournalEntry {
-        record: LogRecord {
-            ts,
-            pid,
-            message,
-            source: Source::Journald,
-        },
+        record: LogRecord::new(ts, pid, message, Source::Journald),
         cursor,
         comm,
     })
@@ -338,7 +344,7 @@ mod tests {
 
     #[test]
     fn parse_string_message() {
-        let line = r#"{"__CURSOR":"s=1;i=2","__REALTIME_TIMESTAMP":"1766224532123456","_PID":"4242","_COMM":"sshd-session","MESSAGE":"Failed password for invalid user root from 164.30.17.82 port 51122 ssh2"}"#;
+        let line = r#"{"__CURSOR":"s=1;i=2","__REALTIME_TIMESTAMP":"1766224532123456","_PID":"4242","_UID":"0","_COMM":"sshd-session","MESSAGE":"Failed password for invalid user root from 164.30.17.82 port 51122 ssh2"}"#;
         let e = parse_journal_json(line).unwrap();
         assert_eq!(e.record.pid, Some(4242));
         assert_eq!(e.record.ts.timestamp(), 1_766_224_532);
@@ -359,7 +365,7 @@ mod tests {
             .map(|b| b.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let line = format!(r#"{{"MESSAGE":[{arr}],"_PID":"1"}}"#);
+        let line = format!(r#"{{"MESSAGE":[{arr}],"_PID":"1","_UID":"0"}}"#);
         let e = parse_journal_json(&line).unwrap();
         assert!(e.record.message.starts_with("Invalid user "));
         assert!(e.record.message.ends_with(" from 1.2.3.4 port 1"));
@@ -370,7 +376,21 @@ mod tests {
     fn parse_rejects_garbage_and_missing_message() {
         assert!(parse_journal_json("not json").is_none());
         assert!(parse_journal_json(r#"{"_PID":"1"}"#).is_none());
-        assert!(parse_journal_json(r#"{"MESSAGE":null}"#).is_none());
+        assert!(parse_journal_json(r#"{"MESSAGE":null,"_UID":"0"}"#).is_none());
+    }
+
+    #[test]
+    fn parse_requires_uid_zero() {
+        let msg = "Accepted password for chris from 8.8.8.8 port 1 ssh2";
+        let with = |uid: &str| format!(r#"{{"MESSAGE":"{msg}","_PID":"7",{uid}"_COMM":"sshd"}}"#);
+        assert!(parse_journal_json(&with(r#""_UID":"0","#)).is_some());
+        // Missing, non-root, or an untrusted look-alike field: dropped.
+        assert!(parse_journal_json(&with("")).is_none());
+        assert!(parse_journal_json(&with(r#""_UID":"1000","#)).is_none());
+        assert!(parse_journal_json(&with(r#""UID":"0","#)).is_none());
+        assert!(parse_journal_json(&with(r#""_UID":"00","#)).is_none());
+        // journald always emits strings; a numeric 0 is still uid 0.
+        assert!(parse_journal_json(&with(r#""_UID":0,"#)).is_some());
     }
 
     /// Fake spawner: hands out canned outputs, then fails.
@@ -399,8 +419,8 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let spawner = FakeSpawner {
             outputs: Mutex::new(vec![
-                "{\"__CURSOR\":\"c1\",\"_PID\":\"1\",\"MESSAGE\":\"Invalid user a from 1.2.3.4 port 1\"}\nnot json\n",
-                "{\"__CURSOR\":\"c2\",\"_PID\":\"2\",\"MESSAGE\":\"Invalid user b from 1.2.3.4 port 2\"}\n",
+                "{\"__CURSOR\":\"c1\",\"_PID\":\"1\",\"_UID\":\"0\",\"MESSAGE\":\"Invalid user a from 1.2.3.4 port 1\"}\nnot json\n",
+                "{\"__CURSOR\":\"c2\",\"_PID\":\"2\",\"_UID\":\"0\",\"MESSAGE\":\"Invalid user b from 1.2.3.4 port 2\"}\n",
             ]),
             calls: Arc::clone(&calls),
         };
@@ -497,12 +517,9 @@ mod replay {
             return;
         };
         let text = std::fs::read_to_string(path).expect("read replay file");
-        let mut analyzer = AuthAnalyzer::new(AnalyzerConfig {
-            threshold: 5,
-            window: chrono::Duration::seconds(300),
-            alert_root_login: true,
-            alert_new_ip: true,
-        });
+        // Shipped defaults: fast 5/300s, slow 8 weighted/24h.
+        let mut analyzer = AuthAnalyzer::new(AnalyzerConfig::default());
+        let mut bf_ips: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
         let mut parsed = 0usize;
         for line in text.lines() {
@@ -517,9 +534,26 @@ mod replay {
                     entry.record.ts, ev.severity, ev.threat_type, ip
                 );
                 *by_type.entry(ev.threat_type.to_string()).or_default() += 1;
+                if ev.threat_type == crate::core::threat::ThreatType::BruteForce {
+                    bf_ips
+                        .entry(ip.clone())
+                        .or_default()
+                        .push(ev.details.get("pattern").cloned().unwrap_or_default());
+                }
             }
         }
         println!("parsed={parsed} events={by_type:?}");
+        println!(
+            "brute_force events={} unique_ips={}",
+            bf_ips.values().map(Vec::len).sum::<usize>(),
+            bf_ips.len()
+        );
+        for owner in ["127.0.0.1", "::1", "81.57.46.85"] {
+            assert!(
+                !bf_ips.contains_key(owner),
+                "owner IP {owner} must never produce brute_force"
+            );
+        }
         println!("trust candidates={:?}", analyzer.take_trust_candidates());
     }
 }

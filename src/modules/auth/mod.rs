@@ -78,9 +78,17 @@ impl AuthModule {
                 Some(journald::find_journalctl().unwrap_or_else(|| PathBuf::from("journalctl")))
             }
         };
+        let slow_window =
+            crate::core::scheduler::Scheduler::parse_duration(&config.slow_brute_force_window)
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "Invalid auth.slow_brute_force_window, using 24h");
+                    std::time::Duration::from_secs(86_400)
+                });
         let mut analyzer = AuthAnalyzer::new(AnalyzerConfig {
             threshold: config.brute_force_threshold as usize,
             window: chrono::Duration::seconds(config.brute_force_window.min(86_400 * 7) as i64),
+            slow_threshold: config.slow_brute_force_threshold as usize,
+            slow_window: chrono::Duration::seconds(slow_window.as_secs().min(86_400 * 30) as i64),
             alert_root_login: config.alert_root_login,
             alert_new_ip: config.alert_new_ip,
         });
@@ -172,21 +180,21 @@ impl AuthModule {
                     continue;
                 }
                 let ts = parsed.ts.unwrap_or_else(Utc::now);
+                // `message repeated N times` is expanded only for lines with
+                // an sshd program tag, and as a count on one record (never
+                // N cloned records).
+                let is_sshd = parsed.program.is_some_and(|p| p.starts_with("sshd"));
                 let (message, repeat) = match classify::expand_repeated(parsed.message) {
+                    Some(_) if !is_sshd => continue,
                     // journald has the individual lines; the compressed
                     // summary would defeat dedup.
                     Some(_) if journald_live => continue,
                     Some((inner, n)) => (inner, n),
                     None => (parsed.message, 1),
                 };
-                for _ in 0..repeat {
-                    records.push(LogRecord {
-                        ts,
-                        pid: parsed.pid,
-                        message: message.to_string(),
-                        source: Source::File,
-                    });
-                }
+                let mut rec = LogRecord::new(ts, parsed.pid, message.to_string(), Source::File);
+                rec.repeat = repeat;
+                records.push(rec);
             }
         }
 
@@ -323,6 +331,9 @@ mod tests {
             alert_new_ip: new_ip,
             log_paths: vec![log_path.to_str().unwrap().to_string()],
             journald: "off".into(),
+            // These tests pin the fast window; the slow window has its own
+            // analyzer tests.
+            slow_brute_force_threshold: 0,
             ..AuthConfig::default()
         }
     }
@@ -479,6 +490,21 @@ mod tests {
     }
 
     #[test]
+    fn test_repeated_message_only_for_sshd_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("auth.log");
+        std::fs::write(
+            &log_path,
+            "Mar 12 10:15:00 server evil[9]: message repeated 1000 times: [ Failed password for root from 9.8.7.6 port 22 ssh2]\n\
+             message repeated 1000 times: [ Failed password for root from 9.8.7.6 port 22 ssh2]\n",
+        )
+        .unwrap();
+        let module = AuthModule::new(file_config(&log_path, 5, false, false), dir.path().into());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert!(rt.block_on(module.scan()).unwrap().is_empty());
+    }
+
+    #[test]
     fn test_root_login_detection() {
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("auth.log");
@@ -499,8 +525,11 @@ mod tests {
         assert_eq!(rl.details.get("source_port").unwrap(), "22");
     }
 
+    /// File sources can be forged by any local process that can write to
+    /// syslog, so an `Accepted` line from auth.log never creates trust
+    /// (only UID-0 journald records do). Alerts still fire.
     #[test]
-    fn test_public_login_creates_trust_loopback_does_not() {
+    fn test_file_login_never_creates_trust() {
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("auth.log");
         std::fs::write(
@@ -520,9 +549,36 @@ mod tests {
             .collect();
         assert_eq!(anomalies.len(), 1);
         assert_eq!(anomalies[0].source_ip, Some(ip("8.8.8.8")));
+        assert!(!TrustedIps::path_in(dir.path()).exists());
+    }
 
+    /// Journald records (UID 0) do create trust, for public IPs only.
+    #[test]
+    fn test_journald_login_creates_trust_loopback_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = AuthModule::new(
+            file_config(Path::new("/nonexistent"), 5, false, true),
+            dir.path().into(),
+        );
+        let recs: Vec<LogRecord> = [
+            "Accepted password for chris from 81.57.46.85 port 1 ssh2",
+            "Accepted password for chris from 127.0.0.1 port 39804 ssh2",
+            "Accepted password for chris from ::1 port 39805 ssh2",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            LogRecord::new(
+                Utc::now(),
+                Some(i as u32 + 1),
+                m.to_string(),
+                Source::Journald,
+            )
+        })
+        .collect();
+        module.ingest(&recs);
         let store = TrustedIps::load(&TrustedIps::path_in(dir.path()));
-        assert!(store.is_trusted(&ip("8.8.8.8"), Utc::now()));
+        assert!(store.is_trusted(&ip("81.57.46.85"), Utc::now()));
         assert!(!store.is_trusted(&ip("127.0.0.1"), Utc::now()));
         assert_eq!(store.entries.len(), 1);
     }
