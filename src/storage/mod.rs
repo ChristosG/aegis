@@ -304,7 +304,7 @@ impl Storage {
             map.insert(entry.ip, entry);
         }
 
-        info!(count = map.len(), "Block list loaded from disk");
+        debug!(count = map.len(), "Block list loaded from disk");
         Ok(map)
     }
 

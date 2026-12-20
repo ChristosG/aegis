@@ -2128,7 +2128,7 @@ mod tests {
         // these somehow match, the CIDR list is too broad and needs fixing.
         for ip_str in &[
             "1.2.3.4",
-            "185.156.73.233",
+            "203.0.113.233",
             "79.124.40.174",
             "45.148.10.187",
         ] {
@@ -2269,7 +2269,7 @@ mod tests {
     fn test_block_ip_non_infra_ip_does_block() {
         let engine = ResponseEngine::for_test(ResponseConfig::default());
         let mut state = default_state();
-        let ip: IpAddr = "185.156.73.233".parse().unwrap(); // Reldas-net, not infra
+        let ip: IpAddr = "203.0.113.233".parse().unwrap(); // TEST-NET-3 (RFC 5737), not infra
 
         let outcome = engine
             .block_ip(
@@ -2357,7 +2357,7 @@ mod tests {
     fn test_block_ip_zero_tolerance_first_offense_permaban() {
         let engine = ResponseEngine::for_test(ResponseConfig::default());
         let mut state = default_state();
-        let ip: IpAddr = "185.156.73.233".parse().unwrap(); // not infra, not whitelisted
+        let ip: IpAddr = "203.0.113.233".parse().unwrap(); // not infra, not whitelisted
 
         // First offense on a zero-tolerance threat type
         let outcome = engine
@@ -2396,7 +2396,7 @@ mod tests {
     fn test_block_ip_non_zero_tolerance_uses_normal_expiry() {
         let engine = ResponseEngine::for_test(ResponseConfig::default());
         let mut state = default_state();
-        let ip: IpAddr = "185.156.73.233".parse().unwrap();
+        let ip: IpAddr = "203.0.113.233".parse().unwrap();
 
         // Normal (non-zero-tolerance) threat — first offense should be a
         // regular 24h ban, not permanent.
@@ -2452,7 +2452,7 @@ mod tests {
     fn test_block_ip_already_blocked_is_idempotent() {
         let engine = ResponseEngine::for_test(ResponseConfig::default());
         let mut state = default_state();
-        let ip: IpAddr = "185.156.73.233".parse().unwrap();
+        let ip: IpAddr = "203.0.113.233".parse().unwrap();
 
         // First block
         let first = engine
@@ -2473,7 +2473,7 @@ mod tests {
         // must not apply in that path.
         let engine = ResponseEngine::for_test(ResponseConfig::default());
         let mut state = default_state();
-        let ip: IpAddr = "185.156.73.233".parse().unwrap();
+        let ip: IpAddr = "203.0.113.233".parse().unwrap();
 
         let outcome = engine
             .block_ip(ip, "manual cli block", None, &mut state)
@@ -2518,7 +2518,7 @@ mod tests {
     async fn test_respond_path_traversal_triggers_zero_tolerance_permaban() {
         let engine = ResponseEngine::for_test(ResponseConfig::default());
         let mut state = default_state();
-        let attacker: IpAddr = "185.156.73.233".parse().unwrap();
+        let attacker: IpAddr = "203.0.113.233".parse().unwrap();
 
         let event = ThreatEvent::new(
             ThreatType::PathTraversal,
@@ -2932,7 +2932,7 @@ Anywhere (v6)              DENY IN     2001:db8::1
         // legitimate use case of blocking a real malicious IP.
         let config = ResponseConfig::default();
         let (engine, mock) = response_engine_with_mock_firewall(config, vec![]);
-        let bad: IpAddr = "185.156.73.233".parse().unwrap();
+        let bad: IpAddr = "203.0.113.233".parse().unwrap();
         assert!(engine.block_ip_firewall(&bad).is_ok());
         assert_eq!(mock.block_calls.lock().unwrap().as_slice(), &[bad]);
     }
@@ -3320,7 +3320,7 @@ Anywhere (v6)              DENY IN     2001:db8::1
     fn test_block_ip_passes_duration_to_backend() {
         let (engine, mock) = response_engine_with_mock_firewall(ResponseConfig::default(), vec![]);
         let mut state = default_state();
-        let a: IpAddr = "185.156.73.233".parse().unwrap();
+        let a: IpAddr = "203.0.113.233".parse().unwrap();
         let b: IpAddr = "185.156.73.234".parse().unwrap();
         engine
             .block_ip(a, "bf", Some("brute_force"), &mut state)
@@ -3336,7 +3336,7 @@ Anywhere (v6)              DENY IN     2001:db8::1
     fn test_block_ip_strike_escalation_sends_permanent_duration() {
         let (engine, mock) = response_engine_with_mock_firewall(ResponseConfig::default(), vec![]);
         let mut state = default_state();
-        let ip: IpAddr = "185.156.73.233".parse().unwrap();
+        let ip: IpAddr = "203.0.113.233".parse().unwrap();
         // threshold = 3: third block is permanent.
         for _ in 0..3 {
             engine
@@ -3373,7 +3373,7 @@ Anywhere (v6)              DENY IN     2001:db8::1
             Arc::new(crawler::NullResolver),
         );
         let mut state = default_state();
-        let ip: IpAddr = "185.156.73.233".parse().unwrap();
+        let ip: IpAddr = "203.0.113.233".parse().unwrap();
         assert!(engine
             .block_ip(ip, "x", Some("path_traversal"), &mut state)
             .is_err());
@@ -3546,7 +3546,7 @@ Anywhere (v6)              DENY IN     2001:db8::1
         // Regression: `cargo test` used to pop real desktop notifications
         // via notify-send from test_respond_path_traversal_*.
         let ev = ThreatEvent::new(ThreatType::PathTraversal, "web", "x")
-            .with_source_ip("185.156.73.233".parse().unwrap());
+            .with_source_ip("203.0.113.233".parse().unwrap());
         assert!(!notify::notify_action_taken(&ev, &ResponseAction::Block));
     }
 }
