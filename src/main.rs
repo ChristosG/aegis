@@ -35,6 +35,7 @@ async fn main() -> Result<()> {
     // Load configuration
     // -----------------------------------------------------------------------
     let config = load_or_default(cli.config.as_ref()).context("Failed to load configuration")?;
+    let config_path = aegis::config::defaults::find_config_path(cli.config.as_ref());
 
     // -----------------------------------------------------------------------
     // Set up tracing subscriber
@@ -105,9 +106,11 @@ async fn main() -> Result<()> {
         Commands::Unblock { ip } => cmd_unblock(config, &ip).await,
         Commands::Baseline => cmd_baseline(config).await,
         Commands::Report { format, output } => cmd_report(config, &format, output.as_deref()).await,
-        Commands::Check => cmd_check(config),
+        Commands::Check => cmd_check(config, config_path.as_deref()),
         Commands::Whitelist { action } => cmd_whitelist(config, action).await,
-        Commands::Cloudflare { action } => cmd_cloudflare(config, action).await,
+        Commands::Cloudflare { action } => {
+            cmd_cloudflare(config, config_path.as_deref(), action).await
+        }
         Commands::Fi { on, off } => cmd_fi(config, on, off).await,
         Commands::Update { check, force } => cmd_update(config, check, force).await,
         Commands::InitMail => cmd_init_mail(config),
@@ -478,12 +481,25 @@ async fn cmd_baseline(config: aegis::config::schema::AegisConfig) -> Result<()> 
     Ok(())
 }
 
+/// Which config file a command used, for its output.
+fn describe_config_path(p: Option<&std::path::Path>) -> String {
+    match p {
+        Some(p) => std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .display()
+            .to_string(),
+        None => "none found (built-in defaults)".to_string(),
+    }
+}
+
 /// `aegis cloudflare check|sync`.
 async fn cmd_cloudflare(
     config: aegis::config::schema::AegisConfig,
+    config_path: Option<&std::path::Path>,
     action: CloudflareAction,
 ) -> Result<()> {
     use aegis::response::cloudflare as cf;
+    println!("Config: {}", describe_config_path(config_path));
     let cfg = config.cloudflare.clone();
     if cfg.accounts.iter().all(|a| !a.enabled) {
         println!(
@@ -604,10 +620,14 @@ async fn cmd_report(
 }
 
 /// Validate the configuration file.
-fn cmd_check(config: aegis::config::schema::AegisConfig) -> Result<()> {
+fn cmd_check(
+    config: aegis::config::schema::AegisConfig,
+    config_path: Option<&std::path::Path>,
+) -> Result<()> {
     use colored::Colorize;
 
     println!("\n  Aegis Configuration Validator\n");
+    println!("  Config: {}\n", describe_config_path(config_path));
 
     let result = validate::validate_config(&config);
 
