@@ -288,8 +288,20 @@ pub fn atomic_write_config(path: &Path, content: &str, holds_secret: bool) -> st
         .unwrap_or_else(|| "aegis.toml".into());
     let tmp = dir.join(format!(".{}.tmp.{}", file_name, std::process::id()));
     let meta = std::fs::metadata(path).ok();
+    // Remove a stale temp file from a crashed earlier write, then create the
+    // new one exclusively with 0600 *before* any byte is written, so a secret
+    // is never readable by others even transiently. The final mode is
+    // widened afterwards only when the content holds no secret.
+    let _ = std::fs::remove_file(&tmp);
     {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
     }
@@ -300,7 +312,10 @@ pub fn atomic_write_config(path: &Path, content: &str, holds_secret: bool) -> st
         if holds_secret {
             mode &= 0o700;
         }
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
+        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         if let Some(m) = meta.as_ref() {
             // Best effort: keep the original owner when running as root.
             let _ = std::os::unix::fs::chown(&tmp, Some(m.uid()), Some(m.gid()));
@@ -313,6 +328,38 @@ pub fn atomic_write_config(path: &Path, content: &str, holds_secret: bool) -> st
         return Err(e);
     }
     Ok(())
+}
+
+/// True if the `Host` header names a loopback host (`localhost`,
+/// `127.0.0.0/8`, `[::1]`), with or without a port.
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    let name = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        h.rsplit_once(':').map(|(n, _)| n).unwrap_or(h)
+    };
+    if name.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    name.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Defense in depth against DNS rebinding: when the dashboard is bound to a
+/// loopback address, a state-changing request must carry a loopback `Host`
+/// (a rebinding page would send its own domain). Non-loopback binds (e.g.
+/// behind a reverse proxy) rely on token auth + the same-origin check.
+pub fn host_allowed(headers: &HeaderMap, bind: &str) -> bool {
+    let bind_is_loopback = is_loopback_host(bind);
+    if !bind_is_loopback {
+        return true;
+    }
+    headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_loopback_host)
 }
 
 /// Reject cross-site browser requests: if the browser sent an Origin, its
@@ -344,7 +391,7 @@ pub async fn api_abuseipdb_update(
     headers: HeaderMap,
     Json(req): Json<AbuseIpdbUpdate>,
 ) -> ApiResult {
-    if !is_same_origin(&headers) {
+    if !is_same_origin(&headers) || !host_allowed(&headers, &ctx.config.dashboard.bind) {
         return Err(api_error(
             StatusCode::FORBIDDEN,
             "Cross-origin request refused",
@@ -570,6 +617,24 @@ mod tests {
         let input_end = input_start + DEFENSE_PAGE_CONTENT[input_start..].find('>').unwrap();
         assert!(!DEFENSE_PAGE_CONTENT[input_start..input_end].contains("value="));
         assert!(DEFENSE_PAGE_CONTENT.contains(r#"type="password""#));
+    }
+
+    #[test]
+    fn host_allowlist_for_loopback_bind() {
+        let mut h = HeaderMap::new();
+        h.insert("host", "127.0.0.1:9443".parse().unwrap());
+        assert!(host_allowed(&h, "127.0.0.1"));
+        h.insert("host", "localhost:9443".parse().unwrap());
+        assert!(host_allowed(&h, "127.0.0.1"));
+        h.insert("host", "[::1]:9443".parse().unwrap());
+        assert!(host_allowed(&h, "::1"));
+        // DNS rebinding: attacker domain resolving to 127.0.0.1.
+        h.insert("host", "evil.example:9443".parse().unwrap());
+        assert!(!host_allowed(&h, "127.0.0.1"));
+        // No Host header at all on a loopback bind -> refused.
+        assert!(!host_allowed(&HeaderMap::new(), "127.0.0.1"));
+        // Non-loopback bind (reverse proxy) -> not enforced here.
+        assert!(host_allowed(&h, "0.0.0.0"));
     }
 
     #[test]

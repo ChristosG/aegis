@@ -14,6 +14,9 @@ pub const SECRET_PATHS: &[&[&str]] = &[
     &["alerting", "telegram", "bot_token"],
     &["alerting", "slack", "webhook_url"],
     &["alerting", "webhook", "url"],
+    &["enrichment", "abuseipdb_key"],
+    &["enrichment", "shodan_key"],
+    &["enrichment", "greynoise_key"],
     &["response", "geoip", "maxmind_license_key"],
     &["threat_intel", "feeds", "*", "api_key"],
 ];
@@ -147,5 +150,63 @@ mod tests {
         assert!(is_mask(" \u{2022}\u{2022}\u{2022}\u{2022} "));
         assert!(!is_mask(""));
         assert!(!is_mask("abc***"));
+    }
+
+    /// Walk the serialized default config and require every secret-looking
+    /// leaf (`*key`, `*token`, `*password`, `*secret`, `webhook_url`, and the
+    /// generic webhook `url`) to be covered by SECRET_PATHS, so a newly added
+    /// secret field can never be exposed through the UI by omission.
+    #[test]
+    fn registry_covers_every_secret_looking_field() {
+        fn looks_secret(name: &str) -> bool {
+            let n = name.to_ascii_lowercase();
+            (n.ends_with("key") && n != "key_hint" && !n.ends_with("per_key"))
+                || n.ends_with("token")
+                || n.ends_with("password")
+                || n.ends_with("secret")
+                || n == "webhook_url"
+        }
+        fn covered(path: &[String]) -> bool {
+            SECRET_PATHS.iter().any(|p| {
+                p.len() == path.len()
+                    && p.iter()
+                        .zip(path)
+                        .all(|(a, b)| *a == "*" || *a == b.as_str())
+            }) || REMOVED_PATHS
+                .iter()
+                .any(|p| p.len() == path.len() && p.iter().zip(path).all(|(a, b)| *a == b.as_str()))
+        }
+        fn walk(v: &serde_json::Value, path: &mut Vec<String>, missing: &mut Vec<String>) {
+            if let Some(obj) = v.as_object() {
+                for (k, child) in obj {
+                    path.push(k.clone());
+                    if child.is_object() {
+                        walk(child, path, missing);
+                    } else if looks_secret(k) && !covered(path) {
+                        missing.push(path.join("."));
+                    }
+                    path.pop();
+                }
+            }
+        }
+        let mut c = AegisConfig::default();
+        // Ensure the per-feed api_key shape is present in the walk.
+        c.threat_intel.feeds.insert(
+            "probe".into(),
+            FeedConfig {
+                url: "https://feed.invalid".into(),
+                enabled: true,
+                weight: 1,
+                api_key: Some(String::new()),
+                min_confidence: None,
+            },
+        );
+        let v = serde_json::to_value(&c).unwrap();
+        let mut missing = Vec::new();
+        walk(&v, &mut Vec::new(), &mut missing);
+        assert!(
+            missing.is_empty(),
+            "secret-looking fields not in SECRET_PATHS: {missing:?}"
+        );
     }
 }
