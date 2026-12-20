@@ -692,9 +692,10 @@ unowned files in `/usr/bin`/`/usr/sbin`/PAM directories, an `ld.so.preload`, ext
 
 High and Critical findings also pop up on the desktop. Masked units (`-> /dev/null`), links to package
 units and snapd's own units are ignored. A unit counts as snapd's only by its content, never by a marker
-in it: an image mount whose `What=/var/lib/snapd/snaps/<name>_<rev>.snap` matches
-`Where=/snap/<name>/<rev>`, or a service that only runs `/usr/bin/snap`, without its own environment.
-A snapd mount-control bind into `/var/snap` is reported at Low. Without dpkg (non-Debian systems), binaries are
+in it. It may use only the keys snapd writes, and every command must be `/usr/bin/snap run ...`.
+An image mount must be a read-only `/var/lib/snapd/snaps/<name>_<rev>.snap` at `/snap/<name>/<rev>`,
+for a revision that `snap list --all` shows. Anything else is judged like any other unit. A snapd
+mount-control bind into `/var/snap`, or a revision snapd does not list, is reported at Low. Without dpkg (non-Debian systems), binaries are
 not watched; the persistence files still are. `mode = "classic"` restores the old behaviour.
 
 **Limits:** a root attacker who rewrites a file *and* its md5sums *and* touches dpkg.log during a package

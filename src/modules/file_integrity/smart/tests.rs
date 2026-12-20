@@ -104,6 +104,15 @@ impl Fx {
             Vec::new(),
             Vec::new(),
         )
+        // What `snap list --all` would show on this fake system.
+        .with_snap_list(Box::new(|| {
+            Some(
+                [("core22", "1234"), ("code", "286"), ("code", "287")]
+                    .iter()
+                    .map(|(n, r)| (n.to_string(), r.to_string()))
+                    .collect(),
+            )
+        }))
     }
 }
 
@@ -371,7 +380,8 @@ fn snapd_units_masks_and_package_unit_links_are_silent() {
     std::fs::write(
         sys.join("snap-core22-1234.mount"),
         "[Unit]\nDescription=Mount unit for core22\n[Mount]\n\
-         What=/var/lib/snapd/snaps/core22_1234.snap\nWhere=/snap/core22/1234\n",
+         What=/var/lib/snapd/snaps/core22_1234.snap\nWhere=/snap/core22/1234\n\
+         Type=squashfs\nOptions=nodev,ro,x-gdu.hide,x-gvfs-hide\n",
     )
     .unwrap();
     std::os::unix::fs::symlink("/dev/null", sys.join("apport.service")).unwrap();
@@ -399,7 +409,8 @@ fn snap_refresh_is_silent_but_fake_snap_units_are_not() {
     let fx = Fx::new();
     let sys = fx.p("etc/systemd/system");
     let mount = "[Unit]\nDescription=Mount unit for code, revision 286\n[Mount]\n\
-                 What=/var/lib/snapd/snaps/code_286.snap\nWhere=/snap/code/286\nType=squashfs\n";
+                 What=/var/lib/snapd/snaps/code_286.snap\nWhere=/snap/code/286\nType=squashfs\n\
+                 Options=nodev,ro,x-gdu.hide,x-gvfs-hide\nLazyUnmount=yes\n";
     std::fs::write(sys.join("snap-code-286.mount"), mount).unwrap();
     let s = fx.scanner();
     s.scan();
@@ -461,8 +472,61 @@ fn snap_unit_lookalikes_are_judged_like_any_unit() {
         std::fs::write(&p, body).unwrap();
         snapd_unit(&p)
     };
-    let img = "[Mount]\nWhat=/var/lib/snapd/snaps/code_286.snap\nWhere=/snap/code/286\n";
-    assert_eq!(w("snap-code-286.mount", img), SnapUnit::Image);
+    let img = "[Mount]\nWhat=/var/lib/snapd/snaps/code_286.snap\nWhere=/snap/code/286\n\
+               Type=squashfs\nOptions=nodev,ro\n";
+    let code = SnapUnit::Image("code".into(), "286".into());
+    assert_eq!(w("snap-code-286.mount", img), code);
+    // Writable, or with device nodes allowed: not snapd's.
+    assert_eq!(
+        w("snap-c-1.mount", &img.replace("nodev,ro", "nodev")),
+        SnapUnit::No
+    );
+    assert_eq!(
+        w("snap-c-2.mount", &img.replace("nodev,ro", "ro")),
+        SnapUnit::No
+    );
+    // A key snapd never writes.
+    assert_eq!(
+        w("snap-c-3.mount", &format!("{img}ExecMount=/tmp/x\n")),
+        SnapUnit::No
+    );
+    let svc = "[Unit]\nX-Snappy=yes\n[Service]\nExecStart=/usr/bin/snap run a.b\n";
+    assert_eq!(w("snap.a.b.service", svc), SnapUnit::Service);
+    for extra in [
+        "ExecStartPre=/usr/bin/snap run a.b\n",
+        "RootDirectory=/tmp/root\n",
+        "BindReadOnlyPaths=/tmp:/usr/bin\n",
+        "Environment=LD_PRELOAD=/tmp/x.so\n",
+    ] {
+        assert_eq!(
+            w("snap.a.c.service", &format!("{svc}{extra}")),
+            SnapUnit::No,
+            "{extra}"
+        );
+    }
+    // A continuation line smuggles a second command past a line-based check.
+    assert_eq!(
+        w(
+            "snap.a.d.service",
+            "[Unit]\nX-Snappy=yes\n[Service]\nExecStart=/usr/bin/snap run a.b \\\n  ; /tmp/evil\n"
+        ),
+        SnapUnit::No
+    );
+    // Only `snap run`, and no `;` separated second command.
+    assert_eq!(
+        w(
+            "snap.a.e.service",
+            &svc.replace("snap run a.b", "snap install evil")
+        ),
+        SnapUnit::No
+    );
+    assert_eq!(
+        w(
+            "snap.a.f.service",
+            &svc.replace("run a.b", "run a.b ; /tmp/evil")
+        ),
+        SnapUnit::No
+    );
     // What and Where must agree.
     assert_eq!(
         w(
@@ -488,10 +552,42 @@ fn snap_unit_lookalikes_are_judged_like_any_unit() {
     assert_eq!(
         w(
             "snap-x-1.mount",
-            "[Mount]\nWhat=/var/lib/snapd/snaps/uv_dev_7.snap\nWhere=/snap/uv_dev/7\n"
+            "[Mount]\nWhat=/var/lib/snapd/snaps/uv_dev_7.snap\nWhere=/snap/uv_dev/7\n\
+             Type=squashfs\nOptions=nodev,ro\n"
         ),
-        SnapUnit::Image
+        SnapUnit::Image("uv_dev".into(), "7".into())
     );
+}
+
+#[test]
+fn snap_image_unknown_to_snapd_is_reported_low() {
+    let fx = Fx::new();
+    let s = fx.scanner();
+    s.scan();
+    tick();
+    std::fs::write(
+        fx.p("etc/systemd/system/snap-certbot-9999.mount"),
+        "[Mount]\nWhat=/var/lib/snapd/snaps/certbot_9999.snap\nWhere=/snap/certbot/9999\n\
+         Type=squashfs\nOptions=nodev,ro\n",
+    )
+    .unwrap();
+    let ev = s.scan();
+    assert_eq!(
+        summary(&ev),
+        vec![(ThreatType::PersistenceChange, ThreatSeverity::Low)]
+    );
+    assert!(ev[0].description.contains("does not show that revision"));
+}
+
+#[test]
+fn snap_list_parsing() {
+    let out = "Name       Version  Rev    Tracking       Publisher   Notes\n\
+               astral-uv  0.13.15  1885   latest/stable  lengau*     classic\n\
+               bare       1.0      5      latest/stable  canonical** base\n";
+    let set = parse_snap_list(out);
+    assert!(set.contains(&("astral-uv".to_string(), "1885".to_string())));
+    assert!(set.contains(&("bare".to_string(), "5".to_string())));
+    assert_eq!(set.len(), 2);
 }
 
 #[test]
@@ -656,10 +752,11 @@ fn real_system_smoke() {
     for e in std::fs::read_dir("/etc/systemd/system").unwrap().flatten() {
         let p = e.path();
         if snap_unit_name(&p) && p.is_file() && !p.is_symlink() {
-            if snapd_unit(&p) != SnapUnit::No {
+            let u = snapd_unit(&p);
+            if s.snapd_trusted(&u) || u == SnapUnit::MountControl {
                 ok += 1;
             } else {
-                bad.push(p);
+                bad.push((p, u));
             }
         }
     }
