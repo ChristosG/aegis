@@ -93,6 +93,9 @@ pub enum SkipReason {
     Disabled,
     NoApiKey,
     NoSourceIp,
+    /// Threat type not in `report_threat_types` (spoofable or not an
+    /// observed inbound attack).
+    ThreatTypeNotAllowed,
     BelowMinSeverity,
     BlockNotInstalled,
     NotPublicIp,
@@ -415,6 +418,10 @@ pub fn decide(
     let Some(raw_ip) = event.source_ip else {
         return Decision::Skip(SkipReason::NoSourceIp);
     };
+    let key = threat_key(event);
+    if !cfg.report_threat_types.iter().any(|t| t.trim() == key) {
+        return Decision::Skip(SkipReason::ThreatTypeNotAllowed);
+    }
     let min = ThreatSeverity::from_str_loose(&cfg.min_severity).unwrap_or(ThreatSeverity::High);
     if event.severity < min {
         return Decision::Skip(SkipReason::BelowMinSeverity);
@@ -447,7 +454,7 @@ pub fn decide(
         return Decision::Skip(SkipReason::Cooldown);
     }
     Decision::Report {
-        categories: categories_for(cfg, &threat_key(event)),
+        categories: categories_for(cfg, &key),
     }
 }
 
@@ -1118,7 +1125,7 @@ mod tests {
             d(
                 &cfg,
                 &st,
-                &event(ThreatType::PortScan, pub_ip, ThreatSeverity::Medium),
+                &event(ThreatType::BruteForce, pub_ip, ThreatSeverity::Medium),
                 true
             ),
             Decision::Skip(SkipReason::BelowMinSeverity)
@@ -1127,7 +1134,7 @@ mod tests {
             d(
                 &cfg,
                 &st,
-                &event(ThreatType::PortScan, pub_ip, ThreatSeverity::High),
+                &event(ThreatType::BruteForce, pub_ip, ThreatSeverity::High),
                 false
             ),
             Decision::Skip(SkipReason::BlockNotInstalled)
@@ -1139,11 +1146,65 @@ mod tests {
                 true,
                 &wl,
                 &st,
-                &event(ThreatType::PortScan, pub_ip, ThreatSeverity::High),
+                &event(ThreatType::BruteForce, pub_ip, ThreatSeverity::High),
                 BlockInstalled(true),
                 now()
             ),
             Decision::Skip(SkipReason::Whitelisted)
+        );
+    }
+
+    #[test]
+    fn threat_type_allowlist_gates_spoofable_and_feed_types() {
+        let cfg = enabled_cfg();
+        let st = ReporterState::default();
+        // Excluded by default: spoofable (SYN-only) and feed/outbound-derived.
+        for tt in [
+            ThreatType::PortScan,
+            ThreatType::SynFlood,
+            ThreatType::ThreatIntelMatch,
+            ThreatType::TorExit,
+            ThreatType::C2Beacon,
+            ThreatType::SuspiciousConnection,
+            ThreatType::NewOutboundDestination,
+            ThreatType::DnsTunneling,
+        ] {
+            let ev = event(tt.clone(), "45.33.32.156", ThreatSeverity::Critical);
+            assert_eq!(
+                d(&cfg, &st, &ev, true),
+                Decision::Skip(SkipReason::ThreatTypeNotAllowed),
+                "{tt:?} must not be reported by default"
+            );
+        }
+        // Allowed by default: directly observed inbound attacks.
+        for tt in [
+            ThreatType::BruteForce,
+            ThreatType::ScannerProbe,
+            ThreatType::PathTraversal,
+            ThreatType::SqlInjection,
+            ThreatType::WebDdos,
+            ThreatType::HoneypotConnection,
+        ] {
+            let ev = event(tt.clone(), "45.33.32.156", ThreatSeverity::Critical);
+            assert!(
+                matches!(d(&cfg, &st, &ev, true), Decision::Report { .. }),
+                "{tt:?} should be reportable"
+            );
+        }
+        // Operators can opt a type in (or out) explicitly.
+        let mut cfg2 = enabled_cfg();
+        cfg2.report_threat_types = vec!["port_scan".into()];
+        let ev = event(ThreatType::PortScan, "45.33.32.156", ThreatSeverity::High);
+        assert_eq!(
+            d(&cfg2, &st, &ev, true),
+            Decision::Report {
+                categories: vec![14]
+            }
+        );
+        let ev = event(ThreatType::BruteForce, "45.33.32.156", ThreatSeverity::High);
+        assert_eq!(
+            d(&cfg2, &st, &ev, true),
+            Decision::Skip(SkipReason::ThreatTypeNotAllowed)
         );
     }
 

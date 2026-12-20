@@ -99,6 +99,28 @@ fn validate_abuseipdb(config: &AegisConfig, result: &mut ValidationResult) {
             cfg.cooldown_minutes
         ));
     }
+    const SPOOFABLE_OR_INDIRECT: &[&str] = &[
+        "port_scan",
+        "syn_flood",
+        "threat_intel_match",
+        "tor_exit",
+        "c2_beacon",
+        "suspicious_connection",
+        "new_outbound_destination",
+    ];
+    for t in &cfg.report_threat_types {
+        if SPOOFABLE_OR_INDIRECT.contains(&t.trim()) {
+            result.warnings.push(format!(
+                "[abuseipdb] report_threat_types includes '{}', which may be spoofed or not an observed inbound attack; reports could hit innocent IPs",
+                t
+            ));
+        }
+    }
+    if cfg.report_threat_types.is_empty() {
+        result.warnings.push(
+            "[abuseipdb] report_threat_types is empty, so nothing will be reported".to_string(),
+        );
+    }
     for (key, cats) in &cfg.categories {
         if cats.is_empty() || cats.iter().any(|c| !(1..=23).contains(c)) {
             result.errors.push(format!(

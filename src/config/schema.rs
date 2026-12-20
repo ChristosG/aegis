@@ -1396,9 +1396,32 @@ pub struct AbuseIpdbConfig {
     pub cooldown_minutes: u32,
     /// Maximum reports per UTC day (free tier: 1000).
     pub daily_limit: u32,
+    /// Allowlist of threat-type keys that may be reported. Only directly
+    /// observed inbound attacks belong here: spoofable (port_scan, syn_flood)
+    /// and feed-derived/outbound types (threat_intel_match, tor_exit,
+    /// c2_beacon, suspicious_connection, ...) are excluded by default.
+    pub report_threat_types: Vec<String>,
     /// Threat-type key -> AbuseIPDB category ids. Keys missing here fall
     /// back to the built-in defaults, then to `unknown`.
     pub categories: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+/// Default `report_threat_types`: observed, non-spoofable inbound attacks.
+pub fn default_abuseipdb_report_types() -> Vec<String> {
+    [
+        "brute_force",
+        "ssh_protocol_probe",
+        "scanner_probe",
+        "sensitive_file_probe",
+        "path_traversal",
+        "sqli_attempt",
+        "web_ddos",
+        "honeypot_connection",
+        "reputation_block",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 /// Built-in AbuseIPDB category mapping (https://www.abuseipdb.com/categories).
@@ -1414,6 +1437,7 @@ pub fn default_abuseipdb_categories() -> std::collections::BTreeMap<String, Vec<
         ("ssh_protocol_probe", vec![22, 14]),
         ("honeypot_connection", vec![14, 15]),
         ("threat_intel_match", vec![15]),
+        ("reputation_block", vec![15]),
         ("unknown", vec![15]),
     ]
     .into_iter()
@@ -1430,6 +1454,7 @@ impl Default for AbuseIpdbConfig {
             report_on_block_only: true,
             cooldown_minutes: 15,
             daily_limit: 1000,
+            report_threat_types: default_abuseipdb_report_types(),
             categories: default_abuseipdb_categories(),
         }
     }
@@ -1590,6 +1615,21 @@ log_level = "debug"
         assert_eq!(config.abuseipdb.daily_limit, 1000);
         assert_eq!(config.abuseipdb.categories["brute_force"], vec![18, 22]);
         assert_eq!(config.abuseipdb.categories["unknown"], vec![15]);
+        let types = &config.abuseipdb.report_threat_types;
+        for allowed in ["brute_force", "sqli_attempt", "honeypot_connection"] {
+            assert!(types.iter().any(|t| t == allowed), "{allowed}");
+        }
+        for excluded in [
+            "port_scan",
+            "syn_flood",
+            "threat_intel_match",
+            "tor_exit",
+            "c2_beacon",
+            "suspicious_connection",
+            "new_outbound_destination",
+        ] {
+            assert!(!types.iter().any(|t| t == excluded), "{excluded}");
+        }
     }
 
     #[test]

@@ -368,9 +368,25 @@ report_on_block_only = true
 cooldown_minutes = 15
 # Maximum reports per UTC day (AbuseIPDB free tier allows 1000)
 daily_limit = 1000
+# Only these threat types are ever reported: attacks observed directly on this
+# host. Deliberately excluded: port_scan and syn_flood (SYN-only, the source IP
+# can be spoofed), threat_intel_match and tor_exit (feed-derived, often
+# outbound), c2_beacon, suspicious_connection and other outbound detections.
+report_threat_types = [
+    "brute_force",
+    "ssh_protocol_probe",
+    "scanner_probe",
+    "sensitive_file_probe",
+    "path_traversal",
+    "sqli_attempt",
+    "web_ddos",
+    "honeypot_connection",
+    "reputation_block",
+]
 
 # Threat type -> AbuseIPDB category ids (https://www.abuseipdb.com/categories).
 # Types not listed here use the built-in defaults, then "unknown".
+# A mapping alone does not enable reporting: report_threat_types gates it.
 [abuseipdb.categories]
 brute_force = [18, 22]
 port_scan = [14]
@@ -382,6 +398,7 @@ web_ddos = [4, 21]
 ssh_protocol_probe = [22, 14]
 honeypot_connection = [14, 15]
 threat_intel_match = [15]
+reputation_block = [15]
 unknown = [15]
 
 [anomaly]
