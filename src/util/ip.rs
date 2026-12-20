@@ -122,14 +122,21 @@ pub fn is_whitelisted(ip: &IpAddr, whitelist: &[IpNet]) -> bool {
 }
 
 /// Parse a list of CIDR strings into IpNet values, skipping any that fail to parse.
+///
+/// Plain addresses (`"203.0.113.5"`) are accepted as host networks. Config
+/// validation has always accepted them, but before v4 they were silently
+/// dropped here, so a whitelisted plain IP was not actually protected.
 pub fn parse_whitelist(cidrs: &[String]) -> Vec<IpNet> {
     cidrs
         .iter()
         .filter_map(|s| {
-            parse_cidr(s).ok().or_else(|| {
-                tracing::warn!(cidr = %s, "Skipping invalid whitelist CIDR");
-                None
-            })
+            parse_cidr(s)
+                .ok()
+                .or_else(|| parse_ip(s).ok().map(IpNet::from))
+                .or_else(|| {
+                    tracing::warn!(cidr = %s, "Skipping invalid whitelist CIDR");
+                    None
+                })
         })
         .collect()
 }
@@ -245,6 +252,15 @@ mod tests {
         let cidrs = vec!["10.0.0.0/8".into(), "invalid".into(), "::1/128".into()];
         let nets = parse_whitelist(&cidrs);
         assert_eq!(nets.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_whitelist_accepts_plain_ips() {
+        let nets = parse_whitelist(&["203.0.113.5".into(), "2001:db8::1".into()]);
+        assert_eq!(nets.len(), 2);
+        assert!(is_whitelisted(&"203.0.113.5".parse().unwrap(), &nets));
+        assert!(!is_whitelisted(&"203.0.113.6".parse().unwrap(), &nets));
+        assert!(is_whitelisted(&"2001:db8::1".parse().unwrap(), &nets));
     }
 
     // -----------------------------------------------------------------------

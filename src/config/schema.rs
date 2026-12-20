@@ -325,7 +325,10 @@ pub struct NetworkConfig {
     /// v4 WP-D: process names (from `/proc/<pid>/comm`, case-insensitive)
     /// whose new outbound destinations never produce a "New Outbound
     /// Destination" event. An entry ending in `*` is a prefix match
-    /// (`guardian-*` matches `guardian-2.10.8`). Production showed ~34K of
+    /// (`guardian-*` matches `guardian-2.10.8`). The ignore applies only
+    /// when the process's executable is a root-owned system binary whose
+    /// basename matches the comm (or an entry) and is not an interpreter
+    /// or loader (comm is spoofable). Production showed ~34K of
     /// these events per two months from browsers, IDEs and chat apps.
     /// Only the new-outbound detector honours this list: C2 beacon,
     /// suspicious-outbound and threat-intel checks still see these processes.
@@ -493,20 +496,32 @@ pub struct ProcessConfig {
     #[serde(default)]
     pub strict_under_dev_tools: bool,
     /// v4 WP-D: regexes matched against a process's executable path
-    /// (` (deleted)` suffix stripped). A match means the binary is a known
-    /// build/test artefact (e.g. `go test` binaries in `/tmp/go-build*/`) and
-    /// it is never flagged as a suspicious binary. Honoured only for root and
-    /// login users (uid >= UID_MIN), not for service accounts, so a
-    /// compromised daemon cannot hide a payload by naming its directory
-    /// `/tmp/go-build1/`. Invalid regexes are rejected by config validation
-    /// and skipped at runtime.
+    /// (` (deleted)` suffix stripped) for build/test artefacts such as
+    /// `go test` binaries in `/tmp/go-build*/`. Because /tmp is
+    /// world-writable a path match alone proves nothing: the binary is
+    /// treated as a build artefact only if (i) the process is root or a
+    /// login user, (ii) the binary AND its directory are owned by the
+    /// process uid, and (iii) a build tool (go, cargo, rustc, pytest, bazel,
+    /// nix) is an ancestor whose exe basename matches its comm and whose
+    /// exe is a root-owned system binary or, owned by the same uid, lives in
+    /// ~/.cargo/bin, ~/.rustup/toolchains, ~/go, ~/sdk or ~/.local/go. Verified artefacts produce an Info, log-only
+    /// event tagged `benign_build_artifact: true`; anything else is checked
+    /// normally. Invalid regexes are rejected by config validation and
+    /// skipped at runtime.
     #[serde(default = "default_benign_exec_patterns")]
     pub benign_exec_patterns: Vec<String>,
     /// v4 WP-D: never auto-kill a login user's (UID_MIN <= uid <= UID_MAX
-    /// from /etc/login.defs) process that descends from an interactive
-    /// session (gnome-session, systemd --user, sshd, login, tmux, screen,
-    /// code, claude, cursor, terminal emulators). The detection still fires
-    /// but is demoted to Medium/alert with `protected_user_session: true`.
+    /// from /etc/login.defs) suspicious-binary process that descends from an
+    /// interactive session (gnome-session, gnome-shell, plasmashell, tmux,
+    /// screen, code, claude, cursor, terminal emulators). A session ancestor
+    /// only counts if its executable is a root-owned system binary whose
+    /// basename matches its comm (comm can be spoofed) and is not an
+    /// interpreter. Any sshd ancestor anywhere in the chain disables the
+    /// protection (stolen credentials must not buy it), and
+    /// `systemd --user` is not a session (`systemd-run --user`). Reverse
+    /// shells and crypto miners are high-confidence and stay kill-bound.
+    /// The detection still fires but is demoted to Medium/alert with
+    /// `protected_user_session: true`.
     #[serde(default = "default_true")]
     pub protect_user_sessions: bool,
 }
@@ -672,6 +687,12 @@ pub struct AuthConfig {
     /// many days (never auto-blocked). Loopback and private IPs never become
     /// trusted. 0 disables the feature.
     pub trust_successful_logins_days: u64,
+    /// Low-and-slow brute force: weighted attempts per IP within
+    /// `slow_brute_force_window` (attempts against invalid/disallowed users
+    /// or root weigh 2). 0 disables.
+    pub slow_brute_force_threshold: u32,
+    /// Window for the low-and-slow detector ("24h", "2d", "3600s", ...).
+    pub slow_brute_force_window: String,
 }
 
 impl Default for AuthConfig {
@@ -686,6 +707,8 @@ impl Default for AuthConfig {
             journald: "auto".into(),
             journald_matches: vec!["_COMM=sshd".into(), "_COMM=sshd-session".into()],
             trust_successful_logins_days: 30,
+            slow_brute_force_threshold: 8,
+            slow_brute_force_window: "24h".into(),
         }
     }
 }
@@ -909,7 +932,9 @@ pub struct ResponseConfig {
     pub default_block_duration: String,
     /// Maximum firewall rules in the AEGIS_BLOCK chain.
     pub max_firewall_rules: u32,
-    /// Firewall backend: "iptables", "nftables", or "ufw".
+    /// Firewall backend: "auto" (default: "nftset" when `nft list tables`
+    /// works, else "iptables"), "nftset", "iptables", "nftables" (legacy
+    /// per-rule chain), or "ufw".
     pub firewall_backend: String,
     /// CIDR ranges that must never be blocked.
     pub whitelist: Vec<String>,
@@ -977,6 +1002,97 @@ pub struct ResponseConfig {
     /// is unavailable. Default true.
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
+    /// v4 (WP-A): CIDRs never auto-blocked for INBOUND threat types. The
+    /// default is Cloudflare's published edge ranges, because sites proxied
+    /// through Cloudflare see every visitor as a Cloudflare IP. Also loaded
+    /// into the nftset `allow4`/`allow6` sets.
+    #[serde(default = "default_inbound_never_block")]
+    pub inbound_never_block: Vec<String>,
+    /// v4 (WP-A): PTR domain suffixes of search-engine crawlers that are
+    /// exempt from inbound auto-blocks after reverse + forward DNS
+    /// verification.
+    #[serde(default = "default_verified_crawler_domains")]
+    pub verified_crawler_domains: Vec<String>,
+    /// v4 (WP-A, nftset only): preemptively drop new inbound connections
+    /// from high-weight threat-feed CIDRs.
+    #[serde(default = "default_true")]
+    pub preemptive_feed_block: bool,
+    /// Minimum feed weight for preemptive blocking (90 = firehol_level1
+    /// and spamhaus_drop with the shipped weights).
+    #[serde(default = "default_preemptive_min_weight")]
+    pub preemptive_min_weight: u32,
+    /// Cap on CIDRs loaded into feed4 + feed6.
+    #[serde(default = "default_preemptive_max_entries")]
+    pub preemptive_max_entries: usize,
+    /// v4 (WP-A, nftset only): kernel-side port-scan detection.
+    #[serde(default = "default_true")]
+    pub port_scan_kernel_detect: bool,
+    /// Distinct destination ports within 60 s that make a `port_scan`.
+    #[serde(default = "default_port_scan_distinct_ports")]
+    pub port_scan_distinct_ports: usize,
+}
+
+/// Cloudflare edge ranges (https://www.cloudflare.com/ips-v4 and ips-v6).
+pub fn default_inbound_never_block() -> Vec<String> {
+    [
+        "173.245.48.0/20",
+        "103.21.244.0/22",
+        "103.22.200.0/22",
+        "103.31.4.0/22",
+        "141.101.64.0/18",
+        "108.162.192.0/18",
+        "190.93.240.0/20",
+        "188.114.96.0/20",
+        "197.234.240.0/22",
+        "198.41.128.0/17",
+        "162.158.0.0/15",
+        "104.16.0.0/13",
+        "104.24.0.0/14",
+        "172.64.0.0/13",
+        "131.0.72.0/22",
+        "2400:cb00::/32",
+        "2606:4700::/32",
+        "2803:f800::/32",
+        "2405:b500::/32",
+        "2405:8100::/32",
+        "2a06:98c0::/29",
+        "2c0f:f248::/32",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Crawler PTR suffixes. Deliberately NOT `googleusercontent.com` (Google
+/// Cloud customer VMs).
+pub fn default_verified_crawler_domains() -> Vec<String> {
+    [
+        ".googlebot.com",
+        ".google.com",
+        ".search.msn.com",
+        ".applebot.apple.com",
+        ".crawl.yahoo.net",
+        ".yandex.com",
+        ".yandex.ru",
+        ".yandex.net",
+        ".baidu.com",
+        ".baidu.jp",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn default_preemptive_min_weight() -> u32 {
+    90
+}
+
+fn default_preemptive_max_entries() -> usize {
+    200_000
+}
+
+fn default_port_scan_distinct_ports() -> usize {
+    15
 }
 
 impl Default for ResponseConfig {
@@ -1017,7 +1133,7 @@ impl Default for ResponseConfig {
             max_blocks_per_minute: 100,
             default_block_duration: "24h".into(),
             max_firewall_rules: 10_000,
-            firewall_backend: "iptables".into(),
+            firewall_backend: "auto".into(),
             whitelist: vec![
                 "127.0.0.0/8".into(),
                 "::1/128".into(),
@@ -1035,6 +1151,13 @@ impl Default for ResponseConfig {
             auto_reconcile_firewall: default_auto_reconcile_firewall(),
             reconcile_interval_minutes: default_reconcile_interval_minutes(),
             desktop_notifications: true,
+            inbound_never_block: default_inbound_never_block(),
+            verified_crawler_domains: default_verified_crawler_domains(),
+            preemptive_feed_block: true,
+            preemptive_min_weight: default_preemptive_min_weight(),
+            preemptive_max_entries: default_preemptive_max_entries(),
+            port_scan_kernel_detect: true,
+            port_scan_distinct_ports: default_port_scan_distinct_ports(),
         }
     }
 }

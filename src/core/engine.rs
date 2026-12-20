@@ -70,8 +70,18 @@ impl Engine {
             &config.network.excluded_destinations,
         );
         let alert_manager = AlertManager::new(config.alerting.clone());
-        let enabled_modules = modules::create_modules(&config);
         let abuseipdb = crate::alerting::abuseipdb::AbuseIpdbReporter::new(&data_dir);
+        let mut enabled_modules = modules::create_modules(&config);
+        // v4 WP-A: the nftset backend's companion (feed sets + kernel
+        // port-scan detection) runs whenever nftset is active.
+        if response_engine.firewall_backend_name() == "nftset" {
+            enabled_modules.push(Arc::new(
+                modules::kernel_guard::KernelGuardModule::from_config(
+                    &config,
+                    crate::response::runner::system_runner(),
+                ),
+            ));
+        }
 
         info!(
             module_count = enabled_modules.len(),
@@ -82,7 +92,11 @@ impl Engine {
         // Build initial state and try to load persisted block list.
         let mut initial_state = AppState::with_config(config.clone());
         let storage = Storage::new(&data_dir);
-        if let Ok(blocked) = storage.load_block_list() {
+        let block_list = storage.load_block_list();
+        // Non-empty persisted list = we are looking at the daemon's real
+        // data_dir (guards the legacy migration below).
+        let block_list_present = matches!(&block_list, Ok(m) if !m.is_empty());
+        if let Ok(blocked) = block_list {
             if !blocked.is_empty() {
                 // Filter out expired blocks before restoring.
                 let now = chrono::Utc::now();
@@ -126,15 +140,9 @@ impl Engine {
                         "Restoring {} blocked IP(s) from disk",
                         active.len()
                     );
-                    // Re-apply firewall rules for persisted blocks.
-                    let mut restored = 0u32;
-                    for ip in active.keys() {
-                        if let Err(e) = response_engine.block_ip_firewall(ip) {
-                            warn!(ip = %ip, error = %e, "Failed to restore firewall block");
-                        } else {
-                            restored += 1;
-                        }
-                    }
+                    // Re-apply firewall rules for persisted blocks, with
+                    // their remaining duration (nftset: one transaction).
+                    let restored = response_engine.restore_firewall_blocks(&active);
                     info!(restored, "Restored firewall rules for blocked IPs");
                     initial_state.blocked_ips = active;
                 }
@@ -144,6 +152,15 @@ impl Engine {
         // v4 WP-C: reputation scores survive restarts (data_dir/reputation.json).
         initial_state.reputation =
             crate::core::reputation::ReputationEngine::load(config.reputation.clone(), &data_dir);
+
+        // v4 WP-A: move a legacy iptables AEGIS_BLOCK chain into the nftset
+        // sets (still-active IPs only), then delete it. No-op for other
+        // backends and once migrated. Skipped if the block list is missing,
+        // empty or unreadable: without it every legacy rule would look like
+        // an orphan and be dropped.
+        if block_list_present {
+            let _ = response_engine.migrate_legacy_firewall(&initial_state.blocked_ips);
+        }
 
         // Restore strike history for repeat offender tracking.
         match storage.load_strike_history() {
@@ -239,7 +256,11 @@ impl Engine {
 
     /// Block an IP manually (CLI). Adds firewall rule, updates state, persists.
     pub async fn cli_block_ip(&self, entry: crate::core::state::BlockEntry) -> Result<()> {
-        if let Err(e) = self.response_engine.block_ip_firewall(&entry.ip) {
+        let duration = crate::response::remaining_duration(&entry);
+        if let Err(e) = self
+            .response_engine
+            .block_ip_firewall_for(&entry.ip, duration)
+        {
             warn!(ip = %entry.ip, error = %e, "Firewall block failed (may need root)");
         }
         let mut state = self.state.write().await;
@@ -588,7 +609,15 @@ impl Engine {
                     {
                         let mut state = self.state.write().await;
                         let evicted = state.cap_threats();
-                        let expired = state.expire_blocks();
+                        // v4 F3 fix: remove expired blocks from the firewall
+                        // too, not just from state (any backend).
+                        let expired_ips = state.expire_blocks_collect();
+                        for ip in &expired_ips {
+                            if let Err(e) = self.response_engine.unblock_ip_firewall(ip) {
+                                tracing::debug!(ip = %ip, error = %e, "Expired block not removed from firewall (already gone?)");
+                            }
+                        }
+                        let expired = expired_ips.len();
                         if evicted > 0 {
                             info!(evicted, "Housekeeping: trimmed in-memory threats");
                         }
@@ -761,21 +790,28 @@ impl Engine {
         // Auto-respond if the response engine is enabled.
         if self.config.response.enabled {
             let action = self.response_engine.determine_action(&threat);
-            if self.downgrade_if_trusted(&mut threat, &action) {
+            let trust = self.apply_trust(&mut threat, &action);
+            if matches!(trust, TrustOutcome::BlockSkipped) {
                 println!(
                     "    {} trusted IP, block skipped",
                     "RESPONSE:".yellow().bold()
                 );
             } else if action != ResponseAction::Log {
+                // v4: crawler rDNS verification happens before the state
+                // lock is taken (bounded, cached 24 h).
+                self.response_engine
+                    .prefetch_crawler_verification(&threat)
+                    .await;
                 let mut state = self.state.write().await;
                 let was_blocked = threat.source_ip.is_some_and(|ip| state.is_ip_blocked(&ip));
-                match self.response_engine.respond(&threat, &mut state).await {
+                let subject = trust.subject().unwrap_or(&threat);
+                match self.response_engine.respond(subject, &mut state).await {
                     Ok(msg) => {
                         info!(action = %msg, "Auto-response executed");
                         threat.auto_responded = true;
                         threat
                             .details
-                            .insert("response_action".to_string(), format!("{}", action));
+                            .insert("response_action".to_string(), trust.action_label(&action));
                         println!("    {} {}", "RESPONSE:".green().bold(), msg);
                         // WP-E: fire-and-forget AbuseIPDB report (opt-in). A
                         // block "installed" iff the IP became blocked just now.
@@ -851,11 +887,13 @@ impl Engine {
 
         for threat in threats.iter_mut() {
             let action = self.response_engine.determine_action(threat);
-            if action == ResponseAction::Log || self.downgrade_if_trusted(threat, &action) {
+            let trust = self.apply_trust(threat, &action);
+            if action == ResponseAction::Log || matches!(trust, TrustOutcome::BlockSkipped) {
                 continue;
             }
 
-            match self.response_engine.respond(threat, &mut state).await {
+            let subject = trust.subject().unwrap_or(threat);
+            match self.response_engine.respond(subject, &mut state).await {
                 Ok(msg) => {
                     info!(
                         threat_id = %threat.id,
@@ -865,7 +903,7 @@ impl Engine {
                     threat.auto_responded = true;
                     threat
                         .details
-                        .insert("response_action".to_string(), format!("{}", action));
+                        .insert("response_action".to_string(), trust.action_label(&action));
                 }
                 Err(e) => {
                     error!(
@@ -879,27 +917,37 @@ impl Engine {
     }
 
     /// v4 WP-B: a source IP with a recent successful SSH login from a public
-    /// address is never auto-blocked. When `action` would block, tag the
-    /// threat (`trusted_ip: true`, `response_action: alert`) and return true
-    /// so the caller skips the response engine; the alert path still runs.
-    fn downgrade_if_trusted(&self, threat: &mut ThreatEvent, action: &ResponseAction) -> bool {
+    /// address (journald-attested, see `util::trusted_ips`) is never
+    /// auto-blocked. Only the AUTO-BLOCK part of a decision is affected:
+    /// * `Block` -> skipped; the threat is tagged `trusted_ip: true`,
+    ///   `response_action: alert`, and alerting still runs.
+    /// * `BlockAndKill` -> the kill still runs, on a copy of the threat
+    ///   without `source_ip` (so the response engine cannot block it);
+    ///   tagged `trusted_ip: true`, `response_action: kill`.
+    /// * Every other action, and untrusted IPs, are unchanged.
+    fn apply_trust(&self, threat: &mut ThreatEvent, action: &ResponseAction) -> TrustOutcome {
         if !matches!(action, ResponseAction::Block | ResponseAction::BlockAndKill) {
-            return false;
+            return TrustOutcome::Untrusted;
         }
         let Some(ip) = threat.source_ip else {
-            return false;
+            return TrustOutcome::Untrusted;
         };
         if !self.trusted_ips.is_trusted(&ip) {
-            return false;
+            return TrustOutcome::Untrusted;
         }
-        info!(ip = %ip, threat_type = %threat.threat_type, "Trusted IP (recent successful login): block downgraded to alert");
+        info!(ip = %ip, threat_type = %threat.threat_type, action = %action, "Trusted IP (recent successful login): auto-block suppressed");
         threat
             .details
             .insert("trusted_ip".to_string(), "true".to_string());
+        if *action == ResponseAction::BlockAndKill {
+            let mut kill_only = threat.clone();
+            kill_only.source_ip = None;
+            return TrustOutcome::KillOnly(Box::new(kill_only));
+        }
         threat
             .details
             .insert("response_action".to_string(), "alert".to_string());
-        true
+        TrustOutcome::BlockSkipped
     }
 
     /// Save the current block list to disk.
@@ -909,6 +957,34 @@ impl Engine {
             warn!(error = %e, "Failed to persist block list to disk");
         } else if !state.blocked_ips.is_empty() {
             info!(count = state.blocked_ips.len(), "Block list saved to disk");
+        }
+    }
+}
+
+/// Result of the trusted-IP check for one response decision.
+enum TrustOutcome {
+    /// Not trusted (or not a blocking action): respond normally.
+    Untrusted,
+    /// Trusted IP and a plain `Block`: skip the response engine.
+    BlockSkipped,
+    /// Trusted IP and `BlockAndKill`: respond with this IP-less copy so only
+    /// the kill runs.
+    KillOnly(Box<ThreatEvent>),
+}
+
+impl TrustOutcome {
+    /// The event to hand to the response engine instead of the original.
+    fn subject(&self) -> Option<&ThreatEvent> {
+        match self {
+            TrustOutcome::KillOnly(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    fn action_label(&self, action: &ResponseAction) -> String {
+        match self {
+            TrustOutcome::KillOnly(_) => ResponseAction::Kill.to_string(),
+            _ => action.to_string(),
         }
     }
 }
@@ -1031,8 +1107,13 @@ mod tests {
         store.mark(trusted, "chris", Utc::now(), 30);
         store.save(&TrustedIps::path_in(tmp.path())).unwrap();
 
-        let mut t = ThreatEvent::new(ThreatType::BruteForce, "auth", "bf").with_source_ip(trusted);
-        assert!(engine.downgrade_if_trusted(&mut t, &ResponseAction::Block));
+        let bf = |ip| ThreatEvent::new(ThreatType::BruteForce, "auth", "bf").with_source_ip(ip);
+
+        let mut t = bf(trusted);
+        assert!(matches!(
+            engine.apply_trust(&mut t, &ResponseAction::Block),
+            TrustOutcome::BlockSkipped
+        ));
         assert_eq!(
             t.details.get("trusted_ip").map(String::as_str),
             Some("true")
@@ -1042,11 +1123,37 @@ mod tests {
             Some("alert")
         );
 
+        // BlockAndKill: only the block is suppressed; the kill runs on an
+        // IP-less copy.
+        let mut t = bf(trusted);
+        let out = engine.apply_trust(&mut t, &ResponseAction::BlockAndKill);
+        let subject = out.subject().expect("kill-only subject");
+        assert_eq!(subject.source_ip, None);
+        assert_eq!(t.source_ip, Some(trusted));
+        assert_eq!(out.action_label(&ResponseAction::BlockAndKill), "kill");
+        assert_eq!(
+            t.details.get("trusted_ip").map(String::as_str),
+            Some("true")
+        );
+
         // Non-blocking actions and untrusted IPs are untouched.
-        let mut t = ThreatEvent::new(ThreatType::BruteForce, "auth", "bf").with_source_ip(trusted);
-        assert!(!engine.downgrade_if_trusted(&mut t, &ResponseAction::Alert));
-        let mut t = ThreatEvent::new(ThreatType::BruteForce, "auth", "bf").with_source_ip(other);
-        assert!(!engine.downgrade_if_trusted(&mut t, &ResponseAction::Block));
+        for action in [
+            ResponseAction::Alert,
+            ResponseAction::Kill,
+            ResponseAction::Log,
+        ] {
+            let mut t = bf(trusted);
+            assert!(matches!(
+                engine.apply_trust(&mut t, &action),
+                TrustOutcome::Untrusted
+            ));
+            assert!(!t.details.contains_key("trusted_ip"));
+        }
+        let mut t = bf(other);
+        assert!(matches!(
+            engine.apply_trust(&mut t, &ResponseAction::Block),
+            TrustOutcome::Untrusted
+        ));
         assert!(!t.details.contains_key("trusted_ip"));
     }
 

@@ -15,7 +15,7 @@ use crate::util::ip::canonicalize;
 /// One security-relevant sshd log message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshEvent {
-    /// `Failed <method> for [invalid user ]<user> from <ip> port <n>`.
+    /// `Failed <method> for [invalid user ]<user> from <ip> port <n> ssh2`.
     FailedAuth {
         user: String,
         ip: IpAddr,
@@ -29,6 +29,14 @@ pub enum SshEvent {
         ip: IpAddr,
         port: Option<u16>,
     },
+    /// `User <user> from <ip> not allowed because <reason>`: an existing
+    /// account rejected by AllowUsers/DenyUsers/AllowGroups/shell checks.
+    /// sshd treats the rest of the connection as an invalid user.
+    DisallowedUser {
+        user: String,
+        ip: IpAddr,
+        reason: String,
+    },
     /// Pre-auth close/disconnect of an (invalid|authenticating) user:
     /// `Connection closed by ...`, `Connection reset by ...`,
     /// `Disconnected from ...`.
@@ -36,6 +44,7 @@ pub enum SshEvent {
         user: Option<String>,
         ip: IpAddr,
         port: Option<u16>,
+        invalid_user: bool,
     },
     /// `maximum authentication attempts exceeded for ...` or
     /// `Disconnecting ... Too many authentication failures`.
@@ -43,6 +52,7 @@ pub enum SshEvent {
         user: Option<String>,
         ip: IpAddr,
         port: Option<u16>,
+        invalid_user: bool,
     },
     /// Protocol-level garbage: no identification string, bad banner,
     /// failed kex negotiation. `kex_exchange_identification` lines carry no
@@ -56,7 +66,7 @@ pub enum SshEvent {
     /// (`Connection closed by <ip> port <n>`, `Received disconnect from ...`).
     /// Not an attempt; used to attribute a pending IP-less protocol probe.
     ConnectionClosed { ip: IpAddr, port: Option<u16> },
-    /// `Accepted <method> for <user> from <ip> port <n>`.
+    /// `Accepted <method> for <user> from <ip> port <n> ssh2[: <key>]`.
     Accepted {
         user: String,
         ip: IpAddr,
@@ -71,6 +81,7 @@ impl SshEvent {
         match self {
             SshEvent::FailedAuth { ip, .. }
             | SshEvent::InvalidUser { ip, .. }
+            | SshEvent::DisallowedUser { ip, .. }
             | SshEvent::PreauthClose { ip, .. }
             | SshEvent::MaxAuthExceeded { ip, .. }
             | SshEvent::ConnectionClosed { ip, .. }
@@ -89,6 +100,7 @@ impl SshEvent {
             | SshEvent::ProtocolProbe { port, .. }
             | SshEvent::ConnectionClosed { port, .. }
             | SshEvent::Accepted { port, .. } => *port,
+            SshEvent::DisallowedUser { .. } => None,
         }
     }
 }
@@ -96,6 +108,8 @@ impl SshEvent {
 struct Patterns {
     failed: Regex,
     invalid_user: Regex,
+    invalid_user_noport: Regex,
+    disallowed_user: Regex,
     preauth_close: Regex,
     max_auth: Regex,
     too_many: Regex,
@@ -104,41 +118,69 @@ struct Patterns {
     no_ident: Regex,
     bad_version: Regex,
     dispatch_fatal: Regex,
+    kex: Regex,
     conn_closed: Regex,
     received_disconnect: Regex,
+    disconnected: Regex,
     accepted: Regex,
     syslog: Regex,
 }
 
+// Security note (log-injection framing): SSH usernames are attacker
+// controlled, may contain spaces, and sshd logs up to 100 bytes of them
+// verbatim. A username such as `x from 8.8.8.8 port 22` must never make us
+// attribute the line to 8.8.8.8. Therefore every pattern below:
+//   * is anchored with `^` and `$` on the whole message body;
+//   * spells out the sshd-generated suffix (` ssh2`, ` [preauth]`,
+//     `: <reason>`) explicitly before `$`;
+//   * takes IP/port from the END of the message, with a greedy `(.*)` for
+//     any attacker-controlled text that precedes them, so the LAST
+//     `from <ip> port <n>` wins (that one is always written by sshd);
+//   * or, where the IP comes right after a fixed sshd prefix and nothing
+//     attacker controlled precedes it, takes it from there with `(\S+)`.
+// Lines that do not fit exactly are rejected.
 fn patterns() -> &'static Patterns {
     static P: OnceLock<Patterns> = OnceLock::new();
     P.get_or_init(|| {
         let re = |s: &str| Regex::new(s).expect("static sshd regex");
         Patterns {
-            // Usernames are matched greedily with `.*` and anchored on the
-            // trailing ` from <ip> port <n>` so empty names and names with
-            // spaces parse correctly.
-            failed: re(r"^Failed (\S+) for (invalid user )?(.*) from (\S+) port (\d+)(?:\s|$)"),
-            invalid_user: re(r"^Invalid user (.*) from (\S+?)(?: port (\d+))?\s*$"),
+            failed: re(
+                r"^Failed (\S+) for (invalid user )?(.*) from (\S+) port (\d+)(?: ssh2)?(?:: [A-Za-z0-9-]+ SHA256:[A-Za-z0-9+/=]+)?$",
+            ),
+            invalid_user: re(r"^Invalid user (.*) from (\S+) port (\d+)$"),
+            // OpenSSH < 7.5 had no port.
+            invalid_user_noport: re(r"^Invalid user (.*) from (\S+)$"),
+            disallowed_user: re(r"^User (\S+) from (\S+) not allowed because (.*)$"),
             preauth_close: re(
-                r"^(?:Connection (?:closed|reset) by|Disconnected from) (?:invalid|authenticating) user (.*) (\S+) port (\d+)\s*$",
+                r"^(?:Connection (?:closed|reset) by|Disconnected from) (invalid|authenticating) user (.*) (\S+) port (\d+)(?: \[preauth\])?$",
             ),
             max_auth: re(
-                r"maximum authentication attempts exceeded for (?:invalid user )?(.*) from (\S+) port (\d+)",
+                r"^(?:error: )?maximum authentication attempts exceeded for (invalid user )?(.*) from (\S+) port (\d+)(?: ssh2)?(?: \[preauth\])?$",
             ),
             too_many: re(
-                r"^Disconnecting (?:invalid|authenticating) user (.*) (\S+) port (\d+): Too many authentication failures",
+                r"^Disconnecting (invalid|authenticating) user (.*) (\S+) port (\d+): Too many authentication failures(?: \[preauth\])?$",
             ),
-            unable_negotiate: re(r"^Unable to negotiate with (\S+) port (\d+):"),
-            banner_exchange: re(r"^banner exchange: Connection from (\S+) port (\d+):"),
-            no_ident: re(r"^Did not receive identification string from (\S+?)(?: port (\d+))?\s*$"),
+            // IP directly after a fixed prefix; the client-controlled offer
+            // list follows it.
+            unable_negotiate: re(r"^Unable to negotiate with (\S+) port (\d+): .*$"),
+            banner_exchange: re(r"^banner exchange: Connection from (\S+) port (\d+): .*$"),
+            no_ident: re(r"^Did not receive identification string from (\S+)(?: port (\d+))?$"),
+            // The client version string precedes the IP: greedy, take the last.
             bad_version: re(
-                r"^Bad protocol version identification .* from (\S+?)(?: port (\d+))?\s*$",
+                r"^Bad protocol version identification '(?:.*)' from (\S+)(?: port (\d+))?$",
             ),
-            dispatch_fatal: re(r"^ssh_dispatch_run_fatal: Connection from (\S+) port (\d+):"),
-            conn_closed: re(r"^Connection (?:closed|reset) by (\S+) port (\d+)\s*$"),
-            received_disconnect: re(r"^(?:Received disconnect|Disconnected) from (\S+) port (\d+)"),
-            accepted: re(r"^Accepted (\S+) for (.*) from (\S+) port (\d+)(?:\s|$)"),
+            dispatch_fatal: re(
+                r"^ssh_dispatch_run_fatal: Connection from (\S+) port (\d+): .*$",
+            ),
+            kex: re(r"^(?:error: )?kex_exchange_identification: .*$"),
+            conn_closed: re(r"^Connection (?:closed|reset) by (\S+) port (\d+)(?: \[preauth\])?$"),
+            // The disconnect reason is client controlled but follows the IP.
+            received_disconnect: re(r"^Received disconnect from (\S+) port (\d+):\d+: .*$"),
+            disconnected: re(r"^Disconnected from (\S+) port (\d+)(?: \[preauth\])?$"),
+            // A successful login's user is a real account (no spaces).
+            accepted: re(
+                r"^Accepted (\S+) for (\S+) from (\S+) port (\d+)(?: ssh2)?(?:: .*)?$",
+            ),
             // Traditional (`Mar 12 10:15:32`) or RFC 3339 (`2026-12-20T10:15:32.123+02:00`)
             // timestamp, hostname, program[pid]: message.
             syslog: re(
@@ -160,23 +202,14 @@ fn port(m: Option<regex::Match<'_>>) -> Option<u16> {
     m.and_then(|m| m.as_str().parse().ok())
 }
 
-/// Strip the noise that wraps sshd messages: `error: ` / `fatal: ` prefixes
-/// and the ` [preauth]` suffix.
-fn normalize(msg: &str) -> &str {
-    let mut m = msg.trim();
-    for prefix in ["error: ", "fatal: ", "debug1: "] {
-        if let Some(rest) = m.strip_prefix(prefix) {
-            m = rest;
-        }
-    }
-    m.strip_suffix("[preauth]").map(str::trim_end).unwrap_or(m)
-}
-
 /// Classify one sshd MESSAGE. Returns `None` for messages that carry no
-/// security signal (session open/close, PAM chatter, ...).
+/// security signal (session open/close, PAM chatter, ...) and for lines
+/// that do not match a pattern exactly.
 pub fn classify_sshd_line(message: &str) -> Option<SshEvent> {
     let p = patterns();
-    let m = normalize(message);
+    // Only line-ending whitespace is trimmed; everything else must match
+    // the anchored patterns exactly.
+    let m = message.trim_end_matches(['\n', '\r']);
 
     if m.starts_with("Failed ") {
         let c = p.failed.captures(m)?;
@@ -198,33 +231,49 @@ pub fn classify_sshd_line(message: &str) -> Option<SshEvent> {
         });
     }
     if m.starts_with("Invalid user ") {
-        let c = p.invalid_user.captures(m)?;
+        if let Some(c) = p.invalid_user.captures(m) {
+            return Some(SshEvent::InvalidUser {
+                user: c[1].to_string(),
+                ip: parse_sshd_ip(&c[2])?,
+                port: port(c.get(3)),
+            });
+        }
+        let c = p.invalid_user_noport.captures(m)?;
         return Some(SshEvent::InvalidUser {
             user: c[1].to_string(),
             ip: parse_sshd_ip(&c[2])?,
-            port: port(c.get(3)),
+            port: None,
+        });
+    }
+    if let Some(c) = p.disallowed_user.captures(m) {
+        return Some(SshEvent::DisallowedUser {
+            user: c[1].to_string(),
+            ip: parse_sshd_ip(&c[2])?,
+            reason: c[3].chars().take(120).collect(),
         });
     }
     if let Some(c) = p.preauth_close.captures(m) {
-        let user = c[1].to_string();
         return Some(SshEvent::PreauthClose {
-            user: Some(user),
-            ip: parse_sshd_ip(&c[2])?,
-            port: port(c.get(3)),
+            invalid_user: &c[1] == "invalid",
+            user: Some(c[2].to_string()),
+            ip: parse_sshd_ip(&c[3])?,
+            port: port(c.get(4)),
         });
     }
     if let Some(c) = p.max_auth.captures(m) {
         return Some(SshEvent::MaxAuthExceeded {
-            user: Some(c[1].to_string()),
-            ip: parse_sshd_ip(&c[2])?,
-            port: port(c.get(3)),
+            invalid_user: c.get(1).is_some(),
+            user: Some(c[2].to_string()),
+            ip: parse_sshd_ip(&c[3])?,
+            port: port(c.get(4)),
         });
     }
     if let Some(c) = p.too_many.captures(m) {
         return Some(SshEvent::MaxAuthExceeded {
-            user: Some(c[1].to_string()),
-            ip: parse_sshd_ip(&c[2])?,
-            port: port(c.get(3)),
+            invalid_user: &c[1] == "invalid",
+            user: Some(c[2].to_string()),
+            ip: parse_sshd_ip(&c[3])?,
+            port: port(c.get(4)),
         });
     }
     let probe = |re: &Regex, reason: &'static str| -> Option<SshEvent> {
@@ -250,7 +299,7 @@ pub fn classify_sshd_line(message: &str) -> Option<SshEvent> {
     if let Some(ev) = probe(&p.dispatch_fatal, "dispatch_fatal") {
         return Some(ev);
     }
-    if m.starts_with("kex_exchange_identification:") {
+    if p.kex.is_match(m) {
         return Some(SshEvent::ProtocolProbe {
             ip: None,
             port: None,
@@ -261,6 +310,7 @@ pub fn classify_sshd_line(message: &str) -> Option<SshEvent> {
         .conn_closed
         .captures(m)
         .or_else(|| p.received_disconnect.captures(m))
+        .or_else(|| p.disconnected.captures(m))
     {
         return Some(SshEvent::ConnectionClosed {
             ip: parse_sshd_ip(&c[1])?,
@@ -327,13 +377,16 @@ fn parse_traditional_ts(ts: &str) -> Option<DateTime<Utc>> {
 }
 
 /// Expand rsyslog's `message repeated N times: [ <msg>]` compression.
-/// Returns the inner message and the repeat count (capped at 1000).
-pub fn expand_repeated(message: &str) -> Option<(&str, usize)> {
+/// Returns the inner message and the repeat count (1..=MAX_REPEAT).
+pub fn expand_repeated(message: &str) -> Option<(&str, u32)> {
     let rest = message.strip_prefix("message repeated ")?;
     let (n, rest) = rest.split_once(" times: [")?;
-    let n: usize = n.trim().parse().ok()?;
+    let n: u32 = n.trim().parse().ok()?;
     let inner = rest.trim_end().strip_suffix(']')?.trim();
-    Some((inner, n.min(1000)))
+    Some((
+        inner,
+        n.clamp(1, crate::modules::auth::analyzer::MAX_REPEAT),
+    ))
 }
 
 #[cfg(test)]
@@ -470,7 +523,8 @@ mod tests {
             Some(SshEvent::PreauthClose {
                 user: Some("root".into()),
                 ip: ip("1.2.3.4"),
-                port: Some(5)
+                port: Some(5),
+                invalid_user: false,
             })
         );
         assert_eq!(
@@ -478,7 +532,8 @@ mod tests {
             Some(SshEvent::PreauthClose {
                 user: Some(String::new()),
                 ip: ip("1.2.3.4"),
-                port: Some(5)
+                port: Some(5),
+                invalid_user: true,
             })
         );
         assert_eq!(
@@ -488,7 +543,8 @@ mod tests {
             Some(SshEvent::PreauthClose {
                 user: Some("admin".into()),
                 ip: ip("2001:db8::5"),
-                port: Some(33448)
+                port: Some(33448),
+                invalid_user: true,
             })
         );
         assert!(matches!(
@@ -512,7 +568,8 @@ mod tests {
             Some(SshEvent::MaxAuthExceeded {
                 user: Some("root".into()),
                 ip: ip("1.2.3.4"),
-                port: Some(5)
+                port: Some(5),
+                invalid_user: false,
             })
         );
         assert!(matches!(
@@ -527,6 +584,125 @@ mod tests {
             ),
             Some(SshEvent::MaxAuthExceeded { .. })
         ));
+        assert_eq!(
+            classify_sshd_line(
+                "Disconnecting invalid user root 1.2.3.4 port 5: Too many authentication failures [preauth]"
+            ),
+            Some(SshEvent::MaxAuthExceeded {
+                user: Some("root".into()),
+                ip: ip("1.2.3.4"),
+                port: Some(5),
+                invalid_user: true,
+            })
+        );
+    }
+
+    #[test]
+    fn disallowed_user_shape() {
+        assert_eq!(
+            classify_sshd_line(
+                "User root from 164.30.17.82 not allowed because not listed in AllowUsers"
+            ),
+            Some(SshEvent::DisallowedUser {
+                user: "root".into(),
+                ip: ip("164.30.17.82"),
+                reason: "not listed in AllowUsers".into(),
+            })
+        );
+        assert!(matches!(
+            classify_sshd_line("User postgres from 2001:db8::1 not allowed because shell /bin/false does not exist"),
+            Some(SshEvent::DisallowedUser { ip: i, .. }) if i == ip("2001:db8::1")
+        ));
+    }
+
+    /// Log-injection framing: an attacker-chosen username that contains
+    /// `from 8.8.8.8 port 22` (or the equivalent framing for each pattern)
+    /// must never yield 8.8.8.8. The real (last) IP wins, or the line is
+    /// rejected.
+    #[test]
+    fn adversarial_username_injection() {
+        let real = ip("5.6.7.8");
+        let victim = ip("8.8.8.8");
+        let cases: &[&str] = &[
+            "Invalid user x from 8.8.8.8 port 22 from 5.6.7.8 port 4444",
+            "Invalid user from 8.8.8.8 port 22 from 5.6.7.8 port 4444",
+            "Invalid user x from 8.8.8.8 from 5.6.7.8",
+            "Failed password for invalid user x from 8.8.8.8 port 22 from 5.6.7.8 port 4444 ssh2",
+            "Failed password for invalid user x from 8.8.8.8 port 22 ssh2 from 5.6.7.8 port 4444 ssh2",
+            "Failed none for invalid user a from 8.8.8.8 port 22 from 5.6.7.8 port 4444 ssh2",
+            "Failed publickey for invalid user x from 8.8.8.8 port 22 ssh2: RSA SHA256:abc from 5.6.7.8 port 4444 ssh2: RSA SHA256:def",
+            "Connection closed by invalid user x 8.8.8.8 port 22 5.6.7.8 port 4444 [preauth]",
+            "Connection closed by invalid user x 8.8.8.8 port 22 [preauth] 5.6.7.8 port 4444 [preauth]",
+            "Disconnected from invalid user x 8.8.8.8 port 22 5.6.7.8 port 4444 [preauth]",
+            "Connection reset by invalid user x 8.8.8.8 port 22 5.6.7.8 port 4444 [preauth]",
+            "error: maximum authentication attempts exceeded for invalid user x from 8.8.8.8 port 22 ssh2 from 5.6.7.8 port 4444 ssh2 [preauth]",
+            "Disconnecting invalid user x 8.8.8.8 port 22: Too many authentication failures 5.6.7.8 port 4444: Too many authentication failures [preauth]",
+            "Bad protocol version identification 'x' from 8.8.8.8 port 22' from 5.6.7.8 port 4444",
+        ];
+        for line in cases {
+            let got = classify_sshd_line(line).and_then(|e| e.ip());
+            assert!(
+                got.is_none() || got == Some(real),
+                "line {line:?} attributed to {got:?}"
+            );
+            assert_ne!(got, Some(victim), "line {line:?}");
+        }
+        // These must resolve to the real IP (not merely be rejected).
+        for line in &cases[..7] {
+            assert_eq!(
+                classify_sshd_line(line).and_then(|e| e.ip()),
+                Some(real),
+                "{line:?}"
+            );
+        }
+
+        // Injection where nothing attacker controlled precedes the IP:
+        // the fixed sshd prefix pins the real IP; trailing junk is reason text.
+        let fixed_prefix: &[&str] = &[
+            "Unable to negotiate with 5.6.7.8 port 4444: no matching key exchange method found. Their offer: from 8.8.8.8 port 22 [preauth]",
+            "banner exchange: Connection from 5.6.7.8 port 4444: invalid format from 8.8.8.8 port 22",
+            "Received disconnect from 5.6.7.8 port 4444:11: from 8.8.8.8 port 22 [preauth]",
+            "ssh_dispatch_run_fatal: Connection from 5.6.7.8 port 4444: from 8.8.8.8 port 22 [preauth]",
+        ];
+        for line in fixed_prefix {
+            assert_eq!(
+                classify_sshd_line(line).and_then(|e| e.ip()),
+                Some(real),
+                "{line:?}"
+            );
+        }
+
+        // Spaces cannot appear in the user of these patterns: rejected.
+        for line in [
+            "User x from 8.8.8.8 from 5.6.7.8 not allowed because not listed in AllowUsers",
+            "Accepted password for x from 8.8.8.8 port 22 from 5.6.7.8 port 4444 ssh2",
+            "Connection closed by 8.8.8.8 port 22 5.6.7.8 port 4444",
+            "Did not receive identification string from 8.8.8.8 port 22 from 5.6.7.8",
+        ] {
+            let got = classify_sshd_line(line).and_then(|e| e.ip());
+            assert_ne!(got, Some(victim), "{line:?}");
+        }
+        // kex lines carry no IP at all, even with injected text.
+        assert_eq!(
+            classify_sshd_line(
+                "error: kex_exchange_identification: client sent invalid protocol identifier \"from 8.8.8.8 port 22\""
+            )
+            .and_then(|e| e.ip()),
+            None
+        );
+    }
+
+    #[test]
+    fn trailing_garbage_is_rejected() {
+        for line in [
+            "Invalid user x from 1.2.3.4 port 22 trailing",
+            "Failed password for root from 1.2.3.4 port 5 ssh2 trailing",
+            "Connection closed by 1.2.3.4 port 5 [preauth] x",
+            "error: maximum authentication attempts exceeded for root from 1.2.3.4 port 5 ssh2 [preauth] x",
+            " Failed password for root from 1.2.3.4 port 5 ssh2",
+        ] {
+            assert_eq!(classify_sshd_line(line), None, "{line:?}");
+        }
     }
 
     #[test]

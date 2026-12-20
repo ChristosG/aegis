@@ -334,6 +334,9 @@ pub fn atomic_write_config(path: &Path, content: &str, holds_secret: bool) -> st
 /// `127.0.0.0/8`, `[::1]`), with or without a port.
 pub fn is_loopback_host(host: &str) -> bool {
     let h = host.trim();
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
     let name = if let Some(rest) = h.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
     } else {
@@ -347,13 +350,31 @@ pub fn is_loopback_host(host: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Classify the configured dashboard bind address (an address, never a
+/// `host:port`). Returns `false` only when the bind is a parseable
+/// non-loopback address (e.g. `0.0.0.0`, a LAN IP) — the reverse-proxy case.
+/// Loopback binds and anything unparseable fail CLOSED (Host check enforced).
+pub fn bind_requires_loopback_host(bind: &str) -> bool {
+    let b = bind.trim();
+    let b = b
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .unwrap_or(b);
+    if b.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match b.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => true,
+    }
+}
+
 /// Defense in depth against DNS rebinding: when the dashboard is bound to a
 /// loopback address, a state-changing request must carry a loopback `Host`
 /// (a rebinding page would send its own domain). Non-loopback binds (e.g.
 /// behind a reverse proxy) rely on token auth + the same-origin check.
 pub fn host_allowed(headers: &HeaderMap, bind: &str) -> bool {
-    let bind_is_loopback = is_loopback_host(bind);
-    if !bind_is_loopback {
+    if !bind_requires_loopback_host(bind) {
         return true;
     }
     headers
@@ -633,8 +654,16 @@ mod tests {
         assert!(!host_allowed(&h, "127.0.0.1"));
         // No Host header at all on a loopback bind -> refused.
         assert!(!host_allowed(&HeaderMap::new(), "127.0.0.1"));
+        // IPv6 loopback bind must also enforce (regression: rsplit on ':').
+        assert!(!host_allowed(&h, "::1"));
+        assert!(!host_allowed(&h, "[::1]"));
+        assert!(!host_allowed(&h, "localhost"));
+        // Unparseable bind fails closed.
+        assert!(!host_allowed(&h, "not-an-address"));
         // Non-loopback bind (reverse proxy) -> not enforced here.
         assert!(host_allowed(&h, "0.0.0.0"));
+        assert!(host_allowed(&h, "::"));
+        assert!(host_allowed(&h, "192.168.0.47"));
     }
 
     #[test]

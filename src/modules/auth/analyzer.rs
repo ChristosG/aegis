@@ -14,23 +14,49 @@
 //! Lines are grouped per connection (key: sshd PID, else IP+port, else IP)
 //! and counted like this:
 //!
-//! * `Invalid user` counts 1 attempt and leaves a *credit* on the connection.
+//! * `Invalid user` and `User X from IP not allowed because ...` count 1
+//!   attempt and leave a *credit* on the connection (sshd logs exactly one
+//!   of the two per connection).
 //! * `Failed <method>` counts 1, unless it can consume that credit (it is the
-//!   same guess as the `Invalid user` line). `Failed none` never counts: the
-//!   `none` method is the client asking which methods exist, not a guess.
+//!   same guess as the `Invalid user` / `not allowed` line). `Failed none`
+//!   never counts: the `none` method is the client asking which methods
+//!   exist, not a guess.
 //! * `Connection closed/reset by` / `Disconnected from` an
-//!   (invalid|authenticating) user and `maximum authentication attempts
-//!   exceeded` count 1 only when nothing on the connection has counted yet.
-//!   This catches bots that try keys only against `PasswordAuthentication no`
+//!   (invalid|authenticating) user, `maximum authentication attempts
+//!   exceeded` and `Disconnecting ... Too many authentication failures`
+//!   count 1 only when nothing on the connection has counted yet. This
+//!   catches bots that try keys only against `PasswordAuthentication no`
 //!   (no `Failed` line is logged for them) without adding to real failures.
 //!
 //! So: invalid user + 1 password = 1, valid user + 6 passwords (MaxAuthTries)
 //! = 6, key-only bot = 1 per connection.
 //!
+//! # Two windows
+//!
+//! * **Fast** (`brute_force_threshold` attempts in `brute_force_window`):
+//!   every attempt weighs 1. Emits `brute_force` with `pattern=burst`.
+//! * **Slow** (`slow_brute_force_threshold` weighted attempts in
+//!   `slow_brute_force_window`, default 8 in 24h): real attackers seen in
+//!   production make at most ~4 attempts per 5 minutes per IP but keep it up
+//!   for days. Attempts against invalid/disallowed users or `root` weigh 2.
+//!   Emits `brute_force` with `pattern=low_and_slow`. Loopback is excluded
+//!   from the slow window: the owner's own logins arrive there via
+//!   cloudflared, and a loopback attacker would trip the fast window anyway.
+//!
+//! Each window emits once per crossing and re-arms only after a full window
+//! without attempts.
+//!
 //! Protocol probes (bad banner, failed kex, no identification string) count
 //! at most once per connection. `kex_exchange_identification` lines carry no
 //! IP; they are attributed when the same PID later logs
 //! `Connection closed by IP port N`.
+//!
+//! # Trust
+//!
+//! `Accepted` logins are reported as trust candidates only for journald
+//! records (which the journald parser only accepts with the kernel-attested
+//! `_UID=0`). File-source lines can be forged by any local process that can
+//! write to syslog, so they never create trust.
 //!
 //! # Cross-source dedup
 //!
@@ -47,13 +73,18 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::core::threat::{ThreatEvent, ThreatSeverity, ThreatType};
 use crate::modules::auth::classify::{classify_sshd_line, SshEvent};
-use crate::util::ip::is_private;
+use crate::util::ip::{canonicalize, is_private};
 
 /// Protocol probes from one IP inside the window that trigger
 /// `ssh_protocol_probe`.
 pub const PROBE_THRESHOLD: usize = 10;
 /// Max timestamp distance for two records to be the same line.
 pub const DEDUP_TOLERANCE_SECS: i64 = 5;
+/// Weight of an attempt against an invalid/disallowed user or root in the
+/// slow window.
+pub const HEAVY_WEIGHT: u32 = 2;
+/// Upper bound for a record's repeat count (`message repeated N times`).
+pub const MAX_REPEAT: u32 = 1000;
 /// How long dedup and per-connection state is kept.
 const STATE_RETENTION_SECS: i64 = 600;
 /// Hard caps to bound memory under a flood.
@@ -84,6 +115,22 @@ pub struct LogRecord {
     pub pid: Option<u32>,
     pub message: String,
     pub source: Source,
+    /// How many identical lines this record stands for (rsyslog's
+    /// `message repeated N times`). 1 for a normal line; capped at
+    /// [`MAX_REPEAT`]. Carried as a count instead of cloning records.
+    pub repeat: u32,
+}
+
+impl LogRecord {
+    pub fn new(ts: DateTime<Utc>, pid: Option<u32>, message: String, source: Source) -> Self {
+        Self {
+            ts,
+            pid,
+            message,
+            source,
+            repeat: 1,
+        }
+    }
 }
 
 /// Analyzer settings (copied from `AuthConfig`).
@@ -91,8 +138,24 @@ pub struct LogRecord {
 pub struct AnalyzerConfig {
     pub threshold: usize,
     pub window: Duration,
+    /// Weighted attempts for the low-and-slow window (0 disables).
+    pub slow_threshold: usize,
+    pub slow_window: Duration,
     pub alert_root_login: bool,
     pub alert_new_ip: bool,
+}
+
+impl Default for AnalyzerConfig {
+    fn default() -> Self {
+        Self {
+            threshold: 5,
+            window: Duration::seconds(300),
+            slow_threshold: 8,
+            slow_window: Duration::hours(24),
+            alert_root_login: true,
+            alert_new_ip: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -118,6 +181,10 @@ struct Hit {
     user: Option<String>,
     port: Option<u16>,
     detail: &'static str,
+    /// Number of real attempts this hit stands for.
+    attempts: u32,
+    /// Contribution to the window total.
+    weight: u32,
 }
 
 /// Sliding window for one IP. `alerted` stays set until a full window
@@ -130,7 +197,11 @@ struct IpWindow {
 }
 
 impl IpWindow {
-    /// Add a hit; returns the in-window hits when the threshold is crossed
+    fn total(&self) -> u64 {
+        self.hits.iter().map(|h| u64::from(h.weight)).sum()
+    }
+
+    /// Add a hit; returns true when the weighted total crosses `threshold`
     /// for the first time since the window last cleared.
     fn push(&mut self, hit: Hit, window: Duration, threshold: usize) -> bool {
         let newest = self.newest.map_or(hit.ts, |n| n.max(hit.ts));
@@ -147,7 +218,7 @@ impl IpWindow {
         while self.hits.len() > cap {
             self.hits.pop_front();
         }
-        if threshold > 0 && !self.alerted && self.hits.len() >= threshold {
+        if threshold > 0 && !self.alerted && self.total() >= threshold as u64 {
             self.alerted = true;
             return true;
         }
@@ -216,12 +287,28 @@ impl Dedup {
     }
 }
 
+/// One counted authentication attempt, ready for the windows.
+struct Attempt {
+    ip: IpAddr,
+    ts: DateTime<Utc>,
+    user: Option<String>,
+    port: Option<u16>,
+    kind: &'static str,
+    source: Source,
+    /// Number of attempts (>= 1).
+    count: u32,
+    /// Invalid/disallowed user or root: weighs [`HEAVY_WEIGHT`] in the slow
+    /// window.
+    heavy: bool,
+}
+
 /// The analyzer. Feed it with [`AuthAnalyzer::ingest`]; call
 /// [`AuthAnalyzer::prune`] periodically.
 pub struct AuthAnalyzer {
     cfg: AnalyzerConfig,
     conns: HashMap<ConnKey, ConnState>,
     attempts: HashMap<IpAddr, IpWindow>,
+    slow: HashMap<IpAddr, IpWindow>,
     probes: HashMap<IpAddr, IpWindow>,
     dedup: Dedup,
     dedup_enabled: bool,
@@ -234,6 +321,7 @@ impl AuthAnalyzer {
             cfg,
             conns: HashMap::new(),
             attempts: HashMap::new(),
+            slow: HashMap::new(),
             probes: HashMap::new(),
             dedup: Dedup::default(),
             dedup_enabled: true,
@@ -246,8 +334,8 @@ impl AuthAnalyzer {
         self.dedup_enabled = enabled;
     }
 
-    /// Successful logins seen since the last call: (ip, user). The caller
-    /// decides about trust (eligibility is checked by the trust store).
+    /// Successful logins from journald records since the last call:
+    /// (ip, user). The trust store still checks IP eligibility.
     pub fn take_trust_candidates(&mut self) -> Vec<(IpAddr, String)> {
         std::mem::take(&mut self.trust_candidates)
     }
@@ -297,6 +385,7 @@ impl AuthAnalyzer {
 
     fn handle(&mut self, ev: SshEvent, rec: &LogRecord) -> Vec<ThreatEvent> {
         let ts = rec.ts;
+        let rep = rec.repeat.clamp(1, MAX_REPEAT);
         let ip = ev.ip();
         let port = ev.port();
         let Some(key) = Self::conn_key(rec.pid, ip, port) else {
@@ -304,44 +393,91 @@ impl AuthAnalyzer {
         };
         let keyed_by_pid = matches!(key, ConnKey::Pid(_));
         let mut out = Vec::new();
+        let attempt = |ip, user: Option<String>, port, kind, count, heavy| Attempt {
+            ip,
+            ts,
+            user,
+            port,
+            kind,
+            source: rec.source,
+            count,
+            heavy,
+        };
 
         match ev {
             SshEvent::InvalidUser { user, ip, port } => {
                 let c = self.conn(key, Some(ip), ts);
-                c.counted += 1;
+                c.counted += rep;
                 c.invalid_credit = true;
-                out.extend(self.attempt(ip, ts, Some(user), port, "invalid_user", rec.source));
+                out.extend(self.attempt(attempt(ip, Some(user), port, "invalid_user", rep, true)));
+            }
+            SshEvent::DisallowedUser { user, ip, .. } => {
+                let c = self.conn(key, Some(ip), ts);
+                c.counted += rep;
+                c.invalid_credit = true;
+                out.extend(self.attempt(attempt(
+                    ip,
+                    Some(user),
+                    None,
+                    "disallowed_user",
+                    rep,
+                    true,
+                )));
             }
             SshEvent::FailedAuth {
                 user,
                 ip,
                 port,
                 method,
-                ..
+                invalid_user,
             } => {
                 let c = self.conn(key, Some(ip), ts);
                 if method == "none" {
                     return out;
                 }
+                let mut n = rep;
                 if c.invalid_credit {
                     c.invalid_credit = false;
+                    n -= 1;
+                }
+                if n == 0 {
                     return out;
                 }
-                c.counted += 1;
-                out.extend(self.attempt(ip, ts, Some(user), port, "failed_auth", rec.source));
+                c.counted += n;
+                let heavy = invalid_user || user == "root";
+                out.extend(self.attempt(attempt(ip, Some(user), port, "failed_auth", n, heavy)));
             }
-            SshEvent::PreauthClose { user, ip, port } => {
+            SshEvent::PreauthClose {
+                user,
+                ip,
+                port,
+                invalid_user,
+            } => {
                 let c = self.conn(key, Some(ip), ts);
                 if c.counted == 0 {
                     c.counted = 1;
-                    out.extend(self.attempt(ip, ts, user, port, "preauth_close", rec.source));
+                    let heavy = invalid_user || user.as_deref() == Some("root");
+                    out.extend(self.attempt(attempt(ip, user, port, "preauth_close", 1, heavy)));
                 }
             }
-            SshEvent::MaxAuthExceeded { user, ip, port } => {
+            SshEvent::MaxAuthExceeded {
+                user,
+                ip,
+                port,
+                invalid_user,
+            } => {
                 let c = self.conn(key, Some(ip), ts);
                 if c.counted == 0 {
                     c.counted = 1;
-                    out.extend(self.attempt(ip, ts, user, port, "max_auth_exceeded", rec.source));
+                    let heavy = invalid_user || user.as_deref() == Some("root");
+                    out.extend(self.attempt(attempt(
+                        ip,
+                        user,
+                        port,
+                        "max_auth_exceeded",
+                        1,
+                        heavy,
+                    )));
                 }
             }
             SshEvent::ProtocolProbe { ip, port, reason } => {
@@ -384,84 +520,44 @@ impl AuthAnalyzer {
         out
     }
 
-    fn attempt(
-        &mut self,
-        ip: IpAddr,
-        ts: DateTime<Utc>,
-        user: Option<String>,
-        port: Option<u16>,
-        kind: &'static str,
-        source: Source,
-    ) -> Option<ThreatEvent> {
-        let (window, threshold) = (self.cfg.window, self.cfg.threshold);
-        let w = self.attempts.entry(ip).or_default();
-        let hit = Hit {
-            ts,
-            user,
-            port,
-            detail: kind,
+    /// Feed one counted attempt into the fast and slow windows.
+    fn attempt(&mut self, a: Attempt) -> Vec<ThreatEvent> {
+        let mut out = Vec::new();
+        let hit = |weight: u32| Hit {
+            ts: a.ts,
+            user: a.user.clone(),
+            port: a.port,
+            detail: a.kind,
+            attempts: a.count,
+            weight,
         };
-        if !w.push(hit, window, threshold) {
-            return None;
+
+        let (window, threshold) = (self.cfg.window, self.cfg.threshold);
+        let w = self.attempts.entry(a.ip).or_default();
+        if w.push(hit(a.count), window, threshold) {
+            out.push(brute_force_event(
+                a.ip, w, threshold, window, a.source, "burst",
+            ));
         }
-        let hits: Vec<&Hit> = w.hits.iter().collect();
-        let count = hits.len();
-        let mut users: Vec<&str> = Vec::new();
-        let mut seen: HashSet<&str> = HashSet::new();
-        for h in &hits {
-            if let Some(u) = h.user.as_deref() {
-                if seen.len() < MAX_USERS_PER_IP && seen.insert(u) {
-                    users.push(u);
-                }
+
+        let (swindow, sthreshold) = (self.cfg.slow_window, self.cfg.slow_threshold);
+        if sthreshold > 0 && !canonicalize(a.ip).is_loopback() {
+            let weight = a
+                .count
+                .saturating_mul(if a.heavy { HEAVY_WEIGHT } else { 1 });
+            let w = self.slow.entry(a.ip).or_default();
+            if w.push(hit(weight), swindow, sthreshold) {
+                out.push(brute_force_event(
+                    a.ip,
+                    w,
+                    sthreshold,
+                    swindow,
+                    a.source,
+                    "low_and_slow",
+                ));
             }
         }
-        let sample: Vec<String> = users
-            .iter()
-            .take(20)
-            .map(|u| {
-                if u.is_empty() {
-                    "<empty>".to_string()
-                } else {
-                    u.chars().take(64).collect()
-                }
-            })
-            .collect();
-        let first = hits.iter().map(|h| h.ts).min().unwrap_or(ts);
-        let last = hits.iter().map(|h| h.ts).max().unwrap_or(ts);
-        let source_port = hits
-            .iter()
-            .rev()
-            .find_map(|h| h.port)
-            .map(|p| p.to_string())
-            .unwrap_or_default();
-        let kinds: HashSet<&str> = hits.iter().map(|h| h.detail).collect();
-        let mut kinds: Vec<&str> = kinds.into_iter().collect();
-        kinds.sort_unstable();
-
-        let event = ThreatEvent::new(
-            ThreatType::BruteForce,
-            "auth",
-            format!(
-                "SSH brute force detected: {} failed attempts from {} within {}s",
-                count,
-                ip,
-                self.cfg.window.num_seconds()
-            ),
-        )
-        .with_severity(ThreatSeverity::High)
-        .with_source_ip(ip)
-        .with_target("sshd")
-        .with_detail("failed_count", count.to_string())
-        .with_detail("threshold", threshold.to_string())
-        .with_detail("usernames_targeted", sample.join(", "))
-        .with_detail("unique_usernames_count", seen.len().to_string())
-        .with_detail("source_port", source_port)
-        .with_detail("attempt_kinds", kinds.join(","))
-        .with_detail("window_seconds", (last - first).num_seconds().to_string())
-        .with_detail("first_attempt", first.to_rfc3339())
-        .with_detail("last_attempt", last.to_rfc3339())
-        .with_detail("detection_source", source.as_str());
-        Some(event)
+        out
     }
 
     fn probe(
@@ -479,6 +575,8 @@ impl AuthAnalyzer {
             user: None,
             port,
             detail: reason,
+            attempts: 1,
+            weight: 1,
         };
         if !w.push(hit, window, PROBE_THRESHOLD) {
             return None;
@@ -526,7 +624,10 @@ impl AuthAnalyzer {
         source: Source,
     ) -> Vec<ThreatEvent> {
         let mut out = Vec::new();
-        self.trust_candidates.push((ip, user.to_string()));
+        // Trust only from journald (UID-0-attested) records; see module docs.
+        if source == Source::Journald {
+            self.trust_candidates.push((ip, user.to_string()));
+        }
         let port_s = port.map(|p| p.to_string()).unwrap_or_default();
 
         if self.cfg.alert_root_login && user == "root" {
@@ -564,8 +665,11 @@ impl AuthAnalyzer {
 
     /// Drop expired windows, connection state and dedup entries.
     pub fn prune(&mut self, now: DateTime<Utc>) {
-        let window = self.cfg.window;
-        for map in [&mut self.attempts, &mut self.probes] {
+        for (map, window) in [
+            (&mut self.attempts, self.cfg.window),
+            (&mut self.slow, self.cfg.slow_window),
+            (&mut self.probes, self.cfg.window),
+        ] {
             map.retain(|_, w| {
                 w.prune(now, window);
                 !w.hits.is_empty()
@@ -577,32 +681,124 @@ impl AuthAnalyzer {
         self.dedup.prune(now);
     }
 
-    /// Number of IPs currently tracked (attempts + probes). For tests/metrics.
+    /// Number of IPs currently tracked (all windows). For tests/metrics.
     pub fn tracked_ips(&self) -> usize {
-        self.attempts.len() + self.probes.len()
+        self.attempts.len() + self.slow.len() + self.probes.len()
     }
+}
+
+/// Build the `brute_force` event for a window that just crossed.
+fn brute_force_event(
+    ip: IpAddr,
+    w: &IpWindow,
+    threshold: usize,
+    window: Duration,
+    source: Source,
+    pattern: &'static str,
+) -> ThreatEvent {
+    let attempts: u64 = w.hits.iter().map(|h| u64::from(h.attempts)).sum();
+    let score = w.total();
+    let mut users: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for h in &w.hits {
+        if let Some(u) = h.user.as_deref() {
+            if seen.len() < MAX_USERS_PER_IP && seen.insert(u) {
+                users.push(u);
+            }
+        }
+    }
+    let sample: Vec<String> = users
+        .iter()
+        .take(20)
+        .map(|u| {
+            if u.is_empty() {
+                "<empty>".to_string()
+            } else {
+                u.chars().take(64).collect()
+            }
+        })
+        .collect();
+    let first = w.hits.iter().map(|h| h.ts).min();
+    let last = w.hits.iter().map(|h| h.ts).max();
+    let (first, last) = match (first, last) {
+        (Some(f), Some(l)) => (f, l),
+        _ => (Utc::now(), Utc::now()),
+    };
+    let source_port = w
+        .hits
+        .iter()
+        .rev()
+        .find_map(|h| h.port)
+        .map(|p| p.to_string())
+        .unwrap_or_default();
+    let mut kinds: Vec<&str> = w
+        .hits
+        .iter()
+        .map(|h| h.detail)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    kinds.sort_unstable();
+
+    let description = match pattern {
+        "low_and_slow" => format!(
+            "SSH low-and-slow brute force: {} attempts (weighted score {}) from {} within {}h",
+            attempts,
+            score,
+            ip,
+            window.num_hours()
+        ),
+        _ => format!(
+            "SSH brute force detected: {} failed attempts from {} within {}s",
+            attempts,
+            ip,
+            window.num_seconds()
+        ),
+    };
+
+    ThreatEvent::new(ThreatType::BruteForce, "auth", description)
+        .with_severity(ThreatSeverity::High)
+        .with_source_ip(ip)
+        .with_target("sshd")
+        .with_detail("pattern", pattern)
+        .with_detail("failed_count", attempts.to_string())
+        .with_detail("weighted_score", score.to_string())
+        .with_detail("threshold", threshold.to_string())
+        .with_detail("window_config_seconds", window.num_seconds().to_string())
+        .with_detail("usernames_targeted", sample.join(", "))
+        .with_detail("unique_usernames_count", seen.len().to_string())
+        .with_detail("source_port", source_port)
+        .with_detail("attempt_kinds", kinds.join(","))
+        .with_detail("window_seconds", (last - first).num_seconds().to_string())
+        .with_detail("first_attempt", first.to_rfc3339())
+        .with_detail("last_attempt", last.to_rfc3339())
+        .with_detail("detection_source", source.as_str())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Fast window only (slow window disabled), as before v4 follow-up.
     fn cfg(threshold: usize) -> AnalyzerConfig {
         AnalyzerConfig {
             threshold,
             window: Duration::seconds(300),
-            alert_root_login: true,
-            alert_new_ip: true,
+            slow_threshold: 0,
+            ..AnalyzerConfig::default()
+        }
+    }
+
+    /// Slow window only (fast window disabled).
+    fn slow_cfg() -> AnalyzerConfig {
+        AnalyzerConfig {
+            threshold: 0,
+            ..AnalyzerConfig::default()
         }
     }
 
     fn rec(ts: DateTime<Utc>, pid: u32, msg: &str, source: Source) -> LogRecord {
-        LogRecord {
-            ts,
-            pid: Some(pid),
-            message: msg.to_string(),
-            source,
-        }
+        LogRecord::new(ts, Some(pid), msg.to_string(), source)
     }
 
     fn feed(a: &mut AuthAnalyzer, recs: &[LogRecord]) -> Vec<ThreatEvent> {
@@ -938,6 +1134,179 @@ mod tests {
                     t0,
                     i,
                     "Failed password for root from 1.2.3.4 port 1 ssh2",
+                    Source::Journald,
+                ))
+            })
+            .collect();
+        assert!(brute(&ev).is_empty());
+    }
+
+    #[test]
+    fn file_accepted_never_creates_trust() {
+        let mut a = AuthAnalyzer::new(cfg(5));
+        let t0 = Utc::now();
+        let ev = a.ingest(&rec(
+            t0,
+            2,
+            "Accepted publickey for chris from 8.8.8.8 port 1 ssh2",
+            Source::File,
+        ));
+        // Alerts still fire from file sources...
+        assert!(ev.iter().any(|e| e.threat_type == ThreatType::LoginAnomaly));
+        // ...but trust is never created from them.
+        assert!(a.take_trust_candidates().is_empty());
+    }
+
+    #[test]
+    fn repeat_count_is_weighted_not_cloned() {
+        let mut a = AuthAnalyzer::new(cfg(5));
+        let mut r = rec(
+            Utc::now(),
+            9,
+            "Failed password for root from 9.8.7.6 port 22 ssh2",
+            Source::File,
+        );
+        r.repeat = 5;
+        let ev = a.ingest(&r);
+        assert_eq!(brute(&ev).len(), 1);
+        assert_eq!(brute(&ev)[0].details["failed_count"], "5");
+        // One hit stored, not five.
+        assert_eq!(
+            a.attempts[&"9.8.7.6".parse::<IpAddr>().unwrap()].hits.len(),
+            1
+        );
+        // Absurd counts are clamped.
+        let mut r2 = r.clone();
+        r2.message = "Failed password for root from 9.8.7.5 port 22 ssh2".into();
+        r2.repeat = u32::MAX;
+        let ev = a.ingest(&r2);
+        assert_eq!(
+            brute(&ev)[0].details["failed_count"],
+            MAX_REPEAT.to_string()
+        );
+    }
+
+    /// 164.30.17.82-style: one root attempt every ~2 hours. Fast window
+    /// never sees more than 1; slow window (weight 2 for root/invalid)
+    /// crosses 8 at the 4th attempt.
+    #[test]
+    fn low_and_slow_root_attacker() {
+        let mut a = AuthAnalyzer::new(AnalyzerConfig::default());
+        let t0 = Utc::now();
+        let mut events = Vec::new();
+        for i in 0..10u32 {
+            let ts = t0 + Duration::hours(2 * i as i64);
+            let pid = 100 + i;
+            events.extend(a.ingest(&rec(
+                ts,
+                pid,
+                "User root from 164.30.17.82 not allowed because not listed in AllowUsers",
+                Source::Journald,
+            )));
+            events.extend(a.ingest(&rec(
+                ts,
+                pid,
+                &format!(
+                    "Failed password for invalid user root from 164.30.17.82 port {} ssh2",
+                    50000 + i
+                ),
+                Source::Journald,
+            )));
+            events.extend(a.ingest(&rec(
+                ts,
+                pid,
+                "Received disconnect from 164.30.17.82 port 50000:11: Bye Bye [preauth]",
+                Source::Journald,
+            )));
+            events.extend(a.ingest(&rec(
+                ts,
+                pid,
+                &format!(
+                    "Disconnected from invalid user root 164.30.17.82 port {} [preauth]",
+                    50000 + i
+                ),
+                Source::Journald,
+            )));
+        }
+        let bf = brute(&events);
+        assert_eq!(bf.len(), 1, "one low-and-slow event, no burst");
+        assert_eq!(bf[0].details["pattern"], "low_and_slow");
+        assert_eq!(bf[0].severity, ThreatSeverity::High);
+        // 4 connections x 1 attempt (not-allowed + failed counted once) x weight 2
+        assert_eq!(bf[0].details["failed_count"], "4");
+        assert_eq!(bf[0].details["weighted_score"], "8");
+    }
+
+    #[test]
+    fn disallowed_user_and_failed_password_count_once() {
+        let mut a = AuthAnalyzer::new(cfg(2));
+        let t0 = Utc::now();
+        let ev = feed(
+            &mut a,
+            &[
+                rec(t0, 1, "User root from 1.2.3.4 not allowed because not listed in AllowUsers", Source::Journald),
+                rec(t0, 1, "Failed password for invalid user root from 1.2.3.4 port 5 ssh2", Source::Journald),
+                rec(t0, 1, "Disconnecting invalid user root 1.2.3.4 port 5: Too many authentication failures [preauth]", Source::Journald),
+            ],
+        );
+        assert!(brute(&ev).is_empty(), "1 attempt < 2");
+        let ev = a.ingest(&rec(
+            t0,
+            1,
+            "Failed password for invalid user root from 1.2.3.4 port 5 ssh2",
+            Source::Journald,
+        ));
+        assert_eq!(
+            brute(&ev).len(),
+            1,
+            "second password on same connection counts"
+        );
+    }
+
+    #[test]
+    fn slow_window_ordinary_user_weighs_one_and_rearms() {
+        let mut a = AuthAnalyzer::new(slow_cfg());
+        let t0 = Utc::now();
+        let mut n = 0u32;
+        let mut fire = |a: &mut AuthAnalyzer, h: i64| {
+            n += 1;
+            brute(&a.ingest(&rec(
+                t0 + Duration::hours(h),
+                n,
+                &format!("Failed password for chris from 81.57.46.86 port {n} ssh2"),
+                Source::Journald,
+            )))
+            .len()
+        };
+        let mut count = 0;
+        for h in 0..7 {
+            count += fire(&mut a, h);
+        }
+        assert_eq!(count, 0, "7 ordinary attempts < 8");
+        count += fire(&mut a, 7);
+        assert_eq!(count, 1);
+        // Keeps going within 24h: no repeat.
+        for h in 8..20 {
+            count += fire(&mut a, h);
+        }
+        assert_eq!(count, 1);
+        // Quiet for > 24h, then 8 more: fires again.
+        for h in 50..58 {
+            count += fire(&mut a, h);
+        }
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn slow_window_ignores_loopback() {
+        let mut a = AuthAnalyzer::new(slow_cfg());
+        let t0 = Utc::now();
+        let ev: Vec<_> = (0..30u32)
+            .flat_map(|i| {
+                a.ingest(&rec(
+                    t0 + Duration::minutes(30 * i as i64),
+                    i,
+                    "Failed password for root from 127.0.0.1 port 5 ssh2",
                     Source::Journald,
                 ))
             })

@@ -4,15 +4,20 @@ set -e
 case "$1" in
     remove)
         # On remove (not purge): clean runtime state only, preserve config.
-        # Flush AEGIS_BLOCK iptables chain if it exists.
-        if command -v iptables >/dev/null 2>&1; then
-            iptables -F AEGIS_BLOCK 2>/dev/null || true
-            iptables -D INPUT -j AEGIS_BLOCK 2>/dev/null || true
-            iptables -X AEGIS_BLOCK 2>/dev/null || true
-        fi
-        # Clean nftables aegis table if it exists.
+        # Remove the AEGIS_BLOCK chain (iptables + ip6tables, INPUT and
+        # DOCKER-USER jumps) if it exists.
+        for ipt in iptables ip6tables; do
+            if command -v "$ipt" >/dev/null 2>&1; then
+                "$ipt" -D INPUT -j AEGIS_BLOCK 2>/dev/null || true
+                "$ipt" -D DOCKER-USER -j AEGIS_BLOCK 2>/dev/null || true
+                "$ipt" -F AEGIS_BLOCK 2>/dev/null || true
+                "$ipt" -X AEGIS_BLOCK 2>/dev/null || true
+            fi
+        done
+        # Clean nftables tables (legacy `inet aegis` and v4 `inet aegis_hd`).
         if command -v nft >/dev/null 2>&1; then
             nft delete table inet aegis 2>/dev/null || true
+            nft delete table inet aegis_hd 2>/dev/null || true
         fi
         echo "  Aegis removed. Config preserved in /etc/aegis/."
         ;;
@@ -39,16 +44,20 @@ case "$1" in
             echo "  Removed fail2ban aegis jail."
         fi
 
-        # 3. Flush AEGIS_BLOCK iptables chain.
-        if command -v iptables >/dev/null 2>&1; then
-            iptables -F AEGIS_BLOCK 2>/dev/null || true
-            iptables -D INPUT -j AEGIS_BLOCK 2>/dev/null || true
-            iptables -X AEGIS_BLOCK 2>/dev/null || true
-            echo "  Flushed AEGIS_BLOCK iptables chain."
-        fi
-        # Clean nftables aegis table.
+        # 3. Remove AEGIS_BLOCK chains (iptables + ip6tables).
+        for ipt in iptables ip6tables; do
+            if command -v "$ipt" >/dev/null 2>&1; then
+                "$ipt" -D INPUT -j AEGIS_BLOCK 2>/dev/null || true
+                "$ipt" -D DOCKER-USER -j AEGIS_BLOCK 2>/dev/null || true
+                "$ipt" -F AEGIS_BLOCK 2>/dev/null || true
+                "$ipt" -X AEGIS_BLOCK 2>/dev/null || true
+            fi
+        done
+        echo "  Removed AEGIS_BLOCK iptables chains."
+        # Clean nftables tables (legacy `inet aegis` and v4 `inet aegis_hd`).
         if command -v nft >/dev/null 2>&1; then
             nft delete table inet aegis 2>/dev/null || true
+            nft delete table inet aegis_hd 2>/dev/null || true
         fi
 
         # 4. Remove config and data directories.
