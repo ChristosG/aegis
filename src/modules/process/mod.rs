@@ -1827,12 +1827,21 @@ mod tests {
     fn test_dev_parent_allowlist_includes_build_tools() {
         let list = crate::config::schema::default_dev_parent_allowlist();
         for t in [
-            "go", "cargo", "rustc", "make", "cmake", "ninja", "gradle", "mvn", "npm", "pnpm",
-            "yarn", "bun", "deno", "node",
+            "go", "cargo", "rustc", "make", "cmake", "ninja", "gradle", "mvn",
         ] {
             assert!(
                 list.iter().any(|e| e == t),
                 "{t} missing from dev_parent_allowlist"
+            );
+        }
+        // Server runtimes must never demote: production web apps run under
+        // them and a web-RCE reverse shell has to stay critical.
+        for t in [
+            "node", "npm", "pnpm", "yarn", "bun", "deno", "python3", "python",
+        ] {
+            assert!(
+                !list.iter().any(|e| e == t),
+                "{t} must NOT be in dev_parent_allowlist"
             );
         }
     }

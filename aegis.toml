@@ -104,16 +104,17 @@ detect_reverse_shells = true
 # Entries must be bare process basenames (no paths, no whitespace);
 # path-like entries are rejected at startup with a warning.
 # Leave commented out to use the shipped default list.
-# v4 adds build tools / JS runtimes (go, cargo, rustc, make, cmake, ninja,
-# gradle, mvn, npm, pnpm, yarn, bun, deno, node): test suites they spawn
-# routinely probe ports. Demotion only, never ignore.
+# v4 adds compile-time build tools (go, cargo, rustc, make, cmake, ninja,
+# gradle, mvn): test suites they spawn routinely probe ports. Demotion only,
+# never ignore. Server runtimes (node, npm, bun, deno, python) are NOT listed
+# on purpose: a reverse shell spawned by a compromised web app must stay
+# critical.
 # dev_parent_allowlist = [
 #   "claude", "code", "code-insiders", "cursor", "zed",
 #   "vim", "nvim", "tmux", "screen",
 #   "jupyter", "jupyter-lab", "jupyter-notebook", "ipython",
 #   "android-studio", "studio", "idea", "fleet", "rider", "pycharm",
 #   "go", "cargo", "rustc", "make", "cmake", "ninja", "gradle", "mvn",
-#   "npm", "pnpm", "yarn", "bun", "deno", "node",
 # ]
 
 # Set to true to ignore dev_parent_allowlist and treat every reverse-shell

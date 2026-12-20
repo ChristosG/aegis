@@ -6,3 +6,4 @@ mail.env
 *.jsonl
 baseline.json
 gitall.sh
+.claude/worktrees/

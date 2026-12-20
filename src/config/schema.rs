@@ -546,8 +546,13 @@ pub fn default_dev_parent_allowlist() -> Vec<String> {
         "fleet".into(),
         "rider".into(),
         "pycharm".into(),
-        // v4 WP-D: build tools and JS runtimes. Test suites they spawn
+        // v4 WP-D: compile-time build tools. Test suites they spawn
         // routinely open loopback sockets and probe ports.
+        //
+        // Deliberately NOT listed: node, npm, pnpm, yarn, bun, deno, python.
+        // Those are *server runtimes* — production web apps (Next.js under
+        // pm2/systemd, etc.) run beneath them, and a web RCE that spawns a
+        // reverse shell must stay Critical rather than being demoted.
         "go".into(),
         "cargo".into(),
         "rustc".into(),
@@ -556,12 +561,6 @@ pub fn default_dev_parent_allowlist() -> Vec<String> {
         "ninja".into(),
         "gradle".into(),
         "mvn".into(),
-        "npm".into(),
-        "pnpm".into(),
-        "yarn".into(),
-        "bun".into(),
-        "deno".into(),
-        "node".into(),
     ]
 }
 
