@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use tracing::{debug, info, warn};
 
 use crate::config::schema::NetworkConfig;
-use crate::core::threat::{ThreatEvent, ThreatType};
+use crate::core::threat::{ThreatEvent, ThreatSeverity, ThreatType};
 use crate::modules::ScanModule;
 use crate::util::ip::{is_private, is_whitelisted, parse_whitelist};
 use crate::util::proc_parse::{parse_tcp_line, tcp_state};
@@ -83,6 +83,22 @@ fn truncate_cmdline(s: &str, max: usize) -> String {
         end -= 1;
     }
     format!("{}...", &s[..end])
+}
+
+/// v4 WP-D: whether `comm` is in `new_outbound_ignore_processes`.
+/// Case-insensitive; an entry ending in `*` is a prefix match.
+fn is_new_outbound_ignored(comm: &str, ignore: &[String]) -> bool {
+    let comm = comm.trim().to_lowercase();
+    if comm.is_empty() {
+        return false;
+    }
+    ignore.iter().any(|entry| {
+        let e = entry.trim().to_lowercase();
+        match e.strip_suffix('*') {
+            Some(prefix) => !prefix.is_empty() && comm.starts_with(prefix),
+            None => comm == e,
+        }
+    })
 }
 
 /// Map well-known ports to service names.
@@ -810,8 +826,10 @@ impl NetworkModule {
     ) -> Vec<ThreatEvent> {
         let mut threats = Vec::new();
 
-        let data_dir = crate::config::defaults::resolve_path("~/.aegis");
+        let data_dir = self.data_dir.clone();
         let baseline_path = data_dir.join("outbound_baseline.json");
+        let severity = ThreatSeverity::from_str_loose(&self.config.new_outbound_alert_severity)
+            .unwrap_or(ThreatSeverity::Info);
 
         // Collect current outbound destinations and map dest → inode for process lookup
         let mut current_destinations: std::collections::HashSet<(String, u16)> =
@@ -858,6 +876,15 @@ impl NetworkModule {
 
                 let process_name = proc_info.map(|(_, name)| name.clone());
 
+                // v4 WP-D: browsers, IDEs, chat apps etc. reach new hosts all
+                // day long; they produce no event at all. The destination is
+                // still recorded in the baseline below.
+                if let Some(name) = &process_name {
+                    if is_new_outbound_ignored(name, &self.config.new_outbound_ignore_processes) {
+                        continue;
+                    }
+                }
+
                 let description = match &process_name {
                     Some(name) => format!(
                         "New outbound connection to {}:{} by process '{}'",
@@ -868,6 +895,7 @@ impl NetworkModule {
 
                 let mut event =
                     ThreatEvent::new(ThreatType::NewOutboundDestination, "network", &description)
+                        .with_severity(severity)
                         .with_target(format!("{}:{}", dest_ip, dest_port))
                         .with_detail("dest_port", dest_port.to_string());
 
@@ -1127,5 +1155,81 @@ mod excluded_destinations_tests {
             1,
             "an inbound scan across our service ports must still be detected"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // v4 WP-D: new-outbound noise controls
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn new_outbound_ignore_list_matching() {
+        let list = crate::config::schema::default_new_outbound_ignore_processes();
+        for comm in [
+            "chrome",
+            "chrome-headless",
+            "firefox",
+            "claude",
+            "code",
+            "Viber",
+            "dockerd",
+            "snapd",
+            "spotify",
+            "guardian-2.10.8",
+            "pm-bot",
+            "pm-bot-single",
+            "pm-dash",
+        ] {
+            assert!(
+                is_new_outbound_ignored(comm, &list),
+                "{comm} should be ignored"
+            );
+        }
+        for comm in ["python3", "bash", "curl", "kworkerd", "guardian", ""] {
+            assert!(
+                !is_new_outbound_ignored(comm, &list),
+                "{comm} must not be ignored"
+            );
+        }
+        // A lone "*" is not a match-everything wildcard.
+        assert!(!is_new_outbound_ignored("anything", &["*".to_string()]));
+    }
+
+    fn new_outbound_module(dir: &std::path::Path) -> NetworkModule {
+        NetworkModule::new_with_data_dir(NetworkConfig::default(), dir.to_path_buf())
+    }
+
+    #[test]
+    fn new_outbound_ignored_process_emits_nothing_and_others_are_info() {
+        let dir = std::env::temp_dir().join(format!(
+            "aegis-wpd-newout-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Non-empty baseline so the detector compares against it.
+        std::fs::write(
+            dir.join("outbound_baseline.json"),
+            r#"[["198.51.100.1", 443]]"#,
+        )
+        .unwrap();
+        let module = new_outbound_module(&dir);
+
+        let chrome_dst = Ipv4Addr::new(203, 0, 113, 10);
+        let unknown_dst = Ipv4Addr::new(203, 0, 113, 11);
+        let mut c1 = outbound_conn(chrome_dst, 443, 50001);
+        c1.inode = 111;
+        let mut c2 = outbound_conn(unknown_dst, 443, 50002);
+        c2.inode = 222;
+        let mut inode_map: HashMap<u64, (u32, String)> = HashMap::new();
+        inode_map.insert(111, (u32::MAX - 5, "chrome".to_string()));
+        inode_map.insert(222, (u32::MAX - 6, "kworkerd".to_string()));
+
+        let threats =
+            module.detect_new_outbound_destinations(&[c1, c2], &inode_map, &HashSet::new());
+        assert_eq!(threats.len(), 1, "chrome must produce no event");
+        assert_eq!(threats[0].details.get("process").unwrap(), "kworkerd");
+        assert_eq!(threats[0].severity, ThreatSeverity::Info);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
