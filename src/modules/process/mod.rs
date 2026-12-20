@@ -1130,8 +1130,7 @@ mod tests {
         let set: std::collections::HashSet<String> = ["claude".to_string(), "code".to_string()]
             .into_iter()
             .collect();
-        let demoted =
-            module.maybe_demote_for_dev_parent(event, &set, &["claude".to_string()]);
+        let demoted = module.maybe_demote_for_dev_parent(event, &set, &["claude".to_string()]);
         assert_eq!(demoted.severity, ThreatSeverity::Medium);
         assert_eq!(
             demoted
@@ -1157,8 +1156,7 @@ mod tests {
         config.dev_parent_allowlist = vec!["claude".into()];
         let module = ProcessModule::new(config);
 
-        let set: std::collections::HashSet<String> =
-            ["claude".to_string()].into_iter().collect();
+        let set: std::collections::HashSet<String> = ["claude".to_string()].into_iter().collect();
         let event = ThreatEvent::new(ThreatType::ReverseShell, "process", "test")
             .with_severity(ThreatSeverity::Critical);
         // immediate parent first: uv (launcher), then claude (dev tool).
@@ -1170,7 +1168,10 @@ mod tests {
             "a dev tool anywhere in the ancestry must demote, not just the immediate parent"
         );
         assert_eq!(
-            demoted.details.get("dev_parent_ancestor").map(String::as_str),
+            demoted
+                .details
+                .get("dev_parent_ancestor")
+                .map(String::as_str),
             Some("claude")
         );
 
