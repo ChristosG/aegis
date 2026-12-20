@@ -261,26 +261,21 @@ fn default_well_known_destinations() -> Vec<String> {
 }
 
 /// Default list of threat type config keys that should trigger an immediate
-/// permanent ban (first-offense, no strike counter). These are threat types
-/// where a single confirmed hit is already strong evidence of hostile intent
-/// and where the false-positive rate is low enough to justify permaban.
+/// permanent ban (first-offense, no strike counter).
 ///
-/// Conservative default — does NOT include `web_ddos`, `brute_force`, or
-/// `scanner_probe` because those have higher FP rates (a single traffic
-/// spike from a legitimate client could trigger permaban). Users can add
-/// them via config if they want more aggressive policy.
+/// v4.0.1: only `reverse_shell`. It is observed on this host (a process),
+/// so no third party can trigger it. Web attacks (`path_traversal`,
+/// `sqli_attempt`, `sensitive_file_probe`) are deliberately NOT here: a
+/// malicious page can make a visitor's browser send the attack URL to your
+/// site (`<img src="https://your.site/?f=../../etc/passwd">`), so the
+/// "attacker" IP may be an innocent visitor. Those get an instant timed
+/// block instead, and repeat offenders still escalate to a permanent ban
+/// through the strike counter (`repeat_offender_threshold` blocks within
+/// `repeat_offender_window`). Users can opt back in via config.
 ///
 /// See docs/specs/2026-04-05-aegis-v2-design.md §3 for design rationale.
 fn default_zero_tolerance_threats() -> Vec<String> {
-    vec![
-        "path_traversal".into(),
-        "sqli_attempt".into(),
-        "reverse_shell".into(),
-        // sensitive_file_probe is deliberately NOT zero-tolerance: a
-        // malicious page can make a visitor's browser request /.env
-        // (`<img src=...>`), so a single hit gets a normal (timed, strike
-        // counted) block rather than a permaban of a possibly innocent IP.
-    ]
+    vec!["reverse_shell".into()]
 }
 
 /// Default for `response.auto_reconcile_firewall`. Defaults to false

@@ -1,5 +1,28 @@
 # Changelog
 
+## [4.0.1] - 2026-12-20
+
+### Fixed
+- **`apt upgrade` left Aegis stopped and disabled.** The package `prerm` ran `systemctl disable` on every
+  upgrade (not only on removal), so `postinst` saw "not enabled" and never restarted it. `prerm` now only
+  stops/disables on `remove`; a new `preinst` records the service state and `postinst` restores it. The
+  one-time upgrade *from* 4.0.0 (whose old `prerm` still runs first) is detected from systemd's
+  stop timestamp and the service is re-enabled and restarted.
+- **No more "keep your version or install the maintainer's version?" prompt for `aegis.toml`.** The default
+  config now ships as `/usr/share/aegis/aegis.toml.default` (not a dpkg conffile) and is copied to
+  `/etc/aegis/aegis.toml` only when missing. An existing config is always kept, and `aegis config-upgrade`
+  adds new options to it; `postinst` lists every change and the backup path. (dpkg may print a harmless
+  one-time "unable to delete old directory '/etc/aegis'" warning on this upgrade.)
+- Time-dependent auth test (`test_window_persists_across_scans`) used a fixed date; timestamps are now
+  relative to the current time.
+
+### Changed
+- **Zero-tolerance default is now `["reverse_shell"]` only.** `path_traversal` and `sqli_attempt` were
+  permanent bans on the first hit, but a malicious page can make a visitor's browser send such a URL to
+  your site (`<img src="https://your.site/?f=../../etc/passwd">`), banning an innocent visitor forever.
+  They now get an instant 24h block; repeat offenders still reach a permanent ban via the strike counter
+  (3 blocks within 30 days). Opt back in with `zero_tolerance_threats = ["path_traversal", "sqli_attempt", "reverse_shell"]`.
+
 ## [4.0.0] - 2026-12-20 — "Hyper Defense"
 
 Built from an audit of 67 days of the production journal (2.8M lines) plus

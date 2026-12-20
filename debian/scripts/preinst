@@ -1,0 +1,41 @@
+#!/bin/sh
+set -e
+
+# Record whether the service was enabled/running, for postinst to restore.
+#
+# dpkg upgrade order: old prerm -> new preinst -> unpack -> new postinst.
+# From 4.0.1 on, prerm leaves the service alone on upgrade, so the state
+# seen here is the real one. Aegis <= 4.0.0 shipped a prerm that stopped
+# AND disabled the service on every upgrade (so it never came back). When
+# upgrading from such a version, a service that was stopped within the last
+# few minutes was stopped by that old prerm: treat it as enabled+running.
+STATE_DIR=/var/lib/aegis
+STATE_FILE=$STATE_DIR/upgrade-service-state
+RECENT_STOP_SECS=300
+
+case "$1" in
+    upgrade|install)
+        # $2 is the previously installed version (empty on a first install).
+        if [ -n "$2" ] && command -v systemctl >/dev/null 2>&1; then
+            mkdir -p "$STATE_DIR"
+            enabled=0
+            active=0
+            if systemctl is-enabled --quiet aegis 2>/dev/null; then enabled=1; fi
+            if systemctl is-active --quiet aegis 2>/dev/null; then active=1; fi
+            if [ "$active" = 0 ] && dpkg --compare-versions "$2" le "4.0.0-1"; then
+                stopped_us=$(systemctl show aegis -p InactiveEnterTimestampMonotonic --value 2>/dev/null || echo 0)
+                started_us=$(systemctl show aegis -p ActiveEnterTimestampMonotonic --value 2>/dev/null || echo 0)
+                uptime_us=$(awk '{printf "%d", $1 * 1000000}' /proc/uptime 2>/dev/null || echo 0)
+                case "$stopped_us$started_us$uptime_us" in *[!0-9]*) stopped_us=0 ;; esac
+                if [ "${stopped_us:-0}" -gt 0 ] && [ "${started_us:-0}" -gt 0 ] \
+                    && [ $((uptime_us - stopped_us)) -lt $((RECENT_STOP_SECS * 1000000)) ]; then
+                    enabled=1
+                    active=1
+                fi
+            fi
+            printf 'enabled=%s\nactive=%s\n' "$enabled" "$active" > "$STATE_FILE"
+        fi
+        ;;
+esac
+
+exit 0

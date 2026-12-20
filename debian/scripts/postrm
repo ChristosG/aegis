@@ -63,6 +63,7 @@ case "$1" in
         # 4. Remove config and data directories.
         rm -rf /etc/aegis/
         rm -rf /root/.aegis/
+        rm -rf /var/lib/aegis/
 
         echo "  Aegis purged. All config, data, and system modifications removed."
         ;;

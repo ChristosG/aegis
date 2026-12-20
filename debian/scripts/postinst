@@ -2,45 +2,81 @@
 set -e
 
 AEGIS=/usr/local/bin/aegis
+CONFIG=/etc/aegis/aegis.toml
+DEFAULT_CONFIG=/usr/share/aegis/aegis.toml.default
+STATE_FILE=/var/lib/aegis/upgrade-service-state
+
+# Only act when dpkg configures the package.
+[ "$1" = "configure" ] || exit 0
 
 mkdir -p /root/.aegis
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload
 fi
 
-# $2 is set to the old version on upgrade, empty on fresh install
+# Since 4.0.1 the config is NOT a dpkg conffile, so apt never asks the
+# "keep your version / install the maintainer's version" question. A
+# config that already exists is always kept; aegis config-upgrade adds new
+# options to it below. The default is installed only when there is none.
+if [ ! -f "$CONFIG" ] && [ -f "$DEFAULT_CONFIG" ]; then
+    mkdir -p /etc/aegis
+    install -m 644 "$DEFAULT_CONFIG" "$CONFIG"
+    CONFIG_CREATED=1
+fi
+
+# $2 is the previously configured version on upgrade, empty on a first install.
 if [ -n "$2" ]; then
-    # Upgrade: merge new config options, restart service
     echo ""
     echo "  Aegis upgraded (${2} -> $($AEGIS --version 2>/dev/null || echo 'new'))."
 
-    # Backup config before upgrade merge, restore on failure, clean up on success
-    if [ -f /etc/aegis/aegis.toml ]; then
-        cp /etc/aegis/aegis.toml /etc/aegis/aegis.toml.bak
+    if [ -n "${CONFIG_CREATED:-}" ]; then
+        echo "  No config found; installed the default at $CONFIG."
+    else
+        echo "  Your settings in $CONFIG were kept."
+        # config-upgrade only ADDS missing options (with their defaults) and
+        # migrates values that still equal a known-bad old default. It
+        # writes a timestamped backup and lists every change.
+        if upgrade_out=$($AEGIS config-upgrade 2>&1); then
+            if printf '%s\n' "$upgrade_out" | grep -q 'Config upgrade summary: up to date'; then
+                echo "  It is already up to date; nothing changed."
+            elif printf '%s\n' "$upgrade_out" | grep -q 'Config upgrade summary:'; then
+                echo "  New options were added to it (your existing values are untouched"
+                echo "  unless listed with ~ below):"
+                printf '%s\n' "$upgrade_out" | grep -E '^[[:space:]]+[+~=] |Backup:' | sed 's/^ */    /'
+            else
+                echo "  Config checked; nothing changed."
+            fi
+        else
+            echo "  WARN: config-upgrade failed, config left unchanged:"
+            printf '%s\n' "$upgrade_out" | sed 's/^/    /'
+        fi
     fi
 
-    # config-upgrade adds missing keys, migrates known-bad legacy values and
-    # writes its own timestamped backup (aegis.toml.bak-YYYYMMDDHHMMSS).
-    if upgrade_out=$($AEGIS config-upgrade 2>&1); then
-        summary=$(printf '%s\n' "$upgrade_out" | grep -m1 'Config upgrade summary:' | sed 's/^ *//' || true)
-        echo "  Config merge: OK"
-        if [ -n "$summary" ]; then
-            echo "  $summary"
-        fi
-    else
-        echo "  WARN: config-upgrade failed: $upgrade_out"
-        if [ -f /etc/aegis/aegis.toml.bak ]; then
-            cp /etc/aegis/aegis.toml.bak /etc/aegis/aegis.toml
-            echo "  Restored config from backup."
-        fi
+    # Restore the service state recorded by preinst. Without a record, fall
+    # back to: restart if enabled.
+    was_enabled=""
+    was_active=""
+    if [ -f "$STATE_FILE" ]; then
+        if grep -qx 'enabled=1' "$STATE_FILE"; then was_enabled=1; else was_enabled=0; fi
+        if grep -qx 'active=1' "$STATE_FILE"; then was_active=1; else was_active=0; fi
+        rm -f "$STATE_FILE"
     fi
-    rm -f /etc/aegis/aegis.toml.bak
-
-    if systemctl is-enabled --quiet aegis 2>/dev/null; then
-        systemctl try-restart aegis
-        echo "  Service restarted. Blocked IPs and config preserved."
-    else
-        echo "  Service not enabled. Start with: sudo systemctl enable --now aegis"
+    if command -v systemctl >/dev/null 2>&1; then
+        if [ "$was_enabled" = 1 ]; then
+            systemctl enable aegis >/dev/null 2>&1 || true
+        fi
+        if [ "$was_active" = 1 ] || { [ -z "$was_active" ] && systemctl is-enabled --quiet aegis 2>/dev/null; }; then
+            if systemctl restart aegis; then
+                echo "  Service restarted on the new version. Blocked IPs preserved."
+            else
+                echo "  WARN: service restart failed. Check: sudo journalctl -u aegis -n 50"
+            fi
+        elif systemctl is-enabled --quiet aegis 2>/dev/null; then
+            echo "  Service is enabled but was not running before the upgrade; left stopped."
+            echo "  Start it with: sudo systemctl start aegis"
+        else
+            echo "  Service not enabled. Start with: sudo systemctl enable --now aegis"
+        fi
     fi
     echo ""
 else
@@ -50,16 +86,18 @@ else
         systemctl enable --now aegis 2>/dev/null || true
         echo ""
         echo "  Aegis installed and started."
-        echo "  Config: /etc/aegis/aegis.toml"
+        echo "  Config: $CONFIG"
         echo ""
     else
         echo ""
         echo "  Aegis installed. Next steps:"
         echo "    1. sudo aegis init                     (first-time system hardening)"
         echo "    2. sudo systemctl enable --now aegis   (start the daemon)"
-        echo "  Config: /etc/aegis/aegis.toml"
+        echo "  Config: $CONFIG"
         echo ""
         echo "  Do NOT run 'aegis init' on upgrades — it is only for first-time setup."
         echo ""
     fi
 fi
+
+exit 0
