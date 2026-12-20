@@ -749,20 +749,22 @@ impl Engine {
         // Auto-respond if the response engine is enabled.
         if self.config.response.enabled {
             let action = self.response_engine.determine_action(&threat);
-            if self.downgrade_if_trusted(&mut threat, &action) {
+            let trust = self.apply_trust(&mut threat, &action);
+            if matches!(trust, TrustOutcome::BlockSkipped) {
                 println!(
                     "    {} trusted IP, block skipped",
                     "RESPONSE:".yellow().bold()
                 );
             } else if action != ResponseAction::Log {
                 let mut state = self.state.write().await;
-                match self.response_engine.respond(&threat, &mut state).await {
+                let subject = trust.subject().unwrap_or(&threat);
+                match self.response_engine.respond(subject, &mut state).await {
                     Ok(msg) => {
                         info!(action = %msg, "Auto-response executed");
                         threat.auto_responded = true;
                         threat
                             .details
-                            .insert("response_action".to_string(), format!("{}", action));
+                            .insert("response_action".to_string(), trust.action_label(&action));
                         println!("    {} {}", "RESPONSE:".green().bold(), msg);
                     }
                     Err(e) => error!(error = %e, "Auto-response failed"),
@@ -797,11 +799,13 @@ impl Engine {
 
         for threat in threats.iter_mut() {
             let action = self.response_engine.determine_action(threat);
-            if action == ResponseAction::Log || self.downgrade_if_trusted(threat, &action) {
+            let trust = self.apply_trust(threat, &action);
+            if action == ResponseAction::Log || matches!(trust, TrustOutcome::BlockSkipped) {
                 continue;
             }
 
-            match self.response_engine.respond(threat, &mut state).await {
+            let subject = trust.subject().unwrap_or(threat);
+            match self.response_engine.respond(subject, &mut state).await {
                 Ok(msg) => {
                     info!(
                         threat_id = %threat.id,
@@ -811,7 +815,7 @@ impl Engine {
                     threat.auto_responded = true;
                     threat
                         .details
-                        .insert("response_action".to_string(), format!("{}", action));
+                        .insert("response_action".to_string(), trust.action_label(&action));
                 }
                 Err(e) => {
                     error!(
@@ -825,27 +829,37 @@ impl Engine {
     }
 
     /// v4 WP-B: a source IP with a recent successful SSH login from a public
-    /// address is never auto-blocked. When `action` would block, tag the
-    /// threat (`trusted_ip: true`, `response_action: alert`) and return true
-    /// so the caller skips the response engine; the alert path still runs.
-    fn downgrade_if_trusted(&self, threat: &mut ThreatEvent, action: &ResponseAction) -> bool {
+    /// address (journald-attested, see `util::trusted_ips`) is never
+    /// auto-blocked. Only the AUTO-BLOCK part of a decision is affected:
+    /// * `Block` -> skipped; the threat is tagged `trusted_ip: true`,
+    ///   `response_action: alert`, and alerting still runs.
+    /// * `BlockAndKill` -> the kill still runs, on a copy of the threat
+    ///   without `source_ip` (so the response engine cannot block it);
+    ///   tagged `trusted_ip: true`, `response_action: kill`.
+    /// * Every other action, and untrusted IPs, are unchanged.
+    fn apply_trust(&self, threat: &mut ThreatEvent, action: &ResponseAction) -> TrustOutcome {
         if !matches!(action, ResponseAction::Block | ResponseAction::BlockAndKill) {
-            return false;
+            return TrustOutcome::Untrusted;
         }
         let Some(ip) = threat.source_ip else {
-            return false;
+            return TrustOutcome::Untrusted;
         };
         if !self.trusted_ips.is_trusted(&ip) {
-            return false;
+            return TrustOutcome::Untrusted;
         }
-        info!(ip = %ip, threat_type = %threat.threat_type, "Trusted IP (recent successful login): block downgraded to alert");
+        info!(ip = %ip, threat_type = %threat.threat_type, action = %action, "Trusted IP (recent successful login): auto-block suppressed");
         threat
             .details
             .insert("trusted_ip".to_string(), "true".to_string());
+        if *action == ResponseAction::BlockAndKill {
+            let mut kill_only = threat.clone();
+            kill_only.source_ip = None;
+            return TrustOutcome::KillOnly(Box::new(kill_only));
+        }
         threat
             .details
             .insert("response_action".to_string(), "alert".to_string());
-        true
+        TrustOutcome::BlockSkipped
     }
 
     /// Save the current block list to disk.
@@ -855,6 +869,34 @@ impl Engine {
             warn!(error = %e, "Failed to persist block list to disk");
         } else if !state.blocked_ips.is_empty() {
             info!(count = state.blocked_ips.len(), "Block list saved to disk");
+        }
+    }
+}
+
+/// Result of the trusted-IP check for one response decision.
+enum TrustOutcome {
+    /// Not trusted (or not a blocking action): respond normally.
+    Untrusted,
+    /// Trusted IP and a plain `Block`: skip the response engine.
+    BlockSkipped,
+    /// Trusted IP and `BlockAndKill`: respond with this IP-less copy so only
+    /// the kill runs.
+    KillOnly(Box<ThreatEvent>),
+}
+
+impl TrustOutcome {
+    /// The event to hand to the response engine instead of the original.
+    fn subject(&self) -> Option<&ThreatEvent> {
+        match self {
+            TrustOutcome::KillOnly(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    fn action_label(&self, action: &ResponseAction) -> String {
+        match self {
+            TrustOutcome::KillOnly(_) => ResponseAction::Kill.to_string(),
+            _ => action.to_string(),
         }
     }
 }
@@ -977,8 +1019,13 @@ mod tests {
         store.mark(trusted, "chris", Utc::now(), 30);
         store.save(&TrustedIps::path_in(tmp.path())).unwrap();
 
-        let mut t = ThreatEvent::new(ThreatType::BruteForce, "auth", "bf").with_source_ip(trusted);
-        assert!(engine.downgrade_if_trusted(&mut t, &ResponseAction::Block));
+        let bf = |ip| ThreatEvent::new(ThreatType::BruteForce, "auth", "bf").with_source_ip(ip);
+
+        let mut t = bf(trusted);
+        assert!(matches!(
+            engine.apply_trust(&mut t, &ResponseAction::Block),
+            TrustOutcome::BlockSkipped
+        ));
         assert_eq!(
             t.details.get("trusted_ip").map(String::as_str),
             Some("true")
@@ -988,11 +1035,37 @@ mod tests {
             Some("alert")
         );
 
+        // BlockAndKill: only the block is suppressed; the kill runs on an
+        // IP-less copy.
+        let mut t = bf(trusted);
+        let out = engine.apply_trust(&mut t, &ResponseAction::BlockAndKill);
+        let subject = out.subject().expect("kill-only subject");
+        assert_eq!(subject.source_ip, None);
+        assert_eq!(t.source_ip, Some(trusted));
+        assert_eq!(out.action_label(&ResponseAction::BlockAndKill), "kill");
+        assert_eq!(
+            t.details.get("trusted_ip").map(String::as_str),
+            Some("true")
+        );
+
         // Non-blocking actions and untrusted IPs are untouched.
-        let mut t = ThreatEvent::new(ThreatType::BruteForce, "auth", "bf").with_source_ip(trusted);
-        assert!(!engine.downgrade_if_trusted(&mut t, &ResponseAction::Alert));
-        let mut t = ThreatEvent::new(ThreatType::BruteForce, "auth", "bf").with_source_ip(other);
-        assert!(!engine.downgrade_if_trusted(&mut t, &ResponseAction::Block));
+        for action in [
+            ResponseAction::Alert,
+            ResponseAction::Kill,
+            ResponseAction::Log,
+        ] {
+            let mut t = bf(trusted);
+            assert!(matches!(
+                engine.apply_trust(&mut t, &action),
+                TrustOutcome::Untrusted
+            ));
+            assert!(!t.details.contains_key("trusted_ip"));
+        }
+        let mut t = bf(other);
+        assert!(matches!(
+            engine.apply_trust(&mut t, &ResponseAction::Block),
+            TrustOutcome::Untrusted
+        ));
         assert!(!t.details.contains_key("trusted_ip"));
     }
 
