@@ -166,6 +166,7 @@ pub async fn status_page(State(ctx): State<AppContext>) -> Html<String> {
         ("anomaly", config.anomaly.enabled),
         ("honeypot", config.honeypot.enabled),
         ("cert", config.cert.enabled),
+        ("nginx_audit", config.nginx_audit.enabled),
     ];
 
     let mut module_cards = String::new();
@@ -187,7 +188,9 @@ pub async fn status_page(State(ctx): State<AppContext>) -> Html<String> {
         } else {
             ("status-disabled", "Disabled")
         };
-        let in_config = config.general.modules.contains(&name.to_string());
+        // nginx_audit runs on its own flag, not via the modules list.
+        let in_config =
+            *name == "nginx_audit" || config.general.modules.contains(&name.to_string());
         let config_note = if *enabled && !in_config {
             r#" <span style="color:var(--accent-gold);font-size:11px">(not in modules list)</span>"#
         } else {
@@ -350,6 +353,7 @@ pub async fn api_status(State(ctx): State<AppContext>) -> Json<serde_json::Value
         ("anomaly", config.anomaly.enabled),
         ("honeypot", config.honeypot.enabled),
         ("cert", config.cert.enabled),
+        ("nginx_audit", config.nginx_audit.enabled),
     ]
     .iter()
     .map(|(name, enabled)| serde_json::json!({ "name": name, "enabled": enabled }))

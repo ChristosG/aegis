@@ -19,6 +19,20 @@ pub enum WhitelistAction {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub enum CloudflareAction {
+    /// Read-only check of every configured account: token file, IP list,
+    /// zones and the blocking rule. Changes nothing.
+    Check,
+    /// Push the current block list to Cloudflare now (the daemon also does
+    /// this on its own every `interval_secs`).
+    Sync {
+        /// Only show how many IPs would be pushed.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
 /// Aegis -- Linux Security Monitoring & Response Tool
 #[derive(Parser, Debug)]
 #[command(
@@ -164,6 +178,12 @@ pub enum Commands {
 
     /// Validate the current configuration file and report errors/warnings.
     Check,
+
+    /// Cloudflare edge blocking: check the setup or push the block list now.
+    Cloudflare {
+        #[command(subcommand)]
+        action: CloudflareAction,
+    },
 
     /// Manage the IP whitelist (IPs that are never blocked).
     Whitelist {

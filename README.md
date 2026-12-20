@@ -8,14 +8,10 @@
   </pre>
 </p>
 
-<h3 align="center">Linux Security Monitoring & Automated Response</h3>
+<h3 align="center">Linux host intrusion detection and automated response</h3>
 
 <p align="center">
-  <em>A lightweight, single-binary security tool that detects network attacks, malware, brute-force attempts, file tampering, web exploits, and known-malicious IPs &mdash; then automatically blocks them.</em>
-</p>
-
-<p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-2.6.0-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-4.1.0-blue">
   <img alt="Language" src="https://img.shields.io/badge/language-Rust-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux-green">
@@ -23,2145 +19,1003 @@
   <img alt="Semgrep" src="https://img.shields.io/badge/semgrep-0_findings-brightgreen">
 </p>
 
-<h4 align="center">Get Aegis running in 30 seconds</h4>
+Aegis is a single Rust daemon for one Linux server. It reads sshd's journal, nginx access logs, `/proc`,
+the file system and public threat feeds. Every attacking IP gets a score, and once the evidence is strong
+enough the IP is blocked: in the kernel (nftables sets), in nginx (a `geo` map that returns 444) and,
+optionally, at Cloudflare's edge (an IP List plus one WAF rule per zone). It also kills crypto miners and
+reverse shells, and alerts you by desktop notification, email, webhook, Slack or Telegram. There is no
+database, no agent fleet and no cloud service. The config is one TOML file and the state is a handful of
+JSON files.
 
-**Option 1: APT repository** (Debian/Ubuntu) — recommended:
-```bash
-curl -fsSL https://christosg.github.io/aegis/gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/aegis.gpg
-echo "deb [signed-by=/etc/apt/keyrings/aegis.gpg] https://christosg.github.io/aegis stable main" | sudo tee /etc/apt/sources.list.d/aegis.list
-sudo apt update && sudo apt install aegis-full
-sudo aegis init
-sudo systemctl enable --now aegis
-```
-> Update to latest: `sudo apt update && sudo apt install --only-upgrade aegis-full`
-
-**Option 2: Install script** — works on any Linux distro:
-```bash
-# CLI only
-curl -fsSL https://raw.githubusercontent.com/ChristosG/aegis/main/install.sh | sudo bash
-# Full (with web dashboard)
-curl -fsSL https://raw.githubusercontent.com/ChristosG/aegis/main/install.sh | sudo bash -s -- --full
-```
-
-**Uninstall:**
-```bash
-# APT
-sudo apt remove aegis-full    # or aegis
-# Install script
-curl -fsSL https://raw.githubusercontent.com/ChristosG/aegis/main/uninstall.sh | sudo bash -s -- --yes
-```
+It was built from, and is tuned against, a real deployment: a home server that serves about 20 sites
+through Cloudflare Tunnel, nginx and Docker. The 4.x defaults come from replaying 67 days of that host's
+journal and a week of its nginx logs.
 
 ---
 
-## What's new in v2.6.0
+## Contents
 
-v2.6.0 is the **"Safety Pin & Proper Detection"** release. It ships five coordinated changes built in response to a production incident where an earlier version of Aegis silently firewall-blocked legitimate CloudFront and GitHub endpoints due to a false-positive C2 beacon detection. Full post-mortem + design doc at `docs/specs/2026-04-05-aegis-v2-design.md`.
-
-- **🛡️  Safety Pin** — A project-maintained `well_known_destinations` CIDR list (Anthropic, Cloudflare, GitHub, AWS CloudFront, Google, Fastly) that the response engine refuses to auto-block. Detections are still recorded, only the firewall action is suppressed. Fixes the class of bug where noisy threat intel occasionally flags CDN edges and Aegis then blocks the CDN.
-- **⏱️  Time-Series C2 Beacon Detection** — Full rewrite of the C2 beacon detector using **coefficient-of-variation analysis** on inter-arrival times. Replaces the count-based detector that false-positived on every HTTP/2 API client. Requires 4+ samples in a 300s window; CoV < 0.3 and interval in [30s, 900s] to fire. Per-(local_exe, remote_ip, port) state persisted to `beacon_history.json` across daemon restarts.
-- **🚫 Zero-Tolerance Threat Types** — New `zero_tolerance_threats` config. Default `["path_traversal", "sqli_attempt", "reverse_shell"]`. First confirmed offense → permanent ban, bypassing the strike counter. Whitelist + safety pin still win.
-- **🔍 Drift Detection** — Every housekeeping tick, Aegis diffs `block_list.json` against the live `AEGIS_BLOCK` iptables chain and logs discrepancies. Optional auto-reconciliation (`auto_reconcile_firewall = true`) with a safety threshold that refuses to act on large initial drift.
-- **🌐 ASN / Destination Reputation Enrichment** — New `src/util/asn_lookup.rs` module with `whois`-backed classification of IPs into `KnownInfrastructure` / `MajorCloudCustomer` / `HostingProvider` / `ResidentialIsp` / `Unknown`. On-disk cache at `~/.aegis/asn_cache.json` with 30-day TTL. Standalone API for v2.6.0; wires into the safety pin hot path in v2.6.1.
-- **📋 Honest Block Outcomes** — `ResponseEngine::block_ip()` now returns a typed `BlockOutcome` enum instead of unit-result-with-silent-skips. Response-action messages accurately describe what actually happened (blocked / safety-pinned / whitelisted / rate-limited / zero-tolerance permaban).
-
-**Upgrade path:** fully backwards-compatible. Every new config field has a sensible default, so existing `/etc/aegis/aegis.toml` files load unchanged and get the new features automatically. On APT/dpkg upgrade, `aegis config-upgrade` runs in postinst and merges new keys into your existing config with comments preserved.
-
-**Full migration notes and deployment checklist** → `docs/specs/2026-04-05-aegis-v2-design.md` §7
-**Emergency triage for existing iptables drift** → `docs/TRIAGE_PHASE_A0.md` + `scripts/unblock_infrastructure_fps.sh`
-
----
-
-## Why Aegis?
-
-After spending days manually defending a Linux web server against a botnet SYN flood, SSH brute-force attacks, and vulnerability scanners, we automated everything we did into a single Rust binary.
-
-Aegis is what you get when incident response hardens into permanent infrastructure.
-
-Zero runtime dependencies, ~7.6 MB binary, installs in seconds, detects real threats in milliseconds.
-
-```
-$ sudo aegis scan
-
-[*] Scanning: auth
-------------------------------------------------------------
-  high [2026-03-13 02:58:09 UTC] Brute Force -- SSH brute force detected: 221 failed attempts from 203.0.113.42
-       Source IP : 203.0.113.42
-       Target    : sshd
-
-[*] Scanning: web
-------------------------------------------------------------
-  high [2026-03-13 02:58:09 UTC] SQL Injection -- SQL injection attempt detected from 198.51.100.77
-       Source IP : 198.51.100.77
-  high [2026-03-13 02:58:09 UTC] Web DDoS -- Potential DDoS: 198.51.100.77 sent 2097 requests
-       Source IP : 198.51.100.77
-
-============================================================
- SCAN SUMMARY
-============================================================
-  Duration     : 0.02s
-  Modules      : network, process, auth, file_integrity, web, threat_intel
-  Total threats: 91
-    high       : 76
-    low        : 14
-    info       : 1
-============================================================
-```
-
----
-
-## Table of Contents
-
-- [Features](#features)
-- [Quick Start](#quick-start)
-- [Installation](#installation)
+- [What's new](#whats-new)
+- [Is Aegis for you?](#is-aegis-for-you)
+- [How it protects you](#how-it-protects-you)
+- [Quick start](#quick-start)
+- [Behind Cloudflare or a reverse proxy](#behind-cloudflare-or-a-reverse-proxy)
 - [Usage](#usage)
-  - [System Hardening Init](#system-hardening-init)
-  - [One-Shot Scan](#one-shot-scan)
-  - [Threat Deduplication](#threat-deduplication)
-  - [Daemon Mode](#daemon-mode)
-  - [File Integrity Baseline](#file-integrity-baseline)
-  - [Manual IP Blocking](#manual-ip-blocking)
-  - [Security Reports](#security-reports)
-  - [Self-Update](#self-update)
-- [Detection Modules](#detection-modules)
-  - [Network Module](#network-module)
-  - [Process Module](#process-module)
-  - [Authentication Module](#authentication-module)
-  - [Web Module](#web-module)
-  - [File Integrity Module](#file-integrity-module)
-  - [Threat Intelligence Module](#threat-intelligence-module)
-  - [Anomaly Detection Module](#anomaly-detection-module)
-  - [Honeypot Module](#honeypot-module)
-  - [Certificate Monitoring Module](#certificate-monitoring-module)
-  - [DNS Module](#dns-module)
-  - [Rootkit Detection Module](#rootkit-detection-module)
-  - [SSH Session Module](#ssh-session-module)
-  - [CIS Benchmark Auditing](#cis-benchmark-auditing)
-- [What's new in v2.6.0](#whats-new-in-v260)
-- [Automated Response](#automated-response)
-  - [Response Actions](#response-actions)
-  - [Firewall Backends](#firewall-backends)
-  - [Safety Mechanisms](#safety-mechanisms)
-    - Rate Limiting, IP Whitelist, **Well-Known Destinations Safety Pin (v2.6.0+)**, **Zero-Tolerance Threat Types (v2.6.0+)**, **Drift Detection (v2.6.0+)**
+- [Detection modules](#detection-modules)
+- [Automated response](#automated-response)
+- [False positives: unblock and whitelist](#false-positives-unblock-and-whitelist)
+- [Configuration reference](#configuration-reference)
 - [Alerting](#alerting)
-  - [Terminal Output](#terminal-output)
-  - [JSON Log File](#json-log-file)
-  - [Email Alerts](#email-alerts)
-  - [Webhook Alerts](#webhook-alerts)
-  - [Slack Alerts](#slack-alerts)
-  - [Telegram Alerts](#telegram-alerts)
-- [Web Dashboard](#web-dashboard)
-- [Configuration Reference](#configuration-reference)
-- [Threat Reference](#threat-reference)
-- [Storage & Log Management](#storage--log-management)
+- [Web dashboard](#web-dashboard)
+- [AbuseIPDB reporting (opt-in)](#abuseipdb-reporting-opt-in)
+- [Footprint](#footprint)
+- [Files and state](#files-and-state)
+- [Service hardening](#service-hardening)
+- [Building from source](#building-from-source)
 - [Architecture](#architecture)
-- [Security Hardening](#security-hardening)
-- [Deployment](#deployment)
-  - [systemd Service](#systemd-service)
-  - [Capabilities Mode](#capabilities-mode)
-- [Enterprise Features](#enterprise-features)
-  - [eBPF Monitoring](#ebpf-monitoring)
-  - [TLS Fingerprinting](#tls-fingerprinting)
-  - [YARA Scanning](#yara-scanning)
-  - [Fleet Server](#fleet-server)
-- [Building from Source](#building-from-source)
 - [Contributing](#contributing)
 - [License](#license)
 
 ---
 
-## Features
+## What's new
 
-| Category | What it does |
-|----------|-------------|
-| **Network** | Detects SYN floods, port scans, suspicious outbound connections, C2 beacons |
-| **Process** | Catches crypto miners, reverse shells, binaries running from /tmp or /dev/shm |
-| **Auth** | SSH brute-force detection, root login alerts, login anomaly tracking |
-| **Web** | Nginx log analysis for DDoS, SQL injection, path traversal, vulnerability scanners |
-| **File Integrity** | SHA-256 baseline comparison with optional real-time inotify monitoring |
-| **Threat Intel** | Cross-references active connections against 6 curated blocklists |
-| **Anomaly** | Unusual login times, cron/sudoers changes, new user accounts, kernel module integrity |
-| **Honeypot** | Decoy port listeners with automatic IP blocking on connection |
-| **Cert Monitoring** | TLS certificate expiry monitoring with configurable warning threshold |
-| **Web Dashboard** | Real-time security dashboard with 6 pages, WebSocket live feed, auto token auth when network-exposed |
-| **Auto-Response** | Blocks IPs via iptables/nftables/ufw, kills malicious processes |
-| **Threat Dedup** | Cross-run deduplication with configurable TTL &mdash; same threat won't re-alert within the window |
-| **JSONL Logging** | All threats persisted to `~/.aegis/threats.jsonl` with automatic rotation (10 MB, 3 old files), streaming reads, and dashboard storage monitoring |
-| **Self-Update** | `aegis update` downloads the latest release from GitHub with SHA-256 checksum verification |
-| **Alerting** | Terminal, JSON log, SMTP email, Slack, Telegram, webhooks |
-| **Connection Rate** | Per-IP connection rate monitoring with configurable threshold |
-| **Outbound Anomaly** | Detects new outbound destinations not in established baseline |
-| **DNS Monitoring** | DGA domain detection via Shannon entropy, DNS tunneling via query rate analysis |
-| **Rootkit Detection** | Hidden process detection, LD_PRELOAD scanning, kernel symbol inspection, hidden file checks |
-| **SSH Session Analysis** | Audit log parsing for suspicious commands (reverse shells, data exfil, anti-forensics) |
-| **Container Awareness** | Docker/containerd/podman/LXC detection, container escape detection, per-threat container context |
-| **CIS Benchmarks** | Automated compliance auditing: SSH hardening, firewall, file permissions, kernel params |
-| **Forensic Snapshots** | Automated evidence capture on critical threats: process state, network, file descriptors |
-| **Threat Enrichment** | AbuseIPDB, Shodan, GreyNoise API integration with caching |
-| **eBPF Monitoring** | Real-time process/network/file tracing with automatic polling fallback (opt-in) |
-| **TLS Fingerprinting** | JA3/JA4 hash computation, known-bad C2 fingerprint matching (opt-in) |
-| **YARA Scanning** | Rule-based malware detection with known-good binary caching (opt-in) |
-| **Fleet Server** | gRPC-based central aggregation for multi-host monitoring (opt-in) |
+### 4.1.0
 
-**Design principles:**
-- Single static binary &mdash; no Python, no JVM, no containers
-- Minimal `unsafe` code &mdash; one targeted `libc::kill(pid, 0)` call for rootkit hidden process detection
-- No listening sockets in core &mdash; web dashboard is opt-in via feature flag
-- No shell invocation &mdash; all external commands use safe `Command::new()` with explicit args
-- Minimal dependencies &mdash; every crate justified and auditable
+- **Cloudflare edge blocking** (`[cloudflare]`, off by default). Aegis keeps one IP List per Cloudflare
+  account equal to its active block list, plus one WAF custom rule `ip.src in $aegis_blocklist` per zone.
+  Blocked attackers are then stopped at Cloudflare before they reach your host. Each account has its own
+  token file and fails on its own, and only changes are sent. New commands: `aegis cloudflare check` and
+  `aegis cloudflare sync [--dry-run]`. See [step 5 of the proxy guide](#5-block-at-cloudflares-edge-optional).
+- **nginx config audit** (`[nginx_audit]`, on when `/etc/nginx/nginx.conf` exists). It flags sites that
+  Aegis cannot see or protect: a vhost without the real-IP setup the other sites use, a vhost that skips
+  the Aegis blocklist, or a vhost that logs to a file or format Aegis does not read. It only alerts and
+  never blocks. `aegis check` prints the same report.
+
+### 4.0 "Hyper Defense" in short
+
+4.0.0 was built from an audit of 67 days of production journal (2.8M lines), a week of nginx logs and
+70 days of sshd records. Design: [docs/specs/2026-12-20-hyper-defense.md](docs/specs/2026-12-20-hyper-defense.md).
+
+- **nftset kernel firewall**: one `inet aegis_hd` table with timeout sets (the kernel expires blocks), a
+  `prerouting` hook that also covers Docker-published ports, IPv4 and IPv6, preemptive drops of high-weight
+  threat-feed CIDRs, and kernel-side port-scan detection. Old `AEGIS_BLOCK` iptables rules migrate
+  automatically.
+- **SSH from journald**: on Ubuntu 24.04+ sshd logs only to the journal, so 3.x never saw SSH attacks.
+  It now also catches low-and-slow brute force (24 h window), and a successful login trusts that IP for 30 days.
+- **Reputation engine**: a decaying per-IP score from web, SSH, network and feed signals. A single weak
+  signal no longer blocks anyone. On a replayed week of real traffic it blocked 85 scanners and 0 of 41
+  legitimate clients.
+- **Web hardening**: multi-round URL decoding, `sensitive_file_probe` (`.env`, `.git/config`, keys, cloud
+  metadata SSRF), and probe matching that looks at the response status, so a real app at `/console` is
+  not treated as a probe.
+- **nginx geo blocklist** for sites behind a CDN, **verified search-engine crawlers** (reverse and forward
+  DNS), **AbuseIPDB reporting** (off by default) and a `/defense` dashboard page.
+- **Owner protection**: `go test` binaries, build tools and your interactive sessions are no longer killed.
+- 4.0.1/4.0.2 fixed upgrades: `apt upgrade` restores the service's previous state, and the config is
+  never overwritten. The zero-tolerance default is now `reverse_shell` only.
+
+Older history (2.x and 3.x): [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## Quick Start
+## Is Aegis for you?
 
-```bash
-# Install (Debian/Ubuntu)
-sudo apt install aegis-full    # after adding APT repo (see Installation)
+**Good fit:** a Debian/Ubuntu server or desktop that runs sshd and nginx (directly or through Cloudflare
+or a tunnel), maybe some Docker containers, and has one admin who wants attackers blocked automatically
+and to hear about anything serious.
 
-# Or build from source
-git clone https://github.com/ChristosG/aegis.git
-cd aegis && cargo build --release
+**Know the limits before you install:**
 
-# Full system hardening (config, sysctl, baseline, firewall, fail2ban, systemd, dashboard)
-sudo aegis init
+- **Linux only, root daemon.** The service runs as root (under a systemd sandbox, see
+  [Service hardening](#service-hardening)) because it changes firewall state, reads `/proc` and every log,
+  and can kill processes. Packages exist for amd64 and arm64 Debian/Ubuntu with systemd.
+- **Detection is heuristic.** Thresholds, patterns and scores catch real attacks, but they can and do hit
+  legitimate traffic now and then. Expect to whitelist a few IPs, and know [how to unblock](#false-positives-unblock-and-whitelist).
+  Use `dry_run = true` first if you want to watch before Aegis acts.
+- **Kernel blocks do not reach traffic that comes through a CDN or tunnel.** Behind Cloudflare (proxy or
+  Tunnel) every web request reaches your host from Cloudflare or from `cloudflared` on localhost, not from
+  the attacker. That is why the nginx blocklist and Cloudflare edge layers exist. Without them, a
+  proxied site is detected but not protected. See [Behind Cloudflare or a reverse proxy](#behind-cloudflare-or-a-reverse-proxy).
+- **Web detection reads nginx logs only** (combined format, optionally with `$host`). Apache, Caddy and
+  others are untested.
+- **What is tested:** several hundred unit and integration tests run in CI (the count is in the badge). The nftset firewall
+  was validated on a real kernel in an isolated network namespace. The package upgrade path was rehearsed
+  against a modelled systemd and checked on a real host. Thresholds were calibrated by replaying one
+  production host's logs. One host is not every host, so watch the first days of alerts.
+- **Nothing goes to a third party unless you enable it.** By default the only outbound traffic is the
+  threat-feed downloads, plus reverse-DNS lookups through your resolver to verify crawlers. AbuseIPDB
+  reporting, Cloudflare sync and the alert channels are all off by default.
 
-# Run a full scan
-sudo aegis scan
+---
 
-# Run with auto-response (blocks attackers, kills miners)
-sudo aegis scan --auto-respond
+## How it protects you
 
-# Start daemon mode
-sudo systemctl enable --now aegis
+```
+ DETECTION (what Aegis reads)                    DECISION                    ENFORCEMENT
+ ────────────────────────────                    ────────                    ───────────
+ sshd via journald, auth.log  ──┐
+ nginx access logs            ──┤                                       ┌─> kernel: nftset table
+ /proc/net (connections)      ──┤      ┌────────────────────────┐      │   inet aegis_hd (or iptables)
+ /proc (processes)            ──┼────> │ per-threat action      │      │   drops direct traffic,
+ file integrity (opt-in)      ──┤      │  + reputation score    │──────┤   incl. Docker ports
+ threat-intel feeds (6)       ──┤      │  + strike escalation   │      │
+ kernel port-scan sets        ──┤      │  + safety checks       │      ├─> nginx: geo map, 444
+ nginx config audit           ──┘      └───────────┬────────────┘      │   (proxied / tunnelled sites)
+                                                   │                   │
+                                                   │                   ├─> Cloudflare: IP List +
+                                                   │                   │   WAF rule per zone (opt-in)
+                                                   │                   │
+                                                   │                   └─> kill (miners, reverse shells)
+                                                   ▼
+                       alerts: terminal, threats.jsonl, desktop, email, webhook, Slack, Telegram
+                       reports: AbuseIPDB (opt-in)        dashboard: aegis-full package
 ```
 
+1. **Detect.** Each module turns what it reads into threat events (`brute_force`, `sqli_attempt`,
+   `scanner_probe`, `reverse_shell`, ...), each with a severity and, for network attacks, a source IP.
+2. **Score.** Clear attacks (path traversal, SQL injection, sensitive-file grabs, a scanner User-Agent,
+   SSH brute force) block on their own. Weak signals (one probe path, a 444, a burst of 404s, one failed
+   SSH login, a feed listing) only add points to the IP's [reputation](#reputation-engine). The IP is
+   blocked when its score reaches 100. Scores halve every hour.
+3. **Check before blocking.** The whitelist, IPs you logged in from, the safety pin, Cloudflare's own
+   ranges (inbound), verified search crawlers, non-routable networks and a rate limit are all checked
+   first. See [Safety checks](#safety-checks).
+4. **Block.** A block lasts `default_block_duration` (24 h). A third block of the same IP within 30 days
+   is permanent. `reverse_shell` is permanent on the first hit.
+5. **Enforce on every layer you enabled.** The kernel at once; the nginx map within about 10–40 s (sync
+   every 10 s, reloads at most every `min_reload_interval_secs`); Cloudflare within `interval_secs` (60 s).
+6. **Tell you** on the alert channels you configured.
+
 ---
 
-## Installation
+## Quick start
 
-> **Why sudo?** Aegis installs to root-owned paths (`/usr/local/bin`, `/etc/aegis`, `/lib/systemd/system`) and the daemon needs root capabilities (`CAP_NET_ADMIN`, `CAP_DAC_READ_SEARCH`, `CAP_KILL`, `CAP_NET_BIND_SERVICE`) to manage firewalls, read `/proc`, kill malicious processes, and bind low ports. This is the same privilege model used by fail2ban, ossec, and suricata.
+### 1. Install from the APT repository (Debian/Ubuntu, amd64/arm64)
 
-### APT repository (Debian/Ubuntu) — recommended
-
-Add the repo once, then install and get automatic updates:
+The repository is signed, and the release workflow publishes to it on every tagged release.
 
 ```bash
-# Add signing key and repository (one-time)
+sudo install -d -m 0755 /etc/apt/keyrings
 curl -fsSL https://christosg.github.io/aegis/gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/aegis.gpg
 echo "deb [signed-by=/etc/apt/keyrings/aegis.gpg] https://christosg.github.io/aegis stable main" | sudo tee /etc/apt/sources.list.d/aegis.list
-
-# Install
 sudo apt update
-sudo apt install aegis          # CLI only
-# or
-sudo apt install aegis-full     # with web dashboard
+sudo apt install aegis-full     # with the web dashboard
+# or: sudo apt install aegis    # CLI and daemon only, no dashboard
+```
 
-# Initialize and start
-sudo aegis init
+| Package | Contains |
+|---------|----------|
+| `aegis` | the daemon and CLI (no web dashboard) |
+| `aegis-full` | the same, built with the `web-dashboard` feature |
+
+The two packages conflict, so install one of them. Both put the binary at `/usr/local/bin/aegis`, the
+unit at `/lib/systemd/system/aegis.service` and the default config at
+`/usr/share/aegis/aegis.toml.default`. That default is copied to `/etc/aegis/aegis.toml` only if no
+config exists there yet. The package *recommends* `fail2ban`, so apt installs it unless you pass
+`--no-install-recommends` (see the note on fail2ban below).
+
+### 2. First run
+
+```bash
+sudo aegis init                       # one-time host setup (see below)
+sudo nano /etc/aegis/aegis.toml       # review: whitelist, modules, access_log_paths
+sudo aegis check                      # validate the config (+ nginx audit report)
 sudo systemctl enable --now aegis
+systemctl status aegis
+sudo journalctl -u aegis -f           # live log
+sudo aegis status                     # posture, threat counts, blocked IP count
 ```
 
-**Updating:**
+`aegis init` runs once, on a fresh install, and never on upgrades. It is idempotent and each phase can
+be skipped:
+
+| Phase | What it does | Skip with |
+|-------|--------------|-----------|
+| 1 Prerequisites | checks for root and the needed tools; installs fail2ban with `apt-get` if missing | |
+| 2 Config & data | creates `/etc/aegis/aegis.toml` if missing, and the data directory | |
+| 3 Kernel hardening | writes 17 sysctls to `/etc/sysctl.d/99-aegis-hardening.conf` | `--skip-sysctl` |
+| 4 Baseline | asks whether to enable file integrity monitoring, then hashes the watched paths | `--skip-baseline` |
+| 5 Firewall cleanup | de-duplicates a legacy `AEGIS_BLOCK` chain, audits the INPUT policy | `--skip-firewall-cleanup` |
+| 6 fail2ban | installs an `aegis-threat` filter and jail | `--skip-fail2ban` |
+| 7 Service | installs `/usr/local/bin/aegis` and enables `aegis.service` (does not start it) | `--skip-service` |
+| 8 Dashboard | asks whether to enable the dashboard and prints its URL | `--skip-dashboard` |
+
+Two of these deserve a decision:
+
+- **Kernel hardening** includes `kernel.yama.ptrace_scope = 2` (only root can attach `gdb`/`strace`) and
+  `kernel.unprivileged_bpf_disabled = 1`. On a development machine you may want `--skip-sysctl`. To undo
+  it later: `sudo rm /etc/sysctl.d/99-aegis-hardening.conf && sudo sysctl --system`.
+- **The fail2ban jail** bans for 24 h *every* source IP that appears in `threats.jsonl`
+  (`maxretry = 1`, iptables INPUT), whatever its severity. Since 4.1 its `ignoreip` holds your
+  `[response] whitelist` and `inbound_never_block`, but it still ignores reputation scores and crawler
+  verification. Aegis does its own blocking, so most setups are better off with `--skip-fail2ban`.
+  A jail installed before 4.1 has no `ignoreip`: remove it with
+  `sudo rm /etc/fail2ban/jail.d/aegis-threat.conf /etc/fail2ban/filter.d/aegis-threat.conf && sudo fail2ban-client reload`.
+
+### 3. Where things live
+
+| Path | What |
+|------|------|
+| `/etc/aegis/aegis.toml` | the config ([annotated default](aegis.toml)) |
+| `/root/.aegis/` | state: block list, threat log, reputation, strikes, feeds ([details](#files-and-state)) |
+| `/etc/aegis/api.token` | dashboard token (generated on first start, used only when the dashboard binds beyond localhost) |
+| `/etc/aegis/mail.env` | SMTP credentials written by `aegis init-mail` (mode 0600) |
+| `/etc/aegis/nginx-blocklist.conf` | generated nginx `geo` map (if `[response.nginx_blocklist]` is enabled) |
+| `/etc/aegis/cloudflare.token` | your Cloudflare token (if you set up edge blocking) |
+| `journalctl -u aegis` | the daemon's log |
+
+`data_dir` is `~/.aegis` of the user Aegis runs as, which is `/root/.aegis` for the service. Run CLI
+commands with `sudo` so they read the same state. If your `sudo` keeps your own `HOME`, use `sudo -H`.
+
+### Upgrades
+
 ```bash
-sudo apt update && sudo apt install --only-upgrade aegis-full
+sudo apt update && sudo apt install --only-upgrade aegis-full   # or aegis
 ```
 
-Your `/etc/aegis/aegis.toml` is preserved automatically on upgrades.
+- **Your config is never overwritten.** Since 4.0.1 it is not a dpkg conffile, so apt never asks "keep or
+  replace?". On upgrade the package runs `aegis config-upgrade`. That command adds the options new in the
+  release (comments included), migrates only values that still equal a known-bad old default, writes a
+  timestamped backup next to the file and prints every change. Run it yourself at any time:
+  `sudo aegis config-upgrade --dry-run`.
+- **The service state survives.** If Aegis was enabled and running before the upgrade, it is restarted
+  on the new version. If it was stopped, it stays stopped. Blocked IPs persist across restarts.
+- Do not run `aegis init` on upgrades.
 
-### .deb package (manual download)
+### Other install methods
 
-Download the `.deb` from the [latest release](https://github.com/ChristosG/aegis/releases/latest) and install directly:
+<details>
+<summary>.deb download, install script, uninstall</summary>
+
+**.deb from a release:** download the `.deb` for your architecture from the
+[latest release](https://github.com/ChristosG/aegis/releases/latest) (each release has a `SHA256SUMS` file),
+then:
 
 ```bash
-sudo dpkg -i aegis_*.deb
-sudo apt-get install -f    # install any missing dependencies
-sudo aegis init
-sudo systemctl enable --now aegis
+sudo apt install ./aegis-full_*.deb
 ```
 
-### Install script (any Linux distro)
+**Install script (any systemd distro):** downloads the release tarball, installs the binary, config and
+unit, and runs `aegis init` on a first install. It does **not** verify checksums, so prefer APT where you can.
 
 ```bash
-# CLI only
-curl -fsSL https://raw.githubusercontent.com/ChristosG/aegis/main/install.sh | sudo bash
-# Full (with web dashboard)
-curl -fsSL https://raw.githubusercontent.com/ChristosG/aegis/main/install.sh | sudo bash -s -- --full
+curl -fsSL https://raw.githubusercontent.com/ChristosG/aegis/main/install.sh | sudo bash              # CLI only
+curl -fsSL https://raw.githubusercontent.com/ChristosG/aegis/main/install.sh | sudo bash -s -- --full # with dashboard
 ```
 
-The install script downloads a pre-built tarball, installs the binary, config, and systemd service, then runs `aegis init` automatically.
+**Self-update** (tarball installs only): `sudo aegis update --check`, then `sudo aegis update`. It
+downloads the release tarball from GitHub and refuses to install it if the hash does not match
+`SHA256SUMS`. APT users should upgrade with apt.
 
-### From source
+**Uninstall:**
 
 ```bash
-git clone https://github.com/ChristosG/aegis.git
-cd aegis
-cargo build --release
-
-# System-wide setup
-sudo ./target/release/aegis init
-
-# Start
-sudo systemctl enable --now aegis
-```
-
-For the web dashboard variant, build with `cargo build --release --features web-dashboard`.
-
-### Uninstall
-
-**APT:**
-```bash
-sudo apt remove aegis-full    # or aegis
-```
-
-**Install script / manual:**
-```bash
+sudo apt remove aegis-full   # stops/disables the service, removes the nftables tables and AEGIS_BLOCK chains; keeps /etc/aegis
+sudo apt purge aegis-full    # also removes /etc/aegis, /root/.aegis and the sysctl file
+# install-script installs:
 curl -fsSL https://raw.githubusercontent.com/ChristosG/aegis/main/uninstall.sh | sudo bash -s -- --yes
 ```
 
-Or run locally if you want interactive prompts before deleting config & data:
-```bash
-sudo bash uninstall.sh
+Stopping the service does **not** remove kernel blocks. The `inet aegis_hd` table stays, and its
+elements expire on their own timeouts. To clear it by hand: `sudo nft delete table inet aegis_hd`.
+</details>
+
+---
+
+## Behind Cloudflare or a reverse proxy
+
+This is the setup Aegis was tuned on: Cloudflare (Tunnel or orange-cloud proxy) → nginx → apps, often in
+Docker. A direct kernel block of the attacker does nothing here, because their packets never reach your
+host. Cloudflare connects instead, or `cloudflared` from localhost, which is whitelisted. To protect such
+sites you need three things: nginx must log the **real visitor IP**, Aegis must **read** those logs, and
+blocks must be enforced **in nginx** and optionally **at Cloudflare**.
+
+### 1. Restore the real visitor IP in nginx
+
+Make one snippet and include it in every proxied `server {}` block (or put it once in `http {}`):
+
+```nginx
+# /etc/nginx/snippets/realip.conf
+# Trust CF-Connecting-IP only from the hop that connects to nginx.
+# Cloudflare Tunnel with cloudflared on this host:
+set_real_ip_from 127.0.0.1;
+set_real_ip_from ::1;
+# Orange-cloud proxy (no tunnel): list Cloudflare's ranges instead,
+# from https://www.cloudflare.com/ips/ , for example:
+# set_real_ip_from 173.245.48.0/20;
+# set_real_ip_from 2400:cb00::/32;
+real_ip_header CF-Connecting-IP;
 ```
 
-This removes the binary, systemd service, firewall rules (AEGIS_BLOCK chain), sysctl hardening, and fail2ban integration.
+Never trust the header from everyone (`set_real_ip_from 0.0.0.0/0`). Anyone could then pick the IP that
+Aegis blocks.
 
-**APT purge** (complete cleanup):
-```bash
-sudo apt purge aegis-full    # removes binary + ALL config, data, and system modifications
+### 2. Log in a format Aegis reads
+
+The web module reads the files in `[web] access_log_paths` (default `/var/log/nginx/access.log`). Each
+line can be nginx `combined`, or combined with a leading (recommended) or trailing `$host`. With a host
+field, every web event also gets a `vhost` detail. The simplest setup is one shared log:
+
+```nginx
+# http {}
+log_format aegis '$host $remote_addr - $remote_user [$time_local] '
+                 '"$request" $status $body_bytes_sent '
+                 '"$http_referer" "$http_user_agent"';
+access_log /var/log/nginx/access.log aegis;
 ```
 
-The `.deb` package includes a `postrm` script that on `purge`:
-- Removes `/etc/sysctl.d/99-aegis-hardening.conf` and re-applies sysctl
-- Removes fail2ban filter + jail and reloads
-- Flushes and deletes the AEGIS_BLOCK iptables chain (and nftables aegis table)
-- Removes `/etc/aegis/` and `/root/.aegis/`
+A site with its own `access_log` file is invisible to Aegis until you add that file to `access_log_paths`
+(exact paths, no globs). Its format must also be combined-compatible: extra fields at the *end* of the
+line are fine.
 
-On `remove` (without `--purge`), only runtime state is cleaned; config files are preserved.
+**Secrets in URLs:** if an app passes a token in the query string, mask it rather than drop the query
+string. The SQLi and traversal checks need the query. Use a `map` with **named** captures (numbered
+captures like `$1` fail in a map value):
 
-### Requirements
+```nginx
+# http {}
+map $request $request_masked {
+    default $request;
+    "~^(?<pre>.*[?&]token=)[^& ]*(?<post>.*)$" "${pre}REDACTED${post}";
+}
+log_format aegis_masked '$host $remote_addr - $remote_user [$time_local] '
+                        '"$request_masked" $status $body_bytes_sent '
+                        '"$http_referer" "$http_user_agent"';
+# in the server that needs it:
+access_log /var/log/nginx/access.log aegis_masked;
+```
 
-- Linux (kernel 3.x+ for `/proc` and inotify support)
-- Root access or `CAP_NET_ADMIN + CAP_DAC_READ_SEARCH + CAP_KILL` capabilities
-- Rust 1.70+ (only if building from source)
+### 3. Enforce blocks in nginx (`[response.nginx_blocklist]`)
+
+With this on, Aegis writes every active block into an nginx `geo` map and reloads nginx when the map
+changes (at most once per `min_reload_interval_secs`). `geo` keys on `$remote_addr`, which realip has
+already replaced with the visitor's address.
+
+1. Enable it in `/etc/aegis/aegis.toml` and restart Aegis. The map file appears within about 10 seconds:
+   ```toml
+   [response.nginx_blocklist]
+   enabled = true
+   path = "/etc/aegis/nginx-blocklist.conf"
+   reload_command = ["systemctl", "reload", "nginx"]
+   min_reload_interval_secs = 30
+   ```
+   ```bash
+   sudo systemctl restart aegis && sleep 15 && head -5 /etc/aegis/nginx-blocklist.conf
+   ```
+2. Load the map once in `http {}`. On Debian/Ubuntu a file in `conf.d/` is included there:
+   ```nginx
+   # /etc/nginx/conf.d/00-aegis-blocklist.conf
+   include /etc/aegis/nginx-blocklist.conf;
+   ```
+3. Refuse blocked visitors in every proxied server, for example through a second snippet:
+   ```nginx
+   # /etc/nginx/snippets/aegis-guard.conf
+   if ($aegis_blocked) { return 444; }
+   ```
+   ```nginx
+   server {
+       server_name example.com;
+       include snippets/realip.conf;
+       include snippets/aegis-guard.conf;
+       ...
+   }
+   ```
+4. `sudo nginx -t && sudo systemctl reload nginx`
+
+`444` closes the connection without a response, so behind Cloudflare the blocked visitor gets
+Cloudflare's own error page. For safety, the reload command must be one of `systemctl reload nginx` or
+`nginx -s reload` (bare or with the usual absolute paths), and `path` must be a `.conf` file under
+`/etc/aegis/` or `/etc/nginx/`. Keep the default under `/etc/aegis/`: the systemd unit makes `/etc/nginx`
+read-only for the daemon.
+
+### 4. Let search engines through
+
+Some crawlers would trip the probe or 404 rules. An IP whose User-Agent names a known crawler (Googlebot,
+bingbot, Applebot, YandexBot, Baiduspider, ...) is exempt from inbound blocks only after its reverse DNS
+ends in one of `verified_crawler_domains` **and** that name resolves back to the same IP. Results are
+cached for 24 h (failures for 1 h). A fake "Googlebot" from a VPS fails the check and is treated like
+anyone else. Google Cloud customer VMs (`googleusercontent.com`) are deliberately not exempt.
+
+### 5. Block at Cloudflare's edge (optional)
+
+This adds an outer layer: blocked IPs are stopped by Cloudflare and never reach the tunnel or your nginx.
+Aegis owns **one IP List per account** (`list_name`, default `aegis_blocklist`) and **one WAF custom rule
+per zone** (`ip.src in $aegis_blocklist`). It never touches other lists, rules or tokens.
+
+1. **Create a dedicated API token** (My Profile → API Tokens → Create Token → Custom token). Do not reuse
+   the token of a DNS updater, tunnel or certbot.
+
+   | Scope | Permission | Access | Needed for |
+   |-------|------------|--------|------------|
+   | Account | Account Filter Lists | Edit | always |
+   | Zone | Zone WAF | Edit | `manage_rules = true` (default) |
+   | Zone | Zone | Read | `manage_rules = true` (default) |
+
+   Account resources: the account. Zone resources: all zones of it, or only the ones you will list.
+2. **Store it** (the file holds the token and nothing else):
+   ```bash
+   sudo install -m 600 /dev/null /etc/aegis/cloudflare.token
+   sudoedit /etc/aegis/cloudflare.token
+   ```
+3. **Configure.** Set `enabled = true` in the existing `[cloudflare]` section. Then add one block per
+   account **at the end of** `/etc/aegis/aegis.toml`, because any key placed after a `[[...]]` block
+   belongs to that block:
+   ```toml
+   [cloudflare]
+   enabled = true
+   list_name = "aegis_blocklist"
+   max_items = 9000
+   interval_secs = 60
+   manage_rules = true
+   rule_action = "block"          # or "managed_challenge" (also: "js_challenge", "challenge")
+
+   # ... every other section ...
+
+   [[cloudflare.accounts]]
+   name = "main"
+   account_id = "0123456789abcdef0123456789abcdef"   # 32 hex digits (dashboard URL / zone overview)
+   token_file = "/etc/aegis/cloudflare.token"
+   zones = ["*"]                                       # or ["example.com", "example.org"]
+   ```
+4. **Check, read-only.** This names any missing permission and changes nothing:
+   ```bash
+   sudo aegis cloudflare check
+   ```
+5. **Push once, then let the daemon keep it in sync:**
+   ```bash
+   sudo aegis cloudflare sync --dry-run   # how many IPs would be pushed
+   sudo aegis cloudflare sync
+   sudo systemctl restart aegis           # the daemon syncs every interval_secs from now on
+   ```
+
+How the sync behaves:
+
+- **Diff-based.** New IPs are appended and removed ones are deleted by item id. A check with no change
+  makes no API call. The list and zone rules are fully re-read every 6 hours to pick up dashboard edits.
+  IPs added to the Aegis list by hand are removed.
+- **Never pushed:** whitelisted IPs, `inbound_never_block` (Cloudflare's own edge ranges), private,
+  loopback and link-local addresses, and expired blocks. When there are more than `max_items` blocks,
+  permanent and newest blocks go first.
+- **The rule** is created, or appended next to your existing custom rules without changing them. If you
+  pause it in the dashboard, it stays paused: that is the supported way to pause edge blocking, apart
+  from `enabled = false`.
+- **Several accounts:** add one `[[cloudflare.accounts]]` per account, each with its own `token_file`. A
+  failing account is logged and skipped while the others keep syncing. Local blocking never waits on
+  Cloudflare.
+- **Free plan limits:** 1 custom list and 10,000 list items per account, 5 custom rules per zone. If the
+  account already has a custom list, set `list_name` to it or delete it.
+
+### 6. Keep new sites honest: the nginx audit
+
+When you add the 21st site and forget the realip include, Aegis sees every visitor of that site as the
+whitelisted proxy and can neither detect nor block anything there. The `nginx_audit` module catches that.
+It parses the nginx config, following `include`s, globs and symlinked `sites-enabled`. Each server block
+that serves content (`proxy_pass`, `root`, `try_files`, ...) is checked for:
+
+| Issue | Meaning |
+|-------|---------|
+| `real_ip_missing` | other sites (or `http {}`) use `real_ip_header`, this one does not |
+| `blocklist_not_enforced` | `[response.nginx_blocklist]` is on, but this server has no `$aegis_blocked` check, or the `geo` map is not loaded in `http {}` |
+| `log_not_monitored` | `access_log off`, or a file that is not in `[web] access_log_paths` |
+| `log_format_unparseable` | a monitored log uses a `log_format` the web module cannot parse |
+
+Catch-all deny servers and redirect-only blocks are skipped. The audit runs inside the daemon 30 s after
+start, every `interval_secs` (1 h) and within about 60 s of an edit to any parsed file. It raises one
+`nginx_config_issue` event listing every issue, with a suggested fix such as the include the other sites
+use. It alerts once per new set of issues, reminds every `remind_after_hours` (24 h) and sends one
+"resolved" event. It never blocks anything. Run it by hand with `sudo aegis check`.
+
+Limits: the real-IP check works by comparison, so if *no* site restores the real IP, it cannot tell that
+you are behind a proxy. It also does not verify your `set_real_ip_from` ranges.
 
 ---
 
 ## Usage
 
-### System Hardening Init
+### Commands
 
-`aegis init` is a comprehensive first-run command that sets up everything needed for a hardened Linux system in one shot. It requires root and is fully idempotent (safe to run multiple times).
+Global options: `-c, --config <path>` (default search: `./aegis.toml`, `/etc/aegis/aegis.toml`,
+`~/.config/aegis/aegis.toml`) and `-v, --verbose`. `aegis <command> --help` documents every flag.
 
-```bash
-sudo aegis init
-```
+| Command | Purpose |
+|---------|---------|
+| `aegis init [--skip-sysctl] [--skip-baseline] [--skip-service] [--skip-firewall-cleanup] [--skip-fail2ban] [--skip-dashboard]` | one-time host setup ([phases](#2-first-run)) |
+| `aegis watch --foreground` | run the daemon (what `aegis.service` runs) |
+| `aegis scan [--network] [--processes] [--files] [--auth] [--web] [--intel] [--dns] [--rootkit] [--ssh-session] [--auto-respond]` | one-shot scan of all enabled modules or the selected ones; reports only unless `--auto-respond` |
+| `aegis status` | posture, threat counts by severity, blocked IP count, top attackers |
+| `aegis threats` | table of recorded threat events from `threats.jsonl` |
+| `aegis report [--format text\|html\|pdf] [-o FILE]` | full report, including every blocked IP and its expiry |
+| `aegis block <ip> [-d <n>s\|m\|h\|d]` | block an IP by hand (default `24h`; [read this first](#unblocking-an-ip)) |
+| `aegis unblock <ip>` | remove a block ([read this first](#unblocking-an-ip)) |
+| `aegis whitelist list\|add <cidr>\|remove <cidr>` | edit `[response] whitelist` in the config file (plain IPs work) |
+| `aegis check` | validate the config, then print the nginx audit report |
+| `aegis config-upgrade [--dry-run]` | add new options to an existing config, with a backup |
+| `aegis cloudflare check` | read-only health check of every Cloudflare account, list and zone rule |
+| `aegis cloudflare sync [--dry-run]` | push the current block list to Cloudflare now |
+| `aegis baseline` | create or refresh the file integrity baseline |
+| `aegis fi --on\|--off` | turn file integrity monitoring on/off in the config (`--on` offers a baseline) |
+| `aegis audit [--profile server\|workstation] [--format text\|json\|html] [-o FILE]` | CIS-style compliance audit (SSH, firewall, permissions, services, kernel params) |
+| `aegis init-mail` | interactive SMTP setup: credentials go to `/etc/aegis/mail.env` (0600) |
+| `aegis update [--check] [--force]` | self-update from GitHub releases (tarball installs) |
+| `aegis server --bind ... [--tls-cert ...] [--tls-key ...]` | gRPC fleet server, only in builds with the `server` feature (not in the packages) |
 
-**Phases:**
-
-| Phase | What it does |
-|-------|-------------|
-| 1. Prerequisites | Verifies root, checks for iptables/systemctl/sysctl, auto-installs fail2ban if missing |
-| 2. Config & Data | Creates `/etc/aegis/aegis.toml` (never overwrites), `~/.aegis/`, `~/.aegis/feeds/`, `~/.aegis/quarantine/` |
-| 3. Kernel Hardening | Writes 17 sysctl parameters to `/etc/sysctl.d/99-aegis-hardening.conf` (SYN cookies, rp_filter, ASLR, ptrace restriction, BPF hardening, etc.) |
-| 4. Baseline | Asks whether to enable file integrity monitoring, then generates SHA-256 baseline (skips if one already exists) |
-| 5. Firewall Cleanup | Removes duplicate rules from the `AEGIS_BLOCK` iptables chain, audits INPUT policy |
-| 6. fail2ban | Installs `aegis-threat` filter + jail that reads `threats.jsonl` and bans source IPs (never touches existing jails) |
-| 7. Systemd Service | Copies binary to `/usr/local/bin/aegis`, installs and enables `aegis.service` (does NOT auto-start) |
-| 8. Web Dashboard | Asks whether to enable the dashboard, generates the API token, and prints the URL + token for login |
-
-**Skip individual phases:**
-
-```bash
-sudo aegis init --skip-sysctl              # Skip kernel hardening
-sudo aegis init --skip-baseline            # Skip file integrity baseline
-sudo aegis init --skip-service             # Skip systemd service install
-sudo aegis init --skip-firewall-cleanup    # Skip iptables dedup cleanup
-sudo aegis init --skip-fail2ban            # Skip fail2ban jail setup
-sudo aegis init --skip-dashboard           # Skip web dashboard setup
-```
-
-**Safety guarantees:**
-- Never overwrites existing `/etc/aegis/aegis.toml`
-- Never modifies existing fail2ban configs (only adds new `aegis-threat` files)
-- Never changes the INPUT chain policy (advisory warning only)
-- Never starts the service automatically (you review config first)
-- Never touches Docker iptables chains
-- All sysctl changes are reversible: delete `/etc/sysctl.d/99-aegis-hardening.conf` and run `sysctl --system`
-- **Conditional init marker** &mdash; the `.init_done` marker is only written if all critical phases (sysctl, firewall, service) succeed. If a critical phase fails, the dashboard will continue showing the "run init" prompt until the issue is fixed
-
----
-
-### One-Shot Scan
-
-Run all enabled modules:
+### Recipes
 
 ```bash
-sudo aegis scan
-```
-
-Scan specific modules:
-
-```bash
-sudo aegis scan --network          # Network connections only
-sudo aegis scan --processes        # Running processes only
-sudo aegis scan --auth             # Authentication logs only
-sudo aegis scan --web              # Web server logs only
-sudo aegis scan --files            # File integrity only
-sudo aegis scan --intel            # Threat intelligence only
-sudo aegis scan --network --auth   # Combine modules
-```
-
-Enable automated response during scan:
-
-```bash
-sudo aegis scan --auto-respond
-```
-
-This will:
-- Block attacking IPs via the configured firewall backend
-- Kill crypto miners and reverse shells
-- Log all actions taken
-- Write all threats to `~/.aegis/threats.jsonl`
-- Track seen threats for deduplication across runs
-
-**Threat deduplication:** Running the same scan again immediately will suppress already-seen threats within the TTL window (default: 1 hour). The scan summary shows how many were suppressed:
-
-```
-  Total threats: 3
-  Suppressed   : 88 (previously seen within 1h)
-```
-
-Configure or disable dedup in `aegis.toml`:
-
-```toml
-[general]
-dedup_ttl = "1h"    # "30m", "2h", "0s" to disable
-```
-
-### Daemon Mode
-
-Start continuous monitoring:
-
-```bash
-sudo aegis watch --foreground
-```
-
-In daemon mode:
-- **File integrity** uses inotify for real-time change detection (instant alerts on file changes)
-- **All other modules** scan on a 60-second interval loop
-- Threat deduplication with configurable TTL prevents repeated alerts for the same active threat
-- Dedup state and block list are persisted to disk on shutdown
-- Threat intel feeds refresh automatically (default: every 6 hours)
-- All detected threats are written to `~/.aegis/threats.jsonl`
-- Auto-response is always active
-- Graceful shutdown on SIGINT/SIGTERM with 5-second per-task timeout (prevents hanging on stuck watchers)
-- In-memory threats capped at 1000 on startup and every 5 minutes (bounded RAM for long-running operation)
-- Threat log reads use streaming I/O &mdash; only the last 1000 events are loaded into memory regardless of log size
-
-### File Integrity Baseline
-
-Create a baseline of critical system files:
-
-```bash
-sudo aegis baseline
-```
-
-This computes SHA-256 hashes for all files in the configured watch paths (default: `/etc`, `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin`) and saves the baseline to `~/.aegis/baseline.json`.
-
-After creating a baseline, file integrity scans will detect:
-- **Modified files** &mdash; hash mismatch
-- **New files** &mdash; present on disk but not in baseline
-- **Deleted files** &mdash; in baseline but missing from disk
-
-```bash
-# After creating baseline, scan for changes
-sudo aegis scan --files
-```
-
-### Manual IP Blocking
-
-Block an IP with a duration:
-
-```bash
-sudo aegis block 203.0.113.42 -d 24h    # Block for 24 hours
-sudo aegis block 198.51.100.1 -d 7d     # Block for 7 days
-sudo aegis block 192.0.2.1 -d 1h        # Block for 1 hour
-```
-
-Unblock:
-
-```bash
-sudo aegis unblock 203.0.113.42
-```
-
-### Security Reports
-
-Generate a comprehensive text report:
-
-```bash
-sudo aegis report
-```
-
-The report includes:
-- Executive summary with threat counts by severity
-- All threats grouped by severity (Critical first)
-- Top 10 attacking IPs with event counts
-- Per-module findings breakdown
-- Currently blocked IPs with expiration times
-- Actionable recommendations based on detected threats
-
-Check current security posture (includes threat history from JSONL):
-
-```bash
+# What is Aegis doing right now?
+systemctl status aegis
+sudo journalctl -u aegis -f
 sudo aegis status
+
+# Which IPs are blocked, why, and until when?
+sudo aegis report | sed -n '/BLOCKED IP ADDRESSES/,$p'
+sudo nft list set inet aegis_hd block4          # what the kernel enforces (block6 for IPv6)
+
+# Block someone by hand for a week (see "Unblocking an IP" if the daemon is running)
+sudo aegis block 203.0.113.50 -d 7d
+
+# Never block my office range
+sudo aegis whitelist add 198.51.100.0/24 && sudo systemctl restart aegis
+
+# Weekly HTML report
+sudo aegis report --format html -o /tmp/aegis-report.html
+
+# Dashboard on a remote box: keep it on localhost and tunnel to it
+ssh -L 9443:127.0.0.1:9443 you@server   # then open http://127.0.0.1:9443
 ```
 
-View threat history (loaded from `~/.aegis/threats.jsonl`):
+---
+
+## Detection modules
+
+A module runs when it is listed in `[general] modules` **and** its section has `enabled = true`. The
+exceptions are `nginx_audit` and `kernel_guard`, which run on their own conditions. "Default" below
+means the shipped `aegis.toml`.
+
+| Module | What it watches | Default |
+|--------|-----------------|---------|
+| `auth` | sshd via journald (`auto`: used when `journalctl` exists) plus `/var/log/auth.log` / `/var/log/secure`. Brute force (5 failures in 300 s; low-and-slow: 8 weighted attempts in 24 h), per-attempt `ssh_invalid_user` / `ssh_failed_auth` signals, malformed handshakes, root logins, logins from new IPs. A successful login from a public IP trusts it for 30 days. | on |
+| `web` | nginx access logs (only new bytes, every 2 s): SQL injection, path traversal, sensitive-file probes, scanner User-Agents, probe paths refused by the server, 404 bursts, 444s, per-IP request rate (DDoS) with per-endpoint thresholds. | on |
+| `network` | `/proc/net/tcp{,6}`: suspicious outbound ports, C2 beacons (time-series analysis of connection intervals), connection rate, new outbound destinations (info only), SYN flood and port scan (alert only, the source is spoofable). | on |
+| `process` | `/proc`: crypto miners (needs real miner evidence), reverse shells, binaries running from `/tmp`, `/dev/shm`, `/var/tmp`, `/run/shm`, deleted executables. Build artefacts and your interactive sessions are protected. | on |
+| `threat_intel` | 6 public feeds (FireHOL L1, Spamhaus DROP, blocklist.de, CINS Army, Emerging Threats, Tor exits), refreshed every 6 h and checked against live connections. Feed hits on web and SSH IPs add reputation. | on |
+| `kernel_guard` | with the nftset backend: drops new inbound connections from feed CIDRs with weight >= 90, and detects port scans in the kernel (15 distinct ports in 60 s, alert only). | on with nftset |
+| `nginx_audit` | the nginx config ([see above](#6-keep-new-sites-honest-the-nginx-audit)) | on if `/etc/nginx/nginx.conf` exists |
+| `file_integrity` | SHA-256 baseline of `/etc`, `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin`, plus inotify in the daemon | off (`aegis fi --on`) |
+| `anomaly` | logins outside `normal_login_hours`, cron, sudoers, new users, kernel modules | off |
+| `honeypot` | decoy listeners on ports 2222, 2223, 8022; any connection blocks | off |
+| `cert` | TLS certificate expiry of listed domains (`warn_days = 14`) | off |
+| `dns` | DGA domains (entropy) and DNS tunnelling in `/var/log/syslog` | off (add to `modules`) |
+| `rootkit` | hidden processes, `LD_PRELOAD`, `/proc/kallsyms`, hidden files in temp dirs | off |
+| `ssh_session` | suspicious commands (curl\|bash, `history -c`, `chmod +s`, ...) in auth/audit logs | off |
+
+Scan intervals per module are in `[general.scan_intervals]` (auth 2 s, web 2 s, network 15 s, process
+15 s, threat_intel 30 s, others 60 s). auth and web only read bytes appended since the last scan, so a
+short interval is cheap.
+
+Optional build features `ebpf`, `tls-fingerprint` and `yara` add experimental modules. They are not in
+the published packages and are not covered by this README.
+
+---
+
+## Automated response
+
+### Actions
+
+Each threat type maps to one action. Without an override, the severity decides:
+info/low → `log`, medium → `alert`, high → `block`, critical → `block+kill`.
+
+| Action | Effect |
+|--------|--------|
+| `log` | recorded in `threats.jsonl` |
+| `alert` | recorded and sent to the alert channels |
+| `block` | source IP blocked on every enforcement layer |
+| `kill` | offending process terminated (SIGTERM, then SIGKILL after 2 s) |
+
+Shipped overrides (`[response.overrides]`):
+
+| Threat type | Action | Why |
+|-------------|--------|-----|
+| `reverse_shell`, `crypto_miner`, `suspicious_binary` | kill | |
+| `brute_force`, `web_ddos`, `sqli_attempt`, `path_traversal`, `honeypot_connection` | block | |
+| `scanner_probe` | alert | one probe is weak evidence; [reputation](#reputation-engine) blocks repeat probers |
+| `port_scan`, `syn_flood` | alert | SYN-only evidence can be spoofed |
+| `c2_beacon` | alert | the detector is still being validated against legitimate API clients |
+| `ssh_invalid_user`, `ssh_failed_auth`, `tor_exit` | log | per-attempt signals feed reputation |
+| `file_modified`, `file_added`, `file_deleted`, `hidden_process`, `nginx_config_issue` | alert | |
+
+`sensitive_file_probe`, `reputation_block` and threat-feed matches are high severity, so they block by
+default.
+
+### Reputation engine
+
+Every inbound event adds `weight × count` points to its source IP, and scores halve every
+`half_life_minutes` (60). At `block_threshold` (100) a `reputation_block` goes through the normal response
+path, with all safety checks, strikes and AbuseIPDB. Shipped weights:
+
+| Signal | Points | Signal | Points |
+|--------|--------|--------|--------|
+| `scanner_probe` (refused probe path) | 35 (3 → block) | `ssh_invalid_user` | 50 |
+| `scanner_ua` (scanner User-Agent) | 100 | `ssh_failed_auth` | 20 |
+| `http_444` (max 10 per 5 min) | 20 | `ssh_protocol_probe` | 15 |
+| `http_404_burst` (>= 10 in 5 min, >= 70 % of requests) | 60 | `brute_force` | 100 |
+| `http_404_flood` (>= 25 in 5 min, >= 70 % of requests) | 100 | `port_scan` | 100 |
+| `sensitive_file_probe`, `path_traversal`, `sqli_attempt` | 100 | `honeypot_connection` | 100 |
+| `web_ddos` | 60 | | |
+
+The table is stored in `reputation.json`, and the top scores are on the dashboard's `/defense` page.
+
+### Block duration and strikes
+
+- Every automatic block lasts `default_block_duration` (24 h). With the nftset backend the kernel expires
+  the element itself.
+- **Strikes:** a block that would be the `repeat_offender_threshold`-th (3rd) within
+  `repeat_offender_window` (30 d) is permanent instead.
+- **Zero tolerance:** threat types in `zero_tolerance_threats` are permanent on the first hit. The default
+  is `["reverse_shell"]` only. Web attacks are not on the list, because a malicious page can make an
+  innocent visitor's browser request `/?f=../../etc/passwd` from your site. They get a 24 h block, and
+  repeat offenders reach permanent through strikes. Stricter opt-in:
+  `zero_tolerance_threats = ["path_traversal", "sqli_attempt", "reverse_shell"]`.
+- Manual blocks (`aegis block`) use exactly the duration you give.
+
+### Safety checks
+
+Before any automatic block, Aegis checks:
+
+1. **Already blocked:** nothing to do.
+2. **`whitelist`** (user-curated, default: loopback and RFC 1918 ranges): never blocked. In the nftset
+   backend the whitelist is also in the kernel allow sets, so even manual or feed blocks cannot drop it.
+3. **Trusted logins:** an IP you logged in to SSH from (public IPs only) is not auto-blocked for
+   `trust_successful_logins_days` (30); the block becomes an alert.
+4. **Never-block networks:** loopback and link-local (`[network] excluded_destinations`). CGNAT, ULA,
+   link-local and your host's networks are refused instead of being "blocked" without effect.
+5. **Direction-aware safety pin.** For outbound threat types (C2 beacon, suspicious connection, threat-intel
+   match, DNS, ...), `well_known_destinations` protects the CDNs, clouds and code hosts the host itself
+   talks to (Anthropic, Cloudflare, GitHub, AWS CloudFront, Google, Fastly). For inbound threat types,
+   `inbound_never_block` (default: Cloudflare's published ranges, so a proxied site is never cut off) and
+   [verified crawlers](#4-let-search-engines-through) are exempt. Cloud VMs scanning you are not.
+6. **Rate limit:** at most `max_blocks_per_minute` (100) blocks per minute.
+
+Spoofable evidence (SYN-only scans, SYN-flood sources, half-open connections) never leads to a block.
+`dry_run = true` logs what would happen and changes nothing.
+
+### Firewall backends (`firewall_backend`)
+
+| Value | What it does |
+|-------|--------------|
+| `auto` (default) | `nftset` when `nft list tables` works, else `iptables` |
+| `nftset` | table `inet aegis_hd`: sets `block4/6` (per-element timeouts), `allow4/6`, `feed4/6`, `probe4/6`, one `guard` chain at `prerouting` priority -150, so traffic to Docker-published ports is covered too. Migrates and removes a legacy `AEGIS_BLOCK` chain on first start. |
+| `iptables` | `AEGIS_BLOCK` chain in INPUT and `DOCKER-USER`, iptables and ip6tables |
+| `nftables` | legacy per-rule `inet aegis` table |
+| `ufw` | `ufw deny from <ip>` |
+
+Process kills are separate from the firewall, with three protections for your own work. A reverse-shell
+match whose parent is an interactive dev tool (`dev_parent_allowlist`: editors, Claude Code, Jupyter,
+build tools, ...) is demoted to an alert unless `strict_under_dev_tools = true`. Verified build artefacts
+(`benign_exec_patterns`, e.g. `go test` binaries in `/tmp/go-build*/`) are info-only. A login user's
+suspicious binary that descends from an interactive session is not killed (`protect_user_sessions`).
+SSH sessions do not count as interactive here, and reverse shells and miners are always killed.
+
+---
+
+## False positives: unblock and whitelist
+
+Aegis will occasionally block someone it should not. Common causes: a real app path that looks like a
+probe, a monitoring service, or your own IP after a few failed SSH logins. To find out why an IP was
+blocked:
 
 ```bash
-aegis threats
+sudo aegis report | grep 203.0.113.7          # block reason, auto/manual, expiry
+sudo grep '"source_ip":"203.0.113.7"' /root/.aegis/threats.jsonl | tail
 ```
 
-These commands load persisted threat data from the JSONL log, so they show results from previous scans and daemon sessions &mdash; not just the current run.
+### Unblocking an IP
 
-### Self-Update
+The daemon keeps the block list in memory and feeds the nginx map and Cloudflare from it. Unblock
+through the daemon, or stop it first:
 
-Update Aegis to the latest release:
+- **Dashboard (aegis-full):** Firewall page → unblock. This takes effect on every layer immediately.
+- **CLI:**
+  ```bash
+  sudo systemctl stop aegis
+  sudo aegis unblock 203.0.113.7
+  sudo systemctl start aegis
+  ```
+  Running `aegis unblock` while the daemon runs removes the kernel element and the on-disk entry. The
+  running daemon still holds the block in memory, though, keeps it in the nginx map and Cloudflare list,
+  and writes it back on its next save. `aegis block` has the mirror-image problem: with the daemon
+  running, the block reaches the kernel but not the nginx map or Cloudflare, and the daemon's next save
+  drops it from disk. Use the dashboard, or stop the service around manual CLI changes.
+
+An IP that reached a permanent ban stays marked in the strike history, so its next block is permanent
+again. If it is a genuine false positive, whitelist it as well.
+
+### Whitelisting
 
 ```bash
-sudo aegis update           # Download and install latest version
-sudo aegis update --check   # Check without installing
+sudo aegis whitelist add 203.0.113.7         # or a CIDR; edits /etc/aegis/aegis.toml
+sudo systemctl restart aegis                 # the daemon reads the config at start
 ```
 
-The update process:
-1. Queries the GitHub Releases API for the latest version
-2. Downloads the correct binary for your architecture (x86_64 or aarch64)
-3. **Verifies SHA-256 checksum** against the release's `checksums.sha256` file (if available)
-4. Atomically replaces the running binary (backup → rename → cleanup)
-
-If the checksum file is missing from the release, a warning is shown but the update proceeds (HTTPS still protects transport). If the checksum doesn't match, the update is aborted.
-
-### Global Options
-
-```bash
-aegis --config /path/to/aegis.toml scan    # Custom config file
-aegis --verbose scan                        # Debug-level output
-aegis --help                                # Full help text
-aegis --version                             # Version info
-```
-
-Config file search order (when `--config` is not specified):
-1. `./aegis.toml`
-2. `/etc/aegis/aegis.toml`
-3. `~/.config/aegis/aegis.toml`
+On restart the daemon also drops whitelisted IPs from the restored block list. For a crawler or a service
+that you cannot whitelist by IP, raise the relevant `[reputation.weights]` or `[web]` thresholds, or
+change its `[response.overrides]` action to `alert`.
 
 ---
 
-## Detection Modules
-
-### Network Module
-
-**Data source:** `/proc/net/tcp`, `/proc/net/tcp6`
-
-Parses the kernel's TCP connection table directly &mdash; no packet capture, no eBPF, no performance impact.
-
-#### SYN Flood Detection
-
-Counts connections in `SYN_RECV` state. When a SYN flood occurs, the kernel accumulates half-open connections waiting for the final ACK that never comes.
-
-```
-Trigger: SYN_RECV count > syn_flood_threshold (default: 50)
-Severity: High
-Includes: Total count, top source IPs
-```
-
-#### Port Scan Detection
-
-Groups inbound connections by remote IP and counts unique destination ports. A single IP touching many ports indicates reconnaissance.
-
-```
-Trigger: Unique ports from single IP > port_scan_threshold (default: 15)
-Severity: Medium
-Skips: Private/loopback IPs
-Includes: Port count, sample ports scanned
-```
-
-#### Suspicious Outbound Connections
-
-Identifies ESTABLISHED connections to public IPs on non-standard ports. Legitimate traffic typically uses well-known ports (80, 443, 53, etc.). Unexpected outbound connections may indicate malware callbacks, data exfiltration, or backdoors.
-
-```
-Trigger: Outbound to public IP on port not in known_outbound_ports
-Severity: Medium
-Skips: Connections to private IPs
-Includes: Remote IP, remote port, local port
-```
-
-#### C2 Beacon Detection (time-series, v2.6.0+)
-
-Detects periodic outbound connections to the same `(local_exe, remote_ip, remote_port)` tuple via **coefficient-of-variation analysis** of inter-arrival times. Real C2 beacons establish, transmit, and disconnect on a regular cadence; the stddev-over-mean of those intervals is near zero (strict) or below 0.3 (jittered) — unlike random human/app traffic where it's typically >1.0.
-
-The v2.6.0 detector replaces the earlier count-based implementation that false-positived on any HTTP/2 API client (CloudFront, Anthropic, GitHub endpoints, etc.). It uses a diff against the previous scan's active-connection set to avoid counting persistent connections as beacons.
-
-```
-Trigger: CoV(inter_arrival_times) < c2_beacon_cov_threshold (default: 0.3)
-         AND sample_count >= c2_beacon_min_samples (default: 4)
-         AND mean interval in [min_interval_secs, max_interval_secs]
-Severity: Critical (auto-response defaults to "alert" in v2.6.0 while the
-          new detector soaks; flip to "block" in response.overrides once
-          you've validated precision for your environment)
-State: Persisted across daemon restarts in ~/.aegis/beacon_history.json
-Skips: Private IPs, persistent connections (seen in previous scan)
-Includes: Remote IP:port, local exe path, CoV, mean/stddev interval,
-          sample count, local IP:port, process name/pid/cmdline
-Safety net: Even if this detector misfires on a well-known infrastructure
-            IP, the v2.6.0 safety pin (response.well_known_destinations)
-            refuses to install a firewall rule for it — see
-            "Automated Response → Safety Mechanisms" below.
-```
-
-#### Connection Rate Detection
-
-Monitors the total number of concurrent connections per remote IP. Detects distributed or aggressive connection patterns.
-
-```
-Trigger: Connections from single IP > connection_rate_threshold (default: 100)
-Severity: High
-Skips: Private IPs
-Includes: IP, connection count, threshold
-```
-
-#### New Outbound Destination Detection
-
-Maintains a baseline of known outbound destinations (IP:port pairs). Alerts when connections are made to previously unseen destinations, which may indicate new C2 channels or data exfiltration.
-
-```
-Trigger: Outbound connection to IP:port not in baseline
-Severity: Medium
-Baseline: Auto-maintained in ~/.aegis/outbound_baseline.json (capped at 5000 entries)
-Includes: Destination IP, port
-```
-
-**Configuration:**
-
-```toml
-[network]
-enabled = true
-syn_flood_threshold = 50
-port_scan_threshold = 15
-port_scan_window = 60
-known_outbound_ports = [80, 443, 53, 22, 25, 587]
-connection_rate_threshold = 100
-
-# Time-series C2 beacon detection (v2.6.0+)
-c2_beacon_window = 300                   # lookback window for CoV analysis (seconds)
-c2_beacon_min_samples = 4                # minimum new-connection samples before fire
-c2_beacon_cov_threshold = 0.3            # max σ/μ for "periodic enough" (jittered beacons ≈ 0.2-0.4)
-c2_beacon_min_interval_secs = 30.0       # reject faster-than-beacon traffic (keepalives, SSE)
-c2_beacon_max_interval_secs = 900.0      # reject slower-than-scan-cadence traffic
-c2_beacon_max_keys = 10000               # memory cap on tracked (local_exe, remote_ip, port) tuples
-c2_beacon_max_samples_per_key = 20       # per-tuple sample cap
-c2_beacon_threshold = 1                  # per-scan event cap per tuple (anti-flap; v2.6.0 repurposed)
-```
-
----
-
-### Process Module
-
-**Data source:** `/proc/[pid]/*` (stat, cmdline, exe, fd)
-
-Enumerates all running processes and inspects them for malicious characteristics.
-
-#### Crypto Miner Detection
-
-Three-layer detection:
-
-1. **Name matching** &mdash; process name compared against known miner names (xmrig, minerd, cpuminer, cgminer, bfgminer, ethminer, nbminer, t-rex, phoenixminer, ccminer)
-2. **Command-line analysis** &mdash; scans cmdline for mining indicators: `--algo`, `--pool`, `stratum+tcp://`, `--donate-level`, `randomx`, `cryptonight`, `--coin`
-3. **CPU usage** &mdash; calculates CPU% from `/proc/[pid]/stat` (utime + stime vs system uptime). High CPU with mining indicators confirms detection.
-
-```
-Severity: High
-Includes: PID, process name, exe path, CPU%, full cmdline
-```
-
-#### Reverse Shell Detection
-
-Two detection methods:
-
-1. **Pattern matching** &mdash; cmdline checked for known reverse shell patterns:
-   - `bash -i >& /dev/tcp/`
-   - `nc -e /bin/sh`, `ncat -e`
-   - `socat exec:`, `socat tcp:`
-   - `python -c "import socket"`, `python -c 'import pty'`
-   - `perl -e 'use Socket'`
-   - `php -r '$sock=fsockopen'`
-   - `ruby -rsocket`
-
-2. **File descriptor analysis** &mdash; for shell processes (bash, sh, zsh, dash, fish, python, perl, ruby, php, nc, ncat, socat), checks `/proc/[pid]/fd/` for `socket:` symlinks. Cross-references socket inodes with `/proc/net/tcp` to find remote IP connections. A shell with a network socket to a public IP is a strong indicator of compromise.
-
-```
-Severity: Critical
-Includes: PID, process name, remote address, detection method
-```
-
-#### Suspicious Binary Detection
-
-Flags processes running from directories that should not contain executables:
-
-- `/tmp`
-- `/dev/shm`
-- `/var/tmp`
-- `/run/shm`
-
-Also detects binaries marked `(deleted)` &mdash; the executable has been removed from disk but is still running in memory, a common malware persistence technique.
-
-```
-Severity: High
-Includes: PID, process name, exe path, directory
-```
-
-**Configuration:**
-
-```toml
-[process]
-enabled = true
-miner_cpu_threshold = 80.0
-miner_names = ["xmrig", "minerd", "cpuminer", "cgminer", "bfgminer",
-               "ethminer", "nbminer", "t-rex", "phoenixminer", "ccminer"]
-suspicious_dirs = ["/tmp", "/dev/shm", "/var/tmp", "/run/shm"]
-detect_reverse_shells = true
-```
-
----
-
-### Authentication Module
-
-**Data source:** `/var/log/auth.log`, `/var/log/secure`
-
-Parses SSH authentication logs using regex patterns to extract failed/successful login attempts with source IPs.
-
-#### Brute Force Detection
-
-Groups failed login attempts by source IP. When failures from a single IP exceed the threshold, it's flagged as a brute-force attack.
-
-```
-Trigger: Failed attempts from single IP >= brute_force_threshold (default: 5)
-Severity: High
-Includes: Failure count, targeted usernames, threshold value
-```
-
-#### Root Login Detection
-
-Flags any successful login as the root user. Direct root access is a security risk &mdash; organizations should use sudo instead.
-
-```
-Trigger: Successful root login (any source)
-Severity: Medium
-Includes: Source IP, authentication method
-```
-
-#### Login Anomaly Detection
-
-Reports successful logins from external (non-private) IP addresses. In scan mode, this provides visibility into who is accessing the system.
-
-```
-Trigger: Successful login from non-RFC1918 IP
-Severity: Info
-Includes: Username, source IP
-```
-
-**Configuration:**
-
-```toml
-[auth]
-enabled = true
-brute_force_threshold = 5
-brute_force_window = 300
-alert_root_login = true
-alert_new_ip = true
-log_paths = ["/var/log/auth.log", "/var/log/secure"]
-```
-
----
-
-### Web Module
-
-**Data source:** Nginx/Apache access logs (combined format)
-
-Parses web server access logs to detect application-layer attacks. Processes the last 10,000 lines of each log file.
-
-#### Scanner Detection
-
-Identifies automated vulnerability scanners by:
-
-1. **User-Agent matching** &mdash; checks against known scanner tools (nikto, sqlmap, nmap, masscan, zgrab, gobuster, dirbuster, wfuzz, nuclei, httpx)
-2. **Path probing** &mdash; detects requests to common attack paths:
-   - `/.env`, `/.git/config`, `/wp-admin`, `/wp-login.php`
-   - `/phpmyadmin`, `/phpinfo.php`, `/admin`
-   - `/actuator`, `/console`, `/manager/html`
-   - `/solr`, `/debug`, `/server-status`, `/server-info`
-
-```
-Severity: Low
-Deduplicated: Per source IP
-```
-
-#### DDoS Detection
-
-Counts requests per IP and estimates requests-per-minute from log timestamps. A single IP sending excessive requests indicates an application-layer DDoS.
-
-```
-Trigger: Requests per minute from single IP > ddos_threshold (default: 200)
-Severity: High
-Includes: Request count, threshold, estimated RPM
-```
-
-#### SQL Injection Detection
-
-Scans request URIs for 15 SQLi patterns (with URL-decoded normalization):
-
-| Pattern | Example |
-|---------|---------|
-| UNION SELECT | `/page?id=1 UNION SELECT username,password FROM users` |
-| Boolean injection | `/page?id=1' OR 1=1--` |
-| Stacked queries | `/page?id=1'; DROP TABLE users--` |
-| Time-based blind | `/page?id=1 AND SLEEP(5)` |
-| Schema enumeration | `/page?id=1 AND table_name=` |
-| Comment injection | `/page?id=1/*`, `/page?id=1--` |
-
-```
-Severity: High
-Includes: Matched pattern, request URI, source IP
-```
-
-#### Path Traversal Detection
-
-Detects directory traversal attempts in request URIs:
-
-| Pattern | Example |
-|---------|---------|
-| Relative paths | `/download?file=../../../etc/passwd` |
-| System files | `/page?f=/etc/shadow` |
-| Proc filesystem | `/read?path=/proc/self/environ` |
-| URL-encoded | `/path?f=%2e%2e%2f%2e%2e%2fetc%2fpasswd` |
-| Null byte | `/image.php?f=shell.php%00.jpg` |
-
-```
-Severity: High
-Includes: Matched pattern, request URI, source IP
-```
-
-**Configuration:**
-
-```toml
-[web]
-enabled = true
-access_log_paths = ["/var/log/nginx/access.log"]
-ddos_threshold = 200
-detect_sqli = true
-detect_path_traversal = true
-detect_scanners = true
-scanner_agents = ["nikto", "sqlmap", "nmap", "masscan", "zgrab",
-                  "gobuster", "dirbuster", "wfuzz", "nuclei", "httpx"]
-```
-
----
-
-### File Integrity Module
-
-**Data source:** Filesystem (SHA-256 hashing), inotify (daemon mode)
-
-Compares current file state against a stored baseline of cryptographic hashes.
-
-#### Scan Mode
-
-1. Loads baseline from `~/.aegis/baseline.json`
-2. For each file in the baseline:
-   - Computes current SHA-256 hash
-   - Compares against stored hash
-   - Reports modifications and deletions
-3. Walks watch directories for new files not in the baseline
-
-| Detection | Severity | Details |
-|-----------|----------|---------|
-| File Modified | Medium | Old hash, new hash, file path |
-| File Deleted | Medium | Expected hash, file path |
-| File Added | Low | File path, directory |
-
-#### Daemon Mode (inotify)
-
-Uses Linux inotify for real-time monitoring. Watches for:
-- `IN_MODIFY` &mdash; file content changed
-- `IN_CREATE` &mdash; new file created
-- `IN_DELETE` &mdash; file removed
-- `IN_MOVED_FROM` / `IN_MOVED_TO` &mdash; file renamed or moved
-
-Events are sent immediately through the event bus for auto-response.
-
-**Configuration:**
-
-```toml
-[file_integrity]
-enabled = true
-watch_paths = ["/etc", "/usr/bin", "/usr/sbin", "/bin", "/sbin"]
-exclude_paths = ["/etc/mtab", "/etc/resolv.conf",
-                 "/etc/hosts.allow", "/etc/hosts.deny"]
-baseline_path = "~/.aegis/baseline.json"
-use_inotify = true
-```
-
----
-
-### Threat Intelligence Module
-
-**Data source:** Curated blocklists (cached locally), `/proc/net/tcp`
-
-Cross-references every active network connection against community-maintained threat feeds.
-
-#### Default Feeds
-
-| Feed | Coverage | Weight | Update Frequency |
-|------|----------|--------|-----------------|
-| [FireHOL Level 1](https://github.com/firehol/blocklist-ipsets) | Worst-of-the-worst IPs | 90 | Daily |
-| [Spamhaus DROP](https://www.spamhaus.org/drop/) | Hijacked netblocks (CIDRs) | 95 | Hourly |
-| [blocklist.de](https://www.blocklist.de/) | Active attackers (SSH, web, mail) | 70 | 15 min |
-| [CINS Army](https://cinsscore.com/) | Sentinel network detections | 60 | Daily |
-| [Emerging Threats](https://rules.emergingthreats.net/) | Known compromised hosts | 65 | Daily |
-| [Tor Exit Nodes](https://check.torproject.org/) | Tor anonymization endpoints | 30 | Hourly |
-
-All feeds are free and require no API key.
-
-#### How It Works
-
-1. **Feed sync** &mdash; Downloads/refreshes enabled feeds to `~/.aegis/feeds/`. Each feed is stored as a dated text file. Stale feeds (>24h) trigger a warning but are still used as fallback.
-
-2. **IP set construction** &mdash; Parses all feeds into a single in-memory lookup table. Handles plain IPs, CIDR ranges, and various comment formats (`#`, `;`). Typical total: ~50K entries, ~2 MB RAM.
-
-3. **Cross-reference** &mdash; Reads active TCP connections from `/proc/net/tcp{,6}`. Every remote IP is checked against the lookup table.
-
-4. **Scoring** &mdash; IPs found on multiple feeds get the maximum weight. Feed confidence weights are configurable per-feed.
-
-| Detection | Severity | Details |
-|-----------|----------|---------|
-| Threat Intel Match | High | Feed names, weights, connection details |
-| Tor Exit Node | Info | Tor is flagged separately (not inherently malicious) |
-
-**Configuration:**
-
-```toml
-[threat_intel]
-enabled = true
-feed_dir = "~/.aegis/feeds"
-update_on_scan = true
-update_interval = "6h"
-
-[threat_intel.feeds.firehol]
-url = "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset"
-enabled = true
-weight = 90
-
-# Add custom feeds:
-[threat_intel.feeds.my_custom_feed]
-url = "https://example.com/my-blocklist.txt"
-enabled = true
-weight = 80
-```
-
----
-
-### Anomaly Detection Module
-
-**Data source:** `/var/log/auth.log`, `/etc/crontab`, `/etc/sudoers`, `/etc/passwd`, `/proc/modules`
-
-Detects behavioral anomalies that may indicate compromise or unauthorized changes.
-
-#### Unusual Login Time
-
-Flags successful logins outside configured business hours. Useful for detecting compromised credentials used by attackers in different time zones.
-
-```
-Trigger: Login hour outside login_time_start..login_time_end range
-Severity: Medium
-Includes: Username, login time, configured range
-```
-
-#### Cron/Sudoers Monitoring
-
-Detects changes to scheduled task configurations and privilege escalation files. Maintains a baseline of known cron files and sudoers state, alerting on additions or modifications.
-
-```
-Trigger: New or changed crontab/sudoers file vs. baseline
-Severity: Medium (cron), High (sudoers)
-Includes: File path, change type
-```
-
-#### New User Detection
-
-Alerts on new user accounts by comparing `/etc/passwd` against a stored baseline. New accounts may indicate persistence mechanisms.
-
-```
-Trigger: Username in /etc/passwd not in baseline
-Severity: Medium
-Includes: Username
-```
-
-#### Kernel Module Integrity
-
-Compares loaded kernel modules against a baseline. New modules may indicate rootkit installation.
-
-```
-Trigger: Kernel module in /proc/modules not in baseline
-Severity: High
-Includes: Module name
-```
-
-**Configuration:**
-
-```toml
-[anomaly]
-enabled = true
-login_time_start = 6
-login_time_end = 22
-monitor_cron = true
-monitor_sudoers = true
-detect_new_users = true
-detect_kernel_modules = true
-```
-
----
-
-### Honeypot Module
-
-**Data source:** TCP socket listeners
-
-Deploys decoy service listeners on commonly-targeted ports. Any connection to these ports is inherently suspicious since no legitimate service is running there.
-
-```
-Trigger: Any TCP connection to a honeypot port
-Severity: High
-Auto-response: Block source IP (if auto_block enabled)
-Includes: Source IP, honeypot port
-```
-
-**Configuration:**
-
-```toml
-[honeypot]
-enabled = true
-ports = [2222, 8080, 3389, 4444, 5555]
-auto_block = true
-```
-
----
-
-### Certificate Monitoring Module
-
-**Data source:** TLS connections to configured domains
-
-Connects to configured domains and checks TLS certificate expiry dates. Alerts when certificates are approaching expiration.
-
-```
-Trigger: Certificate expires within warn_days
-Severity: Medium
-Includes: Domain, days until expiry, expiry date
-```
-
-**Configuration:**
-
-```toml
-[cert]
-enabled = true
-domains = ["example.com", "api.example.com:8443"]
-warn_days = 14
-```
-
-### DNS Module
-
-Monitors DNS query logs for DGA (Domain Generation Algorithm) domains and DNS tunneling.
-
-| Check | How |
-|-------|-----|
-| DGA detection | Shannon entropy of domain labels > threshold (default 3.5) |
-| DNS tunneling | High query volume to single domain + TXT record ratio |
-
-**Config:** `[dns]` — `dga_entropy_threshold`, `tunnel_query_rate_threshold`, `whitelist_domains`
-
-### Rootkit Detection Module
-
-Comprehensive rootkit checks, disabled by default (enable with `rootkit.enabled = true`).
-
-| Check | How |
-|-------|-----|
-| Hidden processes | Compare `readdir(/proc)` vs `kill(pid, 0)` — discrepancy = hidden PID |
-| LD_PRELOAD hooks | Scan `/etc/ld.so.preload` and all process environments |
-| Kernel symbols | Inspect `/proc/kallsyms` for suspicious hooked entries |
-| Hidden files | Scan `/tmp`, `/var/tmp`, `/dev/shm` for rootkit hiding patterns |
-| Shared libraries | Check `ld.so.conf.d` for paths pointing to temp directories |
-
-**Config:** `[rootkit]` — individual checks can be toggled
-
-### SSH Session Module
-
-Analyses audit logs and auth logs for post-exploitation activity (disabled by default).
-
-**Builtin suspicious patterns (30+):**
-- Remote code execution: `curl|bash`, `wget|sh`
-- Payload decoding: `base64 -d`
-- Reverse shells: `bash -i >& /dev/tcp/`, `python -c 'import socket'`
-- Privilege escalation: `chmod +s`, `chmod 4755`
-- Anti-forensics: `history -c`, `unset HISTFILE`
-- Container escape: `nsenter --target 1`, `chroot /host`
-
-**Config:** `[ssh_session]` — `log_paths`, `audit_log_path`, `suspicious_patterns`
-
-### CIS Benchmark Auditing
-
-Run compliance audits with `aegis audit`:
-
-```
-$ sudo aegis audit
-  Compliance Score: 85% (17/20 checks passed)
-
-  [PASS] 5.2.1 - sshd_config permissions
-  [FAIL] 5.2.4 - SSH root login disabled
-         Fix: Set 'PermitRootLogin no' in /etc/ssh/sshd_config
-  ...
-```
-
-**Checks:** SSH hardening (5 checks), firewall (2), file permissions (5), services (4), kernel params (7)
-
-**Config:** `[audit]` — `profile` (server/workstation), `report_format` (text/json/html)
-
----
-
-## Automated Response
-
-### Response Actions
-
-Aegis can take five automated actions when threats are detected:
-
-| Action | What it does |
-|--------|-------------|
-| `log` | Record the event in logs only |
-| `alert` | Send notifications (terminal, email, webhook) |
-| `block` | Add a firewall DROP rule for the source IP |
-| `kill` | Terminate the offending process (SIGTERM then SIGKILL) |
-| `block+kill` | Block the IP and kill the process |
-
-### Action Determination
-
-Actions are resolved in priority order:
-
-1. **Per-threat-type overrides** &mdash; check `[response.overrides]` for the specific threat type
-2. **Severity defaults** &mdash; if no override exists:
-
-| Severity | Default Action |
-|----------|---------------|
-| Info | `log` |
-| Low | `log` |
-| Medium | `alert` |
-| High | `block` |
-| Critical | `block+kill` |
-
-**Default overrides** (from `aegis.toml`):
-
-```toml
-[response.overrides]
-crypto_miner = "kill"         # Kill the miner process
-reverse_shell = "kill"        # Kill the shell immediately
-scanner_probe = "block"       # Block automated scanners (24h)
-syn_flood = "block"           # Block flood source IPs
-brute_force = "block"         # Block brute-force IPs
-port_scan = "block"           # Block scanner IPs
-c2_beacon = "alert"           # v2.6.0: temporarily downgraded from "block"
-                              # while the new time-series detector soaks;
-                              # flip back to "block" after verifying precision.
-                              # The safety pin prevents infra false positives
-                              # regardless of this value.
-web_ddos = "block"            # Block DDoS source IPs
-sqli_attempt = "block"        # Block SQLi attackers (zero-tolerance by default)
-path_traversal = "block"      # Block traversal attempts (zero-tolerance by default)
-file_modified = "alert"       # Alert on file changes
-file_added = "alert"          # Alert on new files
-file_deleted = "alert"        # Alert on deleted files
-suspicious_binary = "kill"    # Kill binaries running from /tmp
-tor_exit = "log"              # Tor isn't inherently malicious
-honeypot_connection = "block" # Block anything touching the honeypot
-```
-
-### Firewall Backends
-
-Aegis supports three firewall backends:
-
-#### iptables (default)
-
-Creates an isolated `AEGIS_BLOCK` chain to avoid interfering with existing rules:
-
-```
-iptables -N AEGIS_BLOCK              # Create chain (once)
-iptables -I INPUT -j AEGIS_BLOCK     # Insert jump rule (once)
-iptables -C AEGIS_BLOCK -s <IP> -j DROP  # Check if rule exists (dedup)
-iptables -A AEGIS_BLOCK -s <IP> -j DROP  # Block IP (only if not present)
-iptables -D AEGIS_BLOCK -s <IP> -j DROP  # Unblock IP
-```
-
-All three backends (iptables, nftables, ufw) check for existing rules before adding to prevent duplicate entries. The `aegis init` firewall cleanup phase also deduplicates any existing rules in the `AEGIS_BLOCK` chain.
-
-#### nftables
-
-Creates a dedicated `inet aegis` table:
-
-```
-nft add table inet aegis
-nft add chain inet aegis input { type filter hook input priority 0; }
-nft add rule inet aegis input ip saddr <IP> drop
-```
-
-#### ufw
-
-Uses UFW's high-level interface:
-
-```
-ufw deny from <IP>
-ufw delete deny from <IP>
-```
-
-Select the backend in config:
-
-```toml
-[response]
-firewall_backend = "iptables"   # or "nftables" or "ufw"
-```
-
-### Safety Mechanisms
-
-#### Rate Limiting
-
-Prevents a spoofed-IP flood from filling the firewall with thousands of rules:
-
-```toml
-max_blocks_per_minute = 100    # Hard limit on block rate
-```
-
-Uses a 60-second sliding window. When exceeded, new blocks are skipped with a warning.
-
-#### IP Whitelist (user-curated)
-
-Critical infrastructure is never blocked, user decision is highest priority:
-
-```toml
-whitelist = [
-    "127.0.0.0/8",       # Loopback
-    "::1/128",            # IPv6 loopback
-    "10.0.0.0/8",         # Private
-    "172.16.0.0/12",      # Private
-    "192.168.0.0/16",     # Private
-]
-```
-
-Add your own trusted IPs/ranges to prevent accidental lockouts.
-
-#### Well-Known Destinations Safety Pin (v2.6.0+)
-
-A project-shipped CIDR list of major CDN / cloud / code-host infrastructure that must never be auto-blocked — Anthropic API, Cloudflare, GitHub, AWS CloudFront, Google, Fastly. The response engine refuses to install a firewall rule when the candidate IP falls in this list, regardless of which detector fired. Events are still recorded in `threats.jsonl` at Low severity with a `safety_pin_reason` detail, so admins have full forensic visibility; only the automated firewall action is suppressed.
-
-```toml
-[response]
-# well_known_destinations has a sensible hardcoded default. Leave it unset
-# to use the shipped list, or override to add your own infrastructure CIDRs.
-# Set to [] to disable entirely (NOT recommended).
-#well_known_destinations = [
-#    "160.79.104.0/21",   # Anthropic API
-#    "104.16.0.0/12",      # Cloudflare
-#    "140.82.112.0/20",    # GitHub
-#    "13.224.0.0/14",      # AWS CloudFront
-#    # ... etc
-#]
-```
-
-**Why separate from `whitelist`?** Semantically different: `whitelist` is user-curated "never block this, period" (full bypass, no logging). `well_known_destinations` is project-maintained "don't auto-block this, but do still log the detection" (suppresses action only). A user who wants to force-block a Cloudflare IP can still use `aegis block <ip>` — the safety pin only affects automatic response.
-
-This fixes a class of false positive where noisy threat-intel feeds transiently flag CDN edge IPs (scanner traffic proxied through Cloudflare Workers, briefly-compromised CloudFront edges, etc.) and Aegis then firewall-blocks the CDN itself, breaking the operator's own traffic.
-
-#### Zero-Tolerance Threat Types (v2.6.0+)
-
-Some threat types are severe enough that a single confirmed hit justifies a permanent ban, bypassing the strike counter. The default list is conservative:
-
-```toml
-[response]
-zero_tolerance_threats = [
-    "path_traversal",    # /../../etc/passwd, %2e%2e, etc.
-    "sqli_attempt",      # UNION SELECT, OR 1=1, etc.
-    "reverse_shell",     # bash -i >& /dev/tcp/...
-]
-```
-
-When a threat in this list is detected, the response engine:
-1. Records a strike for history completeness
-2. Immediately calls `state.mark_escalated(ip)`
-3. Sets `expires_at = None` (permanent ban)
-4. Produces a `BlockedPermanentZeroTolerance` outcome distinct from normal blocks
-
-**Not included by default**: `web_ddos`, `brute_force`, `scanner_probe` — these have higher false-positive rates where a traffic spike could permaban legitimate clients. Add them manually if you want more aggressive policy. Whitelist and safety pin both still take priority over zero-tolerance (user decision and project-shipped infra protection win).
-
-#### Drift Detection & Reconciliation (v2.6.0+)
-
-Every housekeeping tick (5 min), Aegis diffs `~/.aegis/block_list.json` against the live `AEGIS_BLOCK` firewall chain and logs any drift. Typical causes: daemon restart between reloads, manual `iptables -F AEGIS_BLOCK`, `apt remove aegis` followed by reinstall, or older Aegis versions that added rules without persisting.
-
-```toml
-[response]
-auto_reconcile_firewall = false    # Warn-only by default; flip to true after
-                                    # verifying drift reports look correct
-reconcile_interval_minutes = 15    # (reserved for future dedicated scheduling)
-```
-
-When `auto_reconcile_firewall = true`:
-- **Missing firewall rules** (IPs in block_list.json but not in the live chain) are re-added
-- **Orphaned firewall rules** (IPs in the chain but not in block_list.json) are removed
-- A **safety threshold** (100 entries) refuses auto-repair if the drift is huge — on a first run against a chain with hundreds of stale historical rules, auto-repair would be catastrophic. Clean up manually first (see `docs/TRIAGE_PHASE_A0.md` and `scripts/unblock_infrastructure_fps.sh` for the pattern), then enable auto-reconcile.
-
-Drift reports are emitted at `warn` level with `missing`, `orphaned`, and `total_drift` counters so you can graph them.
-
-#### Honest Block Outcomes (v2.6.0+)
-
-Internal change but operator-visible: `ResponseEngine::block_ip()` now returns a typed `BlockOutcome` enum (`Blocked`, `AlreadyBlocked`, `Whitelisted`, `SafetyPinInfrastructure`, `RateLimited`, `BlockedPermanentZeroTolerance`) instead of unit-result-with-silent-skips. This means the response-action log message for every threat accurately describes what actually happened, instead of cheerfully saying "Blocked IP X" when the IP was actually whitelisted / rate-limited / safety-pinned.
-
-#### Block Expiry
-
-All auto-blocks have a TTL (default: 24 hours). No permanent blocks without explicit manual action:
-
-```toml
-default_block_duration = "24h"   # Auto-blocks expire after 24h
-```
-
-#### Firewall Rule Cap
-
-```toml
-max_firewall_rules = 10000   # Hard limit on AEGIS_BLOCK chain size
-```
-
-#### Dry Run Mode
-
-Test your response policy without taking any real actions:
-
-```toml
-[response]
-dry_run = true   # Log what would happen without executing
-```
-
-#### Process Killing Safety
-
-Process termination uses a graceful escalation:
-1. Send `SIGTERM` (allow clean shutdown)
-2. Wait 2 seconds
-3. Check if process is still alive
-4. If alive, send `SIGKILL` (force termination)
-
-Uses `nix::sys::signal::kill()` &mdash; never shell commands.
+## Configuration reference
+
+The annotated default config, [aegis.toml](aegis.toml), documents every option. Below are the keys you
+are most likely to change. Run `sudo aegis check` after editing and `sudo systemctl restart aegis` to
+apply.
+
+### General and modules
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `[general] modules` | `network, process, file_integrity, auth, web, threat_intel` | modules to run (each also needs its own `enabled`) |
+| `[general] data_dir` | `~/.aegis` | state directory |
+| `[general] dedup_ttl` | `1h` | suppress identical detections for this long (`0s` disables) |
+| `[general.scan_intervals]` | auth 2, web 2, network 15, process 15, threat_intel 30, anomaly 60, default 60 | seconds between scans |
+| `[auth] journald` | `auto` | read sshd from journald (`auto`/`on`/`off`) |
+| `[auth] brute_force_threshold` / `brute_force_window` | 5 / 300 s | fast brute force |
+| `[auth] trust_successful_logins_days` | 30 | trust IPs you logged in from (0 disables) |
+| `[web] access_log_paths` | `/var/log/nginx/access.log` | nginx logs to read |
+| `[web] ddos_threshold` | 200 | requests per IP per minute; per-path rules in `[[web.endpoint_thresholds]]` |
+| `[web] detect_sqli` / `detect_path_traversal` / `detect_scanners` / `detect_sensitive_files` | true | web detectors |
+| `[web] scanner_agents` | nikto, sqlmap, nmap, masscan, zgrab, gobuster, dirbuster, wfuzz, nuclei, httpx | scanner User-Agents |
+| `[process] protect_user_sessions` | true | never kill a login user's process under an interactive session |
+| `[process] benign_exec_patterns` | go-build, cargo, pytest, ... in `/tmp` | verified build artefacts are info-only |
+| `[network] new_outbound_ignore_processes` | browsers, IDEs, chat apps, docker, ... | no "new destination" events for these system binaries |
+| `[threat_intel] update_interval` | `6h` | feed refresh; feeds under `[threat_intel.feeds.<name>]` with `url`, `enabled`, `weight` |
+| `[nginx_audit] enabled` / `interval_secs` / `remind_after_hours` | true / 3600 / 24 | nginx config audit |
+
+### Response
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `[response] enabled` | true | take actions at all |
+| `dry_run` | false | log intended actions only |
+| `firewall_backend` | `auto` | see [backends](#firewall-backends-firewall_backend) |
+| `default_block_duration` | `24h` | automatic block length |
+| `whitelist` | loopback + RFC 1918 | never blocked |
+| `repeat_offender_threshold` / `repeat_offender_window` | 3 / `30d` | strikes to a permanent ban (0 disables) |
+| `zero_tolerance_threats` | `["reverse_shell"]` | permanent on first hit |
+| `max_blocks_per_minute` | 100 | block rate limit |
+| `inbound_never_block` | Cloudflare ranges | never auto-blocked for inbound threats; set `[]` if no site is behind Cloudflare |
+| `verified_crawler_domains` | Google, Bing, Apple, Yahoo, Yandex, Baidu PTR suffixes | crawler exemption after DNS verification |
+| `well_known_destinations` | built-in list | outbound safety pin (leave unset) |
+| `preemptive_feed_block` / `preemptive_min_weight` | true / 90 | nftset: drop feed CIDRs |
+| `port_scan_kernel_detect` / `port_scan_distinct_ports` / `port_scan_kernel_action` | true / 15 / `alert` | nftset kernel port-scan detection |
+| `desktop_notifications` | true | `notify-send` on kill/block; disable on headless servers |
+| `[response.overrides]` | see [Actions](#actions) | action per threat type |
+| `[response.nginx_blocklist]` | `enabled = false` | [nginx enforcement](#3-enforce-blocks-in-nginx-responsenginx_blocklist) |
+| `[response.geoip]` | `enabled = false` | country blocking (MaxMind GeoLite2 database required) |
+| `[reputation]` | enabled, threshold 100, half-life 60 min | [reputation engine](#reputation-engine); weights in `[reputation.weights]` |
+
+### Integrations
+
+| Section | Default | Meaning |
+|---------|---------|---------|
+| `[cloudflare]` | `enabled = false`, `list_name = "aegis_blocklist"`, `max_items = 9000`, `interval_secs = 60`, `manage_rules = true`, `rule_action = "block"` | [edge blocking](#5-block-at-cloudflares-edge-optional); accounts in `[[cloudflare.accounts]]` at the end of the file |
+| `[abuseipdb]` | `enabled = false` | [reporting](#abuseipdb-reporting-opt-in) |
+| `[alerting]`, `[alerting.email]`, `.webhook`, `.slack`, `.telegram` | terminal + JSONL on, rest off | [alerting](#alerting) |
+| `[dashboard]` | enabled, `127.0.0.1:9443` | [dashboard](#web-dashboard) (aegis-full only) |
 
 ---
 
 ## Alerting
 
-### Terminal Output
+Every event is printed to the journal and appended to `threats.jsonl`. Alerts go to the channels you
+enable, each with its own `min_severity` (default `high`):
 
-Threat events are printed to stderr with severity-appropriate coloring:
+| Channel | Config | Notes |
+|---------|--------|-------|
+| Desktop | `[response] desktop_notifications` | on kill/block, via `notify-send`; best-effort |
+| Email | `[alerting.email]` | SMTP over TLS, HTML body, per-threat-type `cooldown` (5 m). Run `sudo aegis init-mail` to store credentials in `/etc/aegis/mail.env` instead of the config (env `AEGIS_SMTP_PASSWORD` or `SMTP_PASSWORD` also work). |
+| Webhook | `[alerting.webhook] url` | POSTs the threat event as JSON |
+| Slack | `[alerting.slack] webhook_url` | incoming webhook |
+| Telegram | `[alerting.telegram] bot_token`, `chat_id` | token can come from `AEGIS_TELEGRAM_BOT_TOKEN` |
 
-| Severity | Color |
-|----------|-------|
-| Info | Cyan |
-| Low | Blue |
-| Medium | Yellow |
-| High | Red |
-| Critical | Red + Bold |
-
-Format:
-```
-  high [2026-03-13 14:22:01 UTC] Brute Force -- SSH brute force detected: 50 attempts
-       Source IP : 203.0.113.42
-       Target    : sshd
-       Response  : auto-responded
-```
-
-### JSON Log File
-
-All threat events are automatically appended as JSON lines to a structured log file during both scan and daemon modes. This file is also the data source for `aegis threats`, `aegis status`, and `aegis report`.
-
-```toml
-[alerting]
-log_file = "~/.aegis/threats.jsonl"
-```
-
-Each line is a complete `ThreatEvent` object:
+Each line of `threats.jsonl` is one event (shown wrapped, with most `details` omitted):
 
 ```json
-{
-  "id": "20260313142201123-0042",
-  "threat_type": "brute_force",
-  "severity": "high",
-  "source_module": "auth",
-  "description": "SSH brute force detected: 50 failed attempts from 203.0.113.42",
-  "source_ip": "203.0.113.42",
-  "target": "sshd",
-  "details": {"failed_count": "50", "usernames": "root, admin, ubuntu"},
-  "timestamp": "2026-03-13T14:22:01.123456Z",
-  "auto_responded": true
-}
-```
-
-The log file is created with `0600` permissions (owner read/write only).
-
-### Email Alerts
-
-SMTP integration via the `lettre` crate for critical threat notifications.
-
-```toml
-[alerting.email]
-enabled = true
-smtp_host = "smtp.gmail.com"
-smtp_port = 587
-smtp_username = "alerts@yourdomain.com"
-smtp_password = ""                  # Or use SMTP_PASSWORD env var (preferred)
-use_tls = true
-from = "aegis@yourdomain.com"
-to = ["admin@yourdomain.com", "security@yourdomain.com"]
-subject_prefix = "[AEGIS]"
-min_severity = "high"               # Only email for High + Critical
-cooldown = "5m"                     # Max 1 email per threat type per 5 minutes
-```
-
-Features:
-- **Threshold-based** &mdash; only sends for threats at or above `min_severity`
-- **Rate-limited** &mdash; per-threat-type cooldown prevents inbox flooding
-- **HTML formatting** &mdash; structured email with threat details table
-- **Retry logic** &mdash; 3 attempts with exponential backoff (1s, 2s, 4s)
-- **Non-blocking** &mdash; email failures never block the response pipeline
-- **Credential security** &mdash; supports `SMTP_PASSWORD` environment variable
-
-### Webhook Alerts
-
-Send threat data to Slack, Discord, or any HTTP endpoint:
-
-```toml
-[alerting.webhook]
-enabled = true
-url = "https://hooks.slack.com/services/YOUR/WEBHOOK/URL"
-min_severity = "high"
-```
-
-Sends a POST request with the full `ThreatEvent` serialized as JSON. 10-second timeout. Failures are logged but never block processing.
-
-### Slack Alerts
-
-Native Slack integration via incoming webhooks.
-
-```toml
-[alerting.slack]
-enabled = true
-webhook_url = "https://hooks.slack.com/services/YOUR/WEBHOOK/URL"
-min_severity = "high"
-```
-
-### Telegram Alerts
-
-Native Telegram integration via Bot API.
-
-```toml
-[alerting.telegram]
-enabled = true
-bot_token = "123456:ABC-DEF..."
-chat_id = "-1001234567890"
-min_severity = "high"
+{"id":"20261220142201123-0042","threat_type":"brute_force","severity":"high","source_module":"auth",
+ "description":"SSH brute force detected: 7 failed attempts from 203.0.113.42 within 300s",
+ "source_ip":"203.0.113.42","target":"sshd","details":{"pattern":"burst","failed_count":"7"},
+ "timestamp":"2026-12-20T14:22:01.123456Z","auto_responded":true}
 ```
 
 ---
 
-## Web Dashboard
+## Web dashboard
 
-Aegis includes an optional web-based security dashboard. If you installed `aegis-full` (APT or install script), it's already included. If building from source:
+Included in the `aegis-full` package (or build with `--features web-dashboard`). It is configured in
+`[dashboard]` and served over plain HTTP at `http://127.0.0.1:9443` by default.
 
-```bash
-cargo build --release --features web-dashboard
-```
+- **Bound to localhost (default):** no login. To reach it from elsewhere, use an SSH tunnel
+  (`ssh -L 9443:127.0.0.1:9443 you@server`).
+- **Bound to another address:** token auth is enforced. The token is in `/etc/aegis/api.token`, and
+  `http://<host>:9443/?token=<token>` sets a session cookie. The connection is not encrypted, so put a
+  TLS proxy in front if you expose it.
 
-### Enabling the dashboard
-
-**During `aegis init`** — Phase 8 will ask if you want to enable it and print the URL + API token.
-
-**Manually** — edit `/etc/aegis/aegis.toml`:
-
-```toml
-[dashboard]
-enabled = true
-bind = "127.0.0.1"    # use "0.0.0.0" for remote access
-port = 9443
-token_file = "/etc/aegis/api.token"
-```
-
-Then restart: `sudo systemctl restart aegis`
-
-### Accessing the dashboard
-
-**Localhost (default)** — when `bind = "127.0.0.1"` (the default), no authentication is needed. Just open:
-
-```
-http://127.0.0.1:9443
-```
-
-Since only local processes can reach the dashboard, requiring a token adds no real security — anyone with shell access can already read the token file.
-
-**Remote access** — when `bind = "0.0.0.0"` (or any non-localhost address), token authentication is enforced automatically. Get the token with:
-
-```bash
-sudo cat /etc/aegis/api.token
-```
-
-The token is auto-generated on first start (64-char hex string). Authenticate via the URL `http://<your-ip>:9443/?token=YOUR_TOKEN` — it sets a session cookie so you only need the token once.
-
-### Pages
-
-| Page | Description |
-|------|-------------|
-| **Dashboard** | Real-time overview with threat stats, severity breakdown, recent events |
-| **Threats** | Searchable threat log with pagination, severity filters, detail modals |
-| **Firewall** | Active blocks, whitelist management, manual block/unblock |
-| **Status** | System health, module status, security posture score, **storage monitoring with per-file breakdown and cleanup controls** |
-| **Config** | Live configuration viewer with validation |
-| **Logs** | Structured log viewer with filtering |
-
-### Features
-
-- **WebSocket live feed** — threats stream to the dashboard in real-time
-- **Token-based auth** — required only when exposed to the network; skipped for localhost. Constant-time comparison, secure cookie storage
-- **Rate limiting** — 120 req/min for reads, 10 req/min for mutative operations. Forwarded headers (`X-Forwarded-For`) are only trusted when bound to a non-localhost address to prevent rate-limit bypass via header spoofing
-- **CORS protection** — configurable allowed origins
-- **Mobile responsive** — works on all screen sizes
-- **PDF reports** — downloadable security reports
-- **Storage monitoring** — the Status page shows total disk usage, per-file sizes, active log fill percentage with progress bar, rotated file count, oldest event age, and a one-click cleanup button to purge old logs and dedup cache
-
-### API
-
-29 routes including:
-- `GET /api/threats` — threat list with search/pagination
-- `GET /api/blocks` — active firewall blocks
-- `POST /api/block` / `POST /api/unblock` — manual IP management
-- `GET /api/whitelist` — whitelist management
-- `POST /api/scan` — trigger on-demand scan
-- `GET /api/stats` — dashboard statistics
-- `GET /api/status` — system health
-- `GET /api/storage` — storage metrics (file sizes, ages, rotation status)
-- `POST /api/storage/cleanup` — purge rotated logs and dedup cache
-- `GET /api/report` — generate report
-- `GET /ws/threats` — WebSocket live threat stream
+Pages: **Dashboard** (live feed over WebSocket), **Threats**, **Firewall** (blocks, strikes, manual
+block/unblock, whitelist), **Status** (modules, storage use and cleanup), **Config** (view, edit and
+validate; secrets redacted), **Logs**, **Web rules** (per-endpoint DDoS thresholds, with suggestions from
+your logs) and **Defense** (AbuseIPDB toggle, kernel set sizes, reputation leaderboard, strike stats).
+A PDF report can be downloaded. Config writes require same-origin requests with a loopback `Host`
+(against DNS rebinding) and are written atomically with mode 0600.
 
 ---
 
-## Configuration Reference
+## AbuseIPDB reporting (opt-in)
 
-Generate a default configuration and set up the full system:
+Off by default: Aegis sends nothing to AbuseIPDB until you set `[abuseipdb] enabled = true` and an
+`api_key` (the env var `AEGIS_ABUSEIPDB_KEY` takes precedence), or flip the toggle on the dashboard's
+Defense page.
 
-```bash
-sudo aegis init
-```
-
-This creates `/etc/aegis/aegis.toml` with all options documented with comments, plus sets up data directories, kernel hardening, fail2ban, and the systemd service.
-
-<details>
-<summary><strong>Full configuration file with all options</strong></summary>
-
-```toml
-# Aegis Security Monitor Configuration
-
-[general]
-modules = ["network", "process", "file_integrity", "auth", "web", "threat_intel", "anomaly", "honeypot", "cert"]
-log_level = "info"
-data_dir = "~/.aegis"
-dedup_ttl = "1h"              # Suppress duplicate threats within this window ("0s" to disable)
-
-[network]
-enabled = true
-syn_flood_threshold = 50
-port_scan_threshold = 15
-port_scan_window = 60
-known_outbound_ports = [80, 443, 53, 22, 25, 587]
-connection_rate_threshold = 100
-# v2.6.0 time-series C2 beacon detector
-c2_beacon_window = 300
-c2_beacon_min_samples = 4
-c2_beacon_cov_threshold = 0.3
-c2_beacon_min_interval_secs = 30.0
-c2_beacon_max_interval_secs = 900.0
-c2_beacon_max_keys = 10000
-c2_beacon_max_samples_per_key = 20
-c2_beacon_threshold = 1        # v2.6.0: repurposed as per-scan event cap
-
-[process]
-enabled = true
-miner_cpu_threshold = 80.0
-miner_names = ["xmrig", "minerd", "cpuminer", "cgminer", "bfgminer",
-               "ethminer", "nbminer", "t-rex", "phoenixminer", "ccminer"]
-suspicious_dirs = ["/tmp", "/dev/shm", "/var/tmp", "/run/shm"]
-detect_reverse_shells = true
-
-[file_integrity]
-enabled = true
-watch_paths = ["/etc", "/usr/bin", "/usr/sbin", "/bin", "/sbin"]
-exclude_paths = ["/etc/mtab", "/etc/resolv.conf",
-                 "/etc/hosts.allow", "/etc/hosts.deny"]
-baseline_path = "~/.aegis/baseline.json"
-use_inotify = true
-
-[auth]
-enabled = true
-brute_force_threshold = 5
-brute_force_window = 300
-alert_root_login = true
-alert_new_ip = true
-log_paths = ["/var/log/auth.log", "/var/log/secure"]
-
-[web]
-enabled = true
-access_log_paths = ["/var/log/nginx/access.log"]
-ddos_threshold = 200
-detect_sqli = true
-detect_path_traversal = true
-detect_scanners = true
-scanner_agents = ["nikto", "sqlmap", "nmap", "masscan", "zgrab",
-                  "gobuster", "dirbuster", "wfuzz", "nuclei", "httpx"]
-
-[threat_intel]
-enabled = true
-feed_dir = "~/.aegis/feeds"
-update_on_scan = true
-update_interval = "6h"
-
-[threat_intel.feeds.firehol]
-url = "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset"
-enabled = true
-weight = 90
-
-[threat_intel.feeds.spamhaus_drop]
-url = "https://www.spamhaus.org/drop/drop.txt"
-enabled = true
-weight = 95
-
-[threat_intel.feeds.blocklist_de]
-url = "https://lists.blocklist.de/lists/all.txt"
-enabled = true
-weight = 70
-
-[threat_intel.feeds.cins_army]
-url = "https://cinsscore.com/list/ci-badguys.txt"
-enabled = true
-weight = 60
-
-[threat_intel.feeds.emerging_threats]
-url = "https://rules.emergingthreats.net/blockrules/compromised-ips.txt"
-enabled = true
-weight = 65
-
-[threat_intel.feeds.tor_exit]
-url = "https://check.torproject.org/torbulkexitlist"
-enabled = true
-weight = 30
-
-[anomaly]
-enabled = true
-login_time_start = 6
-login_time_end = 22
-monitor_cron = true
-monitor_sudoers = true
-detect_new_users = true
-detect_kernel_modules = true
-
-[honeypot]
-enabled = true
-ports = [2222, 8080, 3389, 4444, 5555]
-auto_block = true
-
-[cert]
-enabled = true
-domains = ["example.com"]
-warn_days = 14
-
-[response]
-enabled = true
-dry_run = false
-max_blocks_per_minute = 100
-default_block_duration = "24h"
-max_firewall_rules = 10000
-firewall_backend = "iptables"
-whitelist = ["127.0.0.0/8", "::1/128", "10.0.0.0/8",
-             "172.16.0.0/12", "192.168.0.0/16"]
-
-# v2.6.0 — leave well_known_destinations unset to use the shipped default
-# (Anthropic, Cloudflare, GitHub, AWS CloudFront, Google, Fastly).
-# well_known_destinations = []
-
-# v2.6.0 — first-offense permanent ban for high-confidence threat types.
-zero_tolerance_threats = ["path_traversal", "sqli_attempt", "reverse_shell"]
-
-# v2.6.0 — drift detection between block_list.json and AEGIS_BLOCK chain.
-auto_reconcile_firewall = false
-reconcile_interval_minutes = 15
-
-# v2.6.0 — repeat offender auto-escalation (unchanged since v2.5.0).
-repeat_offender_threshold = 3
-repeat_offender_window = "30d"
-max_strike_records = 10000
-
-[response.overrides]
-crypto_miner = "kill"
-reverse_shell = "kill"
-scanner_probe = "block"
-syn_flood = "block"
-brute_force = "block"
-port_scan = "block"
-c2_beacon = "alert"        # v2.6.0: downgraded from "block" — see safety pin section
-web_ddos = "block"
-sqli_attempt = "block"
-path_traversal = "block"
-file_modified = "alert"
-suspicious_binary = "kill"
-tor_exit = "log"
-honeypot_connection = "block"
-
-[alerting]
-terminal = true
-log_file = "~/.aegis/threats.jsonl"
-
-[alerting.email]
-enabled = false
-smtp_host = "smtp.example.com"
-smtp_port = 587
-smtp_username = ""
-smtp_password = ""
-use_tls = true
-from = "aegis@yourdomain.com"
-to = ["admin@yourdomain.com"]
-subject_prefix = "[AEGIS]"
-min_severity = "high"
-cooldown = "5m"
-
-[alerting.webhook]
-enabled = false
-url = ""
-min_severity = "high"
-
-[alerting.slack]
-enabled = false
-webhook_url = ""
-min_severity = "high"
-
-[alerting.telegram]
-enabled = false
-bot_token = ""
-chat_id = ""
-min_severity = "high"
-```
-
-</details>
+- Only public, non-whitelisted IPs whose firewall block was actually installed are reported
+  (`report_on_block_only = true`), at `min_severity` (high) or above.
+- Only attacks seen directly on this host are reported (`report_threat_types`): brute force, SSH protocol
+  probes, scanner/sensitive-file probes, traversal, SQLi, web DDoS, honeypot, reputation blocks. Never
+  reported: SYN-only port scans and floods (the source can be spoofed), feed matches, Tor, outbound detections.
+- The comment is sanitized: the threat type plus the attacker's request path (max 120 characters). Your
+  hostnames, vhosts, local paths and IPs are stripped.
+- 15 min per-IP cooldown, at most `daily_limit` (1000) reports per UTC day.
 
 ---
 
-## Threat Reference
+## Footprint
 
-Complete list of all threat types Aegis can detect:
+Measured on one host (the maintainer's home server: about 20 nginx sites behind Cloudflare Tunnel,
+Docker), running v4.0.2, 37 minutes after start:
 
-| Threat Type | Default Severity | Module | Default Action | Description |
-|------------|-----------------|--------|---------------|-------------|
-| SYN Flood | High | network | block | TCP SYN flood detected |
-| Port Scan | Medium | network | block | Port scanning from single IP |
-| Suspicious Connection | Medium | network | alert | Outbound connection on unusual port |
-| C2 Beacon | Critical | network | alert¹ | Periodic outbound connection pattern (v2.6.0 time-series CoV detector) |
-| Crypto Miner | High | process | kill | Cryptocurrency mining process |
-| Reverse Shell | Critical | process | kill | Shell with network socket (active compromise) |
-| Suspicious Binary | High | process | alert | Binary running from /tmp or /dev/shm |
-| Brute Force | High | auth | block | SSH login failures exceed threshold |
-| Root Login | Medium | auth | alert | Direct root login detected |
-| Login Anomaly | Info | auth | log | Login from external IP |
-| File Modified | Medium | file_integrity | alert | File hash changed from baseline |
-| File Added | Low | file_integrity | log | New file not in baseline |
-| File Deleted | Medium | file_integrity | alert | Baselined file removed |
-| Scanner Probe | Low | web | log | Vulnerability scanner detected |
-| Web DDoS | High | web | block | Request rate exceeds threshold |
-| SQL Injection | High | web | block | SQLi pattern in request URI |
-| Path Traversal | High | web | block | Directory traversal attempt |
-| Threat Intel Match | High | threat_intel | block | IP found on threat intelligence feed |
-| Tor Exit Node | Info | threat_intel | log | Connection involving Tor exit node |
-| Unusual Login Time | Medium | anomaly | alert | Login outside configured hours |
-| Cron Modified | Medium | anomaly | alert | Crontab file added or changed |
-| Sudoers Modified | High | anomaly | alert | Sudoers configuration changed |
-| New User Created | Medium | anomaly | alert | New user account detected |
-| Honeypot Connection | High | honeypot | block | Connection to decoy port |
-| Connection Rate Exceeded | High | network | block | Too many connections from single IP |
-| Cert Expiring Soon | Medium | cert | alert | TLS certificate approaching expiry |
-| Kernel Module Loaded | High | anomaly | alert | New kernel module detected (rootkit indicator) |
-| New Outbound Destination | Medium | network | alert | Connection to previously unseen destination |
+| Metric | Value |
+|--------|-------|
+| Resident memory (RSS) | ≈ 37 MB |
+| systemd cgroup memory | ≈ 54 MB (peak 62 MB) |
+| CPU | ≈ 0.6 % of one core |
+| Binary | one 16.5 MB file |
 
-¹ **C2 Beacon default action**: temporarily downgraded from `block` to `alert` in v2.6.0 while the new time-series detector soaks. The action can be flipped back by setting `c2_beacon = "block"` in `[response.overrides]`. Regardless of the action, Bucket A's safety pin prevents auto-blocking of IPs in well-known CDN / cloud / code-host CIDRs — so even with `"block"`, you're protected from the class of false positive that prompted the v2.6.0 release.
+Your numbers depend on log volume, the number of tracked IPs and which modules you enable. Memory is
+bounded: in-memory threats are capped, and the reputation table holds at most `max_tracked_ips`
+(100,000) entries.
 
-Add `storage/` entries (v2.6.0+):
+---
 
-| File | Purpose |
+## Files and state
+
+Under `data_dir` (`/root/.aegis` for the service):
+
+| File | Content |
 |------|---------|
-| `asn_cache.json` | Cached ASN / `whois` lookups for destination reputation enrichment (30-day TTL, atomic writes) |
-| `beacon_history.json` | Per-(local_exe, remote_ip, port) inter-arrival timestamps for the time-series C2 detector. Persisted across daemon restarts so short-cycle beacons aren't forgotten. |
+| `threats.jsonl` (+ `.1`–`.3`) | every recorded threat event; rotated at 10 MB, 3 old files kept |
+| `block_list.json` | active blocks with reason and expiry (restored on start) |
+| `strike_history.json` | per-IP block history for repeat-offender escalation |
+| `reputation.json` | per-IP reputation scores |
+| `trusted_ips.json` | IPs trusted after a successful SSH login |
+| `seen_fingerprints.json` | deduplication cache |
+| `feeds/` | downloaded threat-intel feeds |
+| `baseline.json` | file integrity baseline (if enabled) |
+| `beacon_history.json`, `outbound_baseline.json` | network module state |
+| `abuseipdb_state.json`, `email_cooldowns.json` | reporter and email rate-limit state |
+| `state.json`, `cursors.json`, `asn_cache.json`, ... | engine snapshot, log read offsets, caches |
+
+The threat log is capped at 40 MB (10 MB plus 3 rotations), and the feeds and other state files add a
+few MB. The dashboard's Status page shows per-file sizes and can purge rotated logs and the dedup cache.
 
 ---
 
-## Storage & Log Management
+## Service hardening
 
-All Aegis data lives under the configured `data_dir` (default: `~/.aegis`):
+[aegis.service](aegis.service) runs `aegis watch --foreground` as root with systemd restrictions:
 
-| File | Purpose | Size Limit | Rotation |
-|------|---------|-----------|----------|
-| `threats.jsonl` | Active threat log (append-only) | 10 MB | Yes &mdash; rotates to `.1`, `.2`, `.3` |
-| `threats.jsonl.1-3` | Rotated threat logs | 10 MB each | Oldest deleted on rotation |
-| `block_list.json` | Persisted blocked IPs | Grows with blocks | Expired entries pruned every 5 min |
-| `seen_fingerprints.json` | Dedup fingerprint cache | Grows with unique threats | Entries older than 24h pruned every 5 min |
-| `baseline.json` | File integrity baseline | Depends on watched files | Regenerated on `aegis baseline` |
-| `state.json` | Full app state snapshot | Small | Overwritten each save |
-| `feeds/` | Cached threat intel feeds | Depends on feed count | Refreshed on interval |
-| `quarantine/` | Quarantined suspicious files | Grows with detections | Manual cleanup |
-
-**Total worst-case disk usage:** ~50-100 MB under normal operation (40 MB threat logs + data files + feeds).
-
-### Monitoring Storage
-
-The **Status** page in the web dashboard shows a **Storage** section with:
-- Total disk usage across all data files
-- Per-file size breakdown in a table
-- Active log fill percentage with a color-coded progress bar (green/yellow/red)
-- Number of rotated files vs. maximum
-- Age of the oldest threat event
-- **"Purge Old Logs & Dedup Cache"** button &mdash; removes rotated log files and the seen-fingerprints cache. Preserves the active log, baseline, and block list.
-
-Programmatic access via API:
-```bash
-# Get storage metrics
-curl http://127.0.0.1:9443/api/storage
-
-# Purge old logs + dedup cache
-curl -X POST http://127.0.0.1:9443/api/storage/cleanup
+```ini
+NoNewPrivileges=yes
+ProtectSystem=strict                       # the whole file system is read-only ...
+ReadWritePaths=/root/.aegis /etc/aegis     # ... except Aegis's own state and config
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+AmbientCapabilities=CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_KILL CAP_NET_BIND_SERVICE
+Restart=on-failure                         # at most 5 restarts in 300 s
+TimeoutStopSec=30
 ```
 
-### Memory Bounds (Long-Running Daemon)
+Other design choices:
 
-Aegis is designed for indefinite uptime. All in-memory structures are bounded:
+- External commands (`nft`, `iptables`, `systemctl`, `journalctl`) are run with explicit argument lists,
+  never through a shell. IPs are parsed and validated before use.
+- The nginx reload command and the blocklist path are checked against fixed allowlists, so whoever can
+  edit the config cannot make the root daemon run arbitrary commands through them.
+- The dashboard is off unless you install `aegis-full`, binds to localhost by default, redacts secrets
+  and guards config writes (same-origin, loopback `Host`).
+- `sshd` journal entries are only trusted when they come from a root process (`_UID=0`), so a user
+  cannot forge log lines to get someone blocked.
+- Test builds never send notifications or run firewall commands.
 
-| Structure | Bound | Mechanism |
-|-----------|-------|-----------|
-| Threats in memory | 1000 max | Capped on startup + every 5 min |
-| Threat log loading | Streams line-by-line | Ring buffer keeps only last 1000 events |
-| Seen-threats map | 24h TTL | Pruned every 5 min |
-| Blocked IPs | Expiry-based | Pruned every 5 min |
-| Event bus | 1024 capacity | Oldest dropped for slow receivers |
-| Rate limiter | 120s TTL | Pruned every 5 min |
+---
 
-Batch threat writes use a single file open + single `fsync()` instead of per-event I/O.
+## Building from source
+
+Requires a recent stable Rust toolchain (CI uses the latest stable) on Linux.
+
+```bash
+git clone https://github.com/ChristosG/aegis.git
+cd aegis
+cargo build --release                              # = package "aegis"
+cargo build --release --features web-dashboard     # = package "aegis-full"
+sudo ./target/release/aegis init                   # installs it to /usr/local/bin and the unit
+sudo systemctl enable --now aegis
+```
+
+| Feature | Adds | In packages |
+|---------|------|-------------|
+| `web-dashboard` | axum dashboard and API | `aegis-full` |
+| `server` | gRPC fleet aggregation server (`aegis server`) | no |
+| `ebpf`, `tls-fingerprint`, `yara` | experimental modules | no |
+
+Tests and lint, as CI runs them:
+
+```bash
+cargo test
+cargo test --features web-dashboard
+cargo fmt --check
+cargo clippy -- -D warnings
+cargo clippy --features web-dashboard -- -D warnings
+```
+
+Releases are cut by pushing a `v*` tag. [.github/workflows/release.yml](.github/workflows/release.yml)
+builds tarballs and `.deb`s (cli and full, amd64 and arm64), publishes a GitHub release with
+`SHA256SUMS`, and updates the signed APT repository on the `gh-pages` branch with reprepro.
 
 ---
 
 ## Architecture
 
 ```
-                         ┌─────────────┐
-                         │   CLI (clap) │
-                         └──────┬──────┘
-                                │
-                         ┌──────▼──────┐
-                         │   Engine    │
-                         └──────┬──────┘
-                                │
-              ┌─────────────────┼─────────────────┐
-              │                 │                 │
-     ┌────────▼────────┐ ┌─────▼─────┐ ┌────────▼────────┐
-     │  Scan Modules   │ │ Event Bus │ │  Shared State   │
-     │  (10 modules)   │ │(broadcast)│ │ (Arc<RwLock>)   │
-     └────────┬────────┘ └─────┬─────┘ └────────┬────────┘
-              │                 │                 │
-     ┌────────▼────────────────▼────────────────▼────────┐
-     │                Response Pipeline                   │
-     │  Event → Whitelist → Rate Limit → Action → Record │
-     └────────┬───────────────┬──────────────────┬───────┘
-              │               │                  │
-     ┌────────▼──────┐ ┌─────▼─────┐ ┌─────────▼───────┐
-     │   Firewall    │ │  Process  │ │    Alerting     │
-     │ (iptables/    │ │   Kill    │ │ (term/log/email │
-     │  nftables/ufw)│ │(TERM→KILL)│ │  /webhook)      │
-     └───────────────┘ └───────────┘ └─────────────────┘
+ modules (one tokio task each) ──events──> engine
+                                             │  dedup (dedup_ttl), reputation scoring, trusted-IP check
+                                             ▼
+                                         response engine
+                                             │  whitelist → never-block → protected networks →
+                                             │  direction-aware safety pin / verified crawler →
+                                             │  rate limit → strikes / zero tolerance → firewall
+                                             ▼
+                                         shared state (block list, strikes) ──> block_list.json
+                                             │
+               ┌─────────────────────────────┼──────────────────────────────┐
+               ▼                             ▼                              ▼
+     nginx map sync (10 s)        Cloudflare sync (interval_secs)     alerts, threats.jsonl,
+                                                                     AbuseIPDB, dashboard
 ```
 
-**Two execution modes:**
-
-- **`aegis scan`** &mdash; Iterates modules sequentially, collects threats, deduplicates against `seen_fingerprints.json`, optionally auto-responds, writes to `threats.jsonl`, prints results
-- **`aegis watch`** &mdash; Spawns each module in its own tokio task. Modules with native watch support (file_integrity/inotify) use real-time monitoring; others use a 60-second scan loop. Threats flow through a central event loop with TTL-aware deduplication.
-
-**Core trait:**
-
-```rust
-#[async_trait]
-pub trait ScanModule: Send + Sync {
-    fn name(&self) -> &str;
-    async fn scan(&self) -> Result<Vec<ThreatEvent>>;
-    async fn watch(&self, tx: Sender<ThreatEvent>, cancel: CancellationToken) -> Result<()>;
-    fn supports_watch(&self) -> bool;
-}
-```
-
-Every module implements `scan()` for one-shot mode. The default `watch()` polls `scan()` on a timer. File integrity overrides `watch()` with inotify.
-
----
-
-## Security Hardening
-
-### Input Validation
-
-- **No shell invocation** &mdash; All external commands (iptables, nft, kill) use `Command::new()` with explicit `.arg()` calls. Never `sh -c` or string interpolation.
-- **IP validation** &mdash; All IPs round-trip through `std::net::IpAddr` parsing before use in any command.
-- **Path canonicalization** &mdash; File integrity paths are validated against allowed directories.
-- **XSS hardening** &mdash; Dashboard modal messages use `textContent` (not `innerHTML`) for user-controlled content, preventing DOM injection even if template escaping is bypassed.
-- **Config validation on load** &mdash; Configuration is validated after parsing; warnings are logged for invalid values without breaking backward compatibility.
-
-### Anti-Self-DoS
-
-- **Rate-limited blocking** &mdash; Configurable `max_blocks_per_minute` prevents spoofed-IP floods from filling the firewall.
-- **Whitelist-first** &mdash; Whitelist is checked before any action. Private ranges are always protected.
-- **Block expiry** &mdash; All auto-blocks have a TTL. No accidental permanent lockouts.
-- **Firewall rule cap** &mdash; Hard limit on chain size. Oldest entries expire first.
-- **No phantom blocks** &mdash; If a firewall rule fails to apply (e.g., iptables error), the IP is NOT added to the block list. The dashboard only shows blocks that are actually enforced in the kernel.
-
-### Data Integrity
-
-- **Atomic config writes** &mdash; Config merges write to a temp file then `rename()` over the original. A crash mid-write cannot corrupt the config.
-- **Threat log fsync** &mdash; Each threat append is flushed to disk with `sync_data()`. A kill -9 or kernel panic loses at most the current write, not the entire buffer.
-- **Update checksum verification** &mdash; Self-update downloads a SHA-256 checksums file and verifies the tarball before extracting. Protects against compromised CDN or release artifacts.
-
-### Privilege Management
-
-- **Capability-aware** &mdash; Documents and supports `CAP_NET_ADMIN + CAP_DAC_READ_SEARCH + CAP_KILL` instead of full root.
-- **No listening ports** &mdash; Aegis core opens zero network sockets. The web dashboard is opt-in via feature flag.
-- **No `unsafe` code** &mdash; Zero `unsafe` blocks in Aegis source. Dependencies (tokio, procfs, nix) are well-audited.
-
-### Credential Security
-
-- SMTP password supports `SMTP_PASSWORD` environment variable (preferred over config file)
-- Warns at startup if config file has overly permissive permissions
-- Passwords are never logged, never included in status output
-
----
-
-## Deployment
-
-### systemd Service
-
-The easiest way to deploy is via `aegis init`, which handles binary installation, service setup, and system hardening in one command:
-
-```bash
-sudo aegis init
-sudo systemctl start aegis      # Start after reviewing config
-```
-
-Or install the service file manually:
-
-```bash
-sudo cp aegis.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now aegis
-```
-
-Check status:
-
-```bash
-sudo systemctl status aegis
-sudo journalctl -u aegis -f    # Follow logs
-```
-
-The service file includes security hardening and restart protection:
-
-```ini
-[Unit]
-StartLimitIntervalSec=300
-StartLimitBurst=5            # Max 5 restarts per 5 minutes (prevents crash loops)
-
-[Service]
-TimeoutStopSec=30            # Enforces graceful shutdown deadline
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=/root/.aegis /etc/aegis    # Narrowed to only Aegis data paths
-PrivateTmp=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-```
-
-### Capabilities Mode
-
-Run without full root by setting Linux capabilities:
-
-```bash
-sudo setcap 'cap_net_admin,cap_dac_read_search,cap_kill+ep' /usr/local/bin/aegis
-```
-
-Then run as a regular user:
-
-```bash
-aegis scan    # Works without sudo
-```
-
-**Required capabilities:**
-| Capability | Why |
-|-----------|-----|
-| `CAP_NET_ADMIN` | Read `/proc/net/*`, manage iptables |
-| `CAP_DAC_READ_SEARCH` | Read auth logs, `/proc/[pid]/*` |
-| `CAP_KILL` | Terminate malicious processes |
-
----
-
-## Enterprise Features
-
-Aegis supports opt-in enterprise features via Cargo feature flags. These add heavier dependencies and are compiled separately.
-
-### Build Variants
-
-| Package | Features | Binary Size |
-|---------|----------|-------------|
-| `aegis` | Core modules only | ~7.6 MB |
-| `aegis-full` | + Web dashboard | ~9 MB |
-| `aegis-enterprise` | + eBPF, TLS fingerprint, YARA, gRPC server | ~13 MB |
-
-### eBPF Monitoring
-
-Real-time kernel-level tracing (requires kernel 5.8+ with BTF). Falls back to 60s polling automatically.
-
-```bash
-cargo build --release --features ebpf
-```
-
-**Config:** `[ebpf]` — `probe_execve`, `probe_connect`, `probe_open`, `fallback_poll_secs`
-
-### TLS Fingerprinting
-
-JA3/JA4 TLS ClientHello fingerprinting to detect known malware C2 tools.
-
-```bash
-cargo build --release --features tls-fingerprint
-```
-
-**Config:** `[tls_fingerprint]` — `interface`, `known_bad_file`
-
-### YARA Scanning
-
-Rule-based malware detection with SHA-256 known-good caching.
-
-```bash
-cargo build --release --features yara
-```
-
-**Config:** `[yara]` — `rules_dir`, `scan_new_processes`, `max_file_size_mb`
-
-### Fleet Server
-
-gRPC-based central aggregation for multi-host monitoring.
-
-```bash
-cargo build --release --features server
-aegis server --bind 0.0.0.0:50051
-aegis watch --report-to server.example.com:50051
-```
-
-**Config:** `[server]` — `bind`, `tls_cert`, `tls_key`, `max_hosts`
-
----
-
-## Building from Source
-
-### Prerequisites
-
-- Rust 1.70+ (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
-- Linux (any distribution)
-
-### Build
-
-```bash
-git clone https://github.com/ChristosG/aegis.git
-cd aegis
-cargo build --release
-
-# Build with enterprise features
-cargo build --release --features "web-dashboard,ebpf,tls-fingerprint,yara,server"
-```
-
-The optimized binary is at `target/release/aegis` (~7.6 MB, stripped with LTO).
-
-### Run Tests
-
-```bash
-cargo test
-```
-
-123 unit tests cover:
-- Config parsing and serialization round-trips
-- Threat event builder and severity ordering
-- IP parsing, CIDR matching, whitelist logic
-- Hex IP/port parsing (proc/net/tcp format)
-- SHA-256 hashing
-- Auth log regex patterns
-- Web log parsing and attack detection (SQLi, path traversal, DDoS, scanners)
-- Event bus publish/subscribe
-- Scheduler duration parsing
-- State management (blocking, expiry, posture calculation)
-- Engine scan and daemon lifecycle
-- Report generation
-
-### Project Stats
-
-```
-Language:     Rust
-Source files: 66
-Lines of code: ~11,200
-Tests:        123
-Binary size:  ~7.6 MB (release, stripped)
-Dependencies: 48 direct crates
-unsafe blocks: 0
-```
+- `src/modules/*`: detection. Each implements `ScanModule` (`scan()`, optionally a native `watch()`).
+- `src/core/`: engine, reputation, state, scheduler.
+- `src/response/`: firewall backends (`nftset.rs`, `iptables.rs`, ...), `nginx_blocklist.rs`,
+  `cloudflare.rs`, `crawler.rs`.
+- `src/alerting/`, `src/web/`, `src/config/` (schema, validation, `config-upgrade` migrations).
+- Background: [docs/specs/2026-12-20-hyper-defense.md](docs/specs/2026-12-20-hyper-defense.md) (4.x) and
+  [docs/specs/2026-04-05-aegis-v2-design.md](docs/specs/2026-04-05-aegis-v2-design.md) (safety pin, zero tolerance).
 
 ---
 
 ## Contributing
 
-Contributions are welcome. Areas where help is needed:
+Issues and pull requests are welcome, particularly:
 
-- **Additional detection modules** &mdash; container escape detection, eBPF-based packet analysis
-- **Log format support** &mdash; Apache, Caddy, HAProxy log parsing
-- **Additional threat feeds** &mdash; AbuseIPDB API integration, custom feed formats
-- **Packaging** &mdash; .deb, .rpm, AUR, Nix packages
-- **Testing** &mdash; integration tests with mock environments
+- false-positive reports with the (anonymized) log lines that caused them;
+- log formats beyond nginx (Apache, Caddy, HAProxy);
+- packaging for other distributions.
 
-### Development
-
-```bash
-# Run in development mode
-cargo run -- scan --verbose
-
-# Run specific tests
-cargo test modules::auth
-
-# Check for warnings
-cargo clippy
-```
+Before a PR: `cargo fmt`, then `cargo clippy -- -D warnings` and `cargo test`, each with and without
+`--features web-dashboard`. Use documentation IP ranges (RFC 5737 / RFC 3849) in tests and fixtures.
 
 ---
 
 ## License
 
-MIT License. See [LICENSE](LICENSE) for details.
-
----
-
-<p align="center">
-  <em>Built from real-world incident response. Designed for the servers that can't afford downtime.</em>
-</p>
+MIT (as declared in `Cargo.toml`).

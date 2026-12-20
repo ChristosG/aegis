@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use aegis::cli::args::{Cli, Commands, WhitelistAction};
+use aegis::cli::args::{Cli, CloudflareAction, Commands, WhitelistAction};
 use aegis::cli::{output, report};
 use aegis::config::defaults::{load_or_default, resolve_path};
 use aegis::config::validate;
@@ -107,6 +107,7 @@ async fn main() -> Result<()> {
         Commands::Report { format, output } => cmd_report(config, &format, output.as_deref()).await,
         Commands::Check => cmd_check(config),
         Commands::Whitelist { action } => cmd_whitelist(config, action).await,
+        Commands::Cloudflare { action } => cmd_cloudflare(config, action).await,
         Commands::Fi { on, off } => cmd_fi(config, on, off).await,
         Commands::Update { check, force } => cmd_update(config, check, force).await,
         Commands::InitMail => cmd_init_mail(config),
@@ -477,6 +478,79 @@ async fn cmd_baseline(config: aegis::config::schema::AegisConfig) -> Result<()> 
     Ok(())
 }
 
+/// `aegis cloudflare check|sync`.
+async fn cmd_cloudflare(
+    config: aegis::config::schema::AegisConfig,
+    action: CloudflareAction,
+) -> Result<()> {
+    use aegis::response::cloudflare as cf;
+    let cfg = config.cloudflare.clone();
+    if cfg.accounts.iter().all(|a| !a.enabled) {
+        println!(
+            "No [[cloudflare.accounts]] configured. See the [cloudflare] section of aegis.toml."
+        );
+        return Ok(());
+    }
+    if !cfg.enabled {
+        println!("Note: [cloudflare] enabled = false, so the daemon does not sync yet.\n");
+    }
+    let transport = cf::HttpTransport::new()?;
+    match action {
+        CloudflareAction::Check => {
+            let mut all_ok = true;
+            for (account, lines) in cf::check(&cfg, &transport).await {
+                println!("Account '{account}':");
+                for (ok, text) in lines {
+                    all_ok &= ok;
+                    println!("  {} {text}", if ok { "OK  " } else { "FAIL" });
+                }
+            }
+            if !all_ok {
+                std::process::exit(1);
+            }
+        }
+        CloudflareAction::Sync { dry_run } => {
+            let data_dir = resolve_path(&config.general.data_dir);
+            let storage = aegis::storage::Storage::new(&data_dir);
+            let blocked = storage
+                .load_block_list()
+                .context("cannot read the block list (run with sudo)")?;
+            let never = cf::never_push_nets(&config);
+            let desired = cf::desired_items(&blocked, &never, cfg.max_items, Utc::now());
+            println!(
+                "{} active blocks, {} to push (whitelisted, safety-pinned and private IPs are never pushed; cap {}).",
+                blocked.len(),
+                desired.len(),
+                cfg.max_items
+            );
+            if dry_run {
+                return Ok(());
+            }
+            let mut sync = cf::EdgeSync::new(cfg, transport);
+            let mut failed = false;
+            for r in sync.pass(&desired, std::time::Instant::now()).await {
+                match &r.error {
+                    None => println!(
+                        "Account '{}': +{} -{} -> {} IPs at the edge",
+                        r.account, r.added, r.removed, r.total
+                    ),
+                    Some(e) => {
+                        failed = true;
+                        println!("Account '{}': FAILED: {e}", r.account)
+                    }
+                }
+                for z in &r.zones {
+                    println!("  {z}");
+                }
+            }
+            if failed {
+                std::process::exit(1);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Generate a security report.
 async fn cmd_report(
     config: aegis::config::schema::AegisConfig,
@@ -542,6 +616,7 @@ fn cmd_check(config: aegis::config::schema::AegisConfig) -> Result<()> {
             "  {} Configuration is valid. No issues found.\n",
             "OK".green().bold()
         );
+        print_nginx_audit(&config);
         return Ok(());
     }
 
@@ -579,7 +654,89 @@ fn cmd_check(config: aegis::config::schema::AegisConfig) -> Result<()> {
         );
     }
 
+    print_nginx_audit(&config);
     Ok(())
+}
+
+/// `aegis check` nginx section: the same audit the daemon runs. Printed
+/// only when `[nginx_audit]` is enabled and the nginx config exists;
+/// findings are warnings and do not change the exit status.
+fn print_nginx_audit(config: &aegis::config::schema::AegisConfig) {
+    use aegis::modules::nginx_audit;
+    use colored::Colorize;
+
+    let cfg = &config.nginx_audit;
+    let path = std::path::Path::new(&cfg.config_path);
+    if !cfg.enabled || !path.is_file() {
+        return;
+    }
+    let settings = nginx_audit::AuditSettings::from_config(config);
+    let report = nginx_audit::audit(path, &settings);
+
+    println!("  {} ({}):", "NGINX".bold(), path.display());
+    if report.issues.is_empty() {
+        let mut checks = Vec::new();
+        if report.real_ip_checked {
+            checks.push("restore the real IP");
+        }
+        if report.blocklist_checked {
+            checks.push("enforce the blocklist");
+        }
+        if report.logs_checked {
+            checks.push("log where Aegis reads");
+        }
+        let what = match checks.len() {
+            0 => String::new(),
+            1 => format!(", all {}", checks[0]),
+            n => format!(", all {} and {}", checks[..n - 1].join(", "), checks[n - 1]),
+        };
+        println!(
+            "    {} {} sites checked{}",
+            "OK:".green().bold(),
+            report.servers_checked,
+            what
+        );
+    } else {
+        for issue in &report.issues {
+            let who = if issue.server_names.is_empty() {
+                "(all sites)".to_string()
+            } else {
+                issue.server_names.join(", ")
+            };
+            println!(
+                "    {} [{}] {}",
+                "!".yellow(),
+                issue.kind.as_str(),
+                who.bold()
+            );
+            println!("        {}", issue.message);
+            println!("        {} {}", "fix:".cyan(), issue.fix);
+            println!(
+                "        {}",
+                format!("at {}:{}", issue.file.display(), issue.line).dimmed()
+            );
+        }
+        println!(
+            "    {} issue(s) in {} site(s) checked",
+            report.issues.len(),
+            report.servers_checked
+        );
+    }
+    const MAX_WARNINGS: usize = 5;
+    for w in report.warnings.iter().take(MAX_WARNINGS) {
+        println!("    {} {}", "note:".dimmed(), w.dimmed());
+    }
+    if report.warnings.len() > MAX_WARNINGS {
+        println!(
+            "    {}",
+            format!(
+                "note: {} more parse warning(s)",
+                report.warnings.len() - MAX_WARNINGS
+            )
+            .dimmed()
+        );
+    }
+    println!();
 }
 
 /// Manage the response whitelist.

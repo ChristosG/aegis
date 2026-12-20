@@ -32,6 +32,13 @@ pub struct AegisConfig {
     /// Optional AbuseIPDB reporting of blocked attackers (opt-in, default off).
     #[serde(default)]
     pub abuseipdb: AbuseIpdbConfig,
+    /// v4.1: push the block list to Cloudflare's edge (opt-in, default off).
+    #[serde(default)]
+    pub cloudflare: CloudflareConfig,
+    /// Periodic audit of the nginx config (`[nginx_audit]`): sites that
+    /// hide visitor IPs from Aegis, skip the blocklist or log elsewhere.
+    #[serde(default)]
+    pub nginx_audit: NginxAuditConfig,
     #[cfg(feature = "tls-fingerprint")]
     #[serde(default)]
     pub tls_fingerprint: TlsFingerprintConfig,
@@ -1251,6 +1258,8 @@ impl Default for ResponseConfig {
         // Matches the shipped aegis.toml (only reachable with [honeypot]
         // enabled; a decoy-port connection is a deliberate probe).
         overrides.insert("honeypot_connection".into(), "block".into());
+        // An nginx config finding has no source IP; it only ever alerts.
+        overrides.insert("nginx_config_issue".into(), "alert".into());
 
         Self {
             enabled: true,
@@ -1524,6 +1533,38 @@ impl Default for CertConfig {
             enabled: false,
             domains: Vec::new(),
             warn_days: 14,
+        }
+    }
+}
+
+/// `[nginx_audit]`: the daemon parses the nginx config (following every
+/// `include`) and alerts when a site is invisible to Aegis (no real-IP
+/// restore behind a proxy), does not enforce the Aegis blocklist, or logs
+/// somewhere / in a format the web module does not read.
+///
+/// Runs on its own `enabled` flag, not via `[general] modules`, so
+/// existing installs get it without editing the module list; it is a no-op
+/// on hosts without `config_path`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NginxAuditConfig {
+    pub enabled: bool,
+    /// Root nginx config file; relative includes resolve against its dir.
+    pub config_path: String,
+    /// Full re-audit period (seconds, minimum 60). Edits to any parsed file
+    /// are also noticed within ~60 s by an mtime check.
+    pub interval_secs: u64,
+    /// Re-send the alert while issues stay unresolved (0 = never).
+    pub remind_after_hours: u64,
+}
+
+impl Default for NginxAuditConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            config_path: "/etc/nginx/nginx.conf".into(),
+            interval_secs: 3600,
+            remind_after_hours: 24,
         }
     }
 }
@@ -2158,5 +2199,76 @@ log_level = "debug"
         assert!(config.abuseipdb.enabled);
         assert_eq!(config.abuseipdb.cooldown_minutes, 15);
         assert_eq!(config.abuseipdb.categories["port_scan"], vec![14, 15]);
+    }
+}
+
+/// `[cloudflare]`: mirror the active block list into a Cloudflare IP List
+/// and block it at the edge with one WAF custom rule per zone, so attackers
+/// are stopped before they reach the origin at all.
+///
+/// Several accounts are supported, each with its own API token file, so
+/// Aegis never depends on (or changes) tokens other tools use.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudflareConfig {
+    pub enabled: bool,
+    /// Name of the Aegis-owned IP List in each account (lowercase letters,
+    /// digits and `_`, at most 50). Items added to it by hand are removed.
+    pub list_name: String,
+    /// Most IPs pushed per account. The Free plan allows 10,000 list items
+    /// in total per account; permanent and newest blocks are kept first.
+    pub max_items: usize,
+    /// Seconds between sync checks. A check with no change makes no API call.
+    pub interval_secs: u64,
+    /// Create (and keep) the WAF custom rule `ip.src in $<list_name>` in
+    /// each zone. Turn off to manage the rule yourself.
+    pub manage_rules: bool,
+    /// Action of that rule: "block", "managed_challenge", "js_challenge"
+    /// or "challenge".
+    pub rule_action: String,
+    pub accounts: Vec<CloudflareAccountConfig>,
+}
+
+impl Default for CloudflareConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            list_name: "aegis_blocklist".into(),
+            max_items: 9000,
+            interval_secs: 60,
+            manage_rules: true,
+            rule_action: "block".into(),
+            accounts: Vec::new(),
+        }
+    }
+}
+
+/// One `[[cloudflare.accounts]]` entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudflareAccountConfig {
+    /// Free-form label used in logs (e.g. "main").
+    pub name: String,
+    pub enabled: bool,
+    /// The 32-hex-digit account ID (dashboard URL / zone overview).
+    pub account_id: String,
+    /// File holding only this account's API token (mode 600). Needs
+    /// "Account Filter Lists: Edit", and for `manage_rules` also
+    /// "Zone WAF: Edit" and "Zone: Read".
+    pub token_file: String,
+    /// Zone names that get the WAF rule, or `["*"]` for every zone of the
+    /// account the token can see.
+    pub zones: Vec<String>,
+}
+
+impl Default for CloudflareAccountConfig {
+    fn default() -> Self {
+        Self {
+            name: "main".into(),
+            enabled: true,
+            account_id: String::new(),
+            token_file: "/etc/aegis/cloudflare.token".into(),
+            zones: vec!["*".into()],
+        }
     }
 }

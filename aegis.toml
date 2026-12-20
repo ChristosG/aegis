@@ -296,6 +296,27 @@ scanner_agents = ["nikto", "sqlmap", "nmap", "masscan", "zgrab", "gobuster", "di
 # threshold = 10
 # match_type = "exact"
 
+# nginx config audit. The daemon parses the nginx config (following every
+# include and sites-enabled symlink) 30 s after start, every interval_secs,
+# and within ~60 s of an edit to any parsed file. It alerts (never blocks)
+# when a site that serves content:
+#   - lacks real_ip_header while other sites use it (behind Cloudflare or a
+#     tunnel, Aegis then sees every visitor as the proxy and cannot act);
+#   - does not check $aegis_blocked while [response.nginx_blocklist] is
+#     enabled (or the blocklist geo map is not included in http {});
+#   - logs to a file not in [web] access_log_paths, has access_log off, or
+#     uses a log_format the web module cannot parse.
+# Catch-all deny servers and redirect-only blocks are skipped. One event
+# lists every issue; it is sent when new issues appear, again every
+# remind_after_hours while unresolved (0 = never), and once when all are
+# fixed. `aegis check` prints the same report. No-op if config_path is
+# missing. Runs on its own `enabled` flag; it need not be in [general] modules.
+[nginx_audit]
+enabled = true
+config_path = "/etc/nginx/nginx.conf"
+interval_secs = 3600
+remind_after_hours = 24
+
 [threat_intel]
 enabled = true
 feed_dir = "~/.aegis/feeds"
@@ -503,6 +524,8 @@ tor_exit = "log"
 # v4: a hidden-process hit is a forensic lead, never a kill target.
 hidden_process = "alert"
 honeypot_connection = "block"
+# An nginx config finding has no source IP: it only alerts.
+nginx_config_issue = "alert"
 
 # v4 — application-layer blocklist for sites behind a CDN / reverse proxy.
 # With Cloudflare (or any proxy) + nginx `real_ip_header`, nginx logs the real
@@ -581,7 +604,7 @@ min_severity = "high"
 # Every inbound event adds weight x count points to its source IP; scores
 # halve every half_life_minutes. At block_threshold a `reputation_block` goes
 # through the normal response path (whitelist, trusted IPs, safety pin,
-# strikes -> 1h/24h/7d/permanent, AbuseIPDB). Persisted in
+# strikes: 24h blocks, the 3rd within 30 days is permanent, AbuseIPDB). Persisted in
 # <data_dir>/reputation.json. Top scores are on the /defense dashboard.
 [reputation]
 enabled = true
@@ -652,6 +675,53 @@ honeypot_connection = [14, 15]
 threat_intel_match = [15]
 reputation_block = [15]
 unknown = [15]
+
+# ============================================================================
+# Cloudflare edge blocking (v4.1, opt-in)
+# ============================================================================
+# For sites behind Cloudflare (proxy or Tunnel). Aegis keeps one IP List per
+# Cloudflare account equal to its active block list, and one WAF custom rule
+# per zone (`ip.src in $aegis_blocklist`), so blocked attackers are stopped at
+# Cloudflare's edge before they reach this host. Kernel and nginx blocking
+# keep working as before; this is an extra, outer layer.
+#
+# Never pushed: [response] whitelist, inbound_never_block (Cloudflare's own
+# edge ranges), loopback/link-local and private addresses, expired blocks.
+# Only changes are sent; an idle check makes no API call.
+#
+# Give Aegis its OWN API token per account, so it never depends on or alters
+# the tokens other tools use (DNS updaters, tunnels, certbot):
+#   My Profile > API Tokens > Create Token > Custom token
+#     Account | Account Filter Lists | Edit
+#     Zone    | Zone WAF             | Edit      (only if manage_rules = true)
+#     Zone    | Zone                 | Read      (only if manage_rules = true)
+#   Account Resources: the account below. Zone Resources: all zones of it
+#   (or the ones listed in `zones`).
+#   sudo install -m 600 /dev/null /etc/aegis/cloudflare.token
+#   sudoedit /etc/aegis/cloudflare.token        # paste the token, nothing else
+#   sudo aegis cloudflare check                 # read-only; changes nothing
+#
+# Free plan limits: 1 custom list and 10,000 list items per account, 5 custom
+# rules per zone. If the account already has a custom list, set list_name to
+# it or delete it. To pause edge blocking, disable the rule in the dashboard
+# (Aegis leaves a paused rule paused) or set enabled = false here.
+#
+# Accounts: add one block per Cloudflare account at the END of this file
+# (after every other section); each has its own token file and fails
+# independently of the others:
+#   [[cloudflare.accounts]]
+#   name = "main"
+#   account_id = "0123456789abcdef0123456789abcdef"   # 32 hex digits
+#   token_file = "/etc/aegis/cloudflare.token"
+#   zones = ["*"]            # or ["example.com", "example.org"]
+[cloudflare]
+enabled = false
+list_name = "aegis_blocklist"
+max_items = 9000
+interval_secs = 60
+manage_rules = true
+# "block", or "managed_challenge" to let humans through a challenge.
+rule_action = "block"
 
 [anomaly]
 enabled = false

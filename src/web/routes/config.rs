@@ -41,6 +41,7 @@ const ALLOWED_SECTIONS: &[&str] = &[
     "enrichment",
     "audit",
     "forensic",
+    "nginx_audit",
     "tls_fingerprint",
     "yara",
     "server",

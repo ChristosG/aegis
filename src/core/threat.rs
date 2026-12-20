@@ -104,6 +104,11 @@ pub enum ThreatType {
     /// v4 WP-C: one failed SSH authentication for a valid user from a public
     /// IP. Low severity, log only; feeds reputation (`ssh_failed_auth`).
     SshFailedAuth,
+    /// nginx config audit: a site Aegis cannot see (no real-IP restore),
+    /// that does not enforce the blocklist, or whose access log Aegis does
+    /// not read/parse. One event summarizes all issues; never has a source
+    /// IP and never blocks (default action "alert").
+    NginxConfigIssue,
 }
 
 impl fmt::Display for ThreatType {
@@ -153,6 +158,7 @@ impl fmt::Display for ThreatType {
             ThreatType::ReputationBlock => write!(f, "Reputation Block"),
             ThreatType::SshInvalidUser => write!(f, "SSH Invalid User"),
             ThreatType::SshFailedAuth => write!(f, "SSH Failed Auth"),
+            ThreatType::NginxConfigIssue => write!(f, "nginx Config Issue"),
         }
     }
 }
@@ -205,6 +211,7 @@ impl ThreatType {
             ThreatType::ReputationBlock => ThreatSeverity::High,
             ThreatType::SshInvalidUser => ThreatSeverity::Low,
             ThreatType::SshFailedAuth => ThreatSeverity::Low,
+            ThreatType::NginxConfigIssue => ThreatSeverity::Medium,
         }
     }
 
@@ -255,6 +262,7 @@ impl ThreatType {
             "reputation_block" => Some(ThreatType::ReputationBlock),
             "ssh_invalid_user" => Some(ThreatType::SshInvalidUser),
             "ssh_failed_auth" => Some(ThreatType::SshFailedAuth),
+            "nginx_config_issue" => Some(ThreatType::NginxConfigIssue),
             _ => None,
         }
     }
@@ -439,6 +447,12 @@ mod tests {
                 "ssh_failed_auth",
                 "SSH Failed Auth",
                 ThreatSeverity::Low,
+            ),
+            (
+                ThreatType::NginxConfigIssue,
+                "nginx_config_issue",
+                "nginx Config Issue",
+                ThreatSeverity::Medium,
             ),
         ] {
             assert_eq!(serde_json::to_value(&tt).unwrap(), key);
