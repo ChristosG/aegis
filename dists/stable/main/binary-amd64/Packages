@@ -1,8 +1,8 @@
 Package: aegis
-Version: 3.0.1-1
+Version: 4.0.0-1
 Architecture: amd64
 Maintainer: ChristosG
-Installed-Size: 9912
+Installed-Size: 13770
 Depends: iptables | nftables, systemd
 Recommends: fail2ban
 Conflicts: aegis-full
@@ -10,21 +10,21 @@ Replaces: aegis-full
 Provides: aegis
 Priority: optional
 Section: admin
-Filename: pool/main/a/aegis/aegis_3.0.1-1_amd64.deb
-Size: 3466384
-SHA256: a2f2db274b28726517064c278ffa17d293e3cf9dcaff98f684533250931382d4
-SHA1: 002661e94a55fc2a2e7d5b12b68a7829130d8933
-MD5sum: 299b0c88a6eb42cd99db87a5c52abf2f
+Filename: pool/main/a/aegis/aegis_4.0.0-1_amd64.deb
+Size: 4375292
+SHA256: 0dd5e97d208552c569abbb5cd9e2e69d8da8d8e8704d14a22d09dc95ccebfa7f
+SHA1: f232622aeb4160b15e31f4b4d6dd756a75e2dafb
+MD5sum: d9b7035c242540e350e895e8df37e9d9
 Description: Linux Security Monitoring & Response Tool
  Aegis monitors your Linux server for network attacks, malware, brute-force
  attempts, file tampering, web exploits, and known-malicious IPs, then
  automatically blocks them. Single static binary.
 
 Package: aegis-full
-Version: 3.0.1-1
+Version: 4.0.0-1
 Architecture: amd64
 Maintainer: ChristosG
-Installed-Size: 12102
+Installed-Size: 16186
 Depends: iptables | nftables, systemd
 Recommends: fail2ban
 Conflicts: aegis
@@ -32,11 +32,11 @@ Replaces: aegis
 Provides: aegis
 Priority: optional
 Section: admin
-Filename: pool/main/a/aegis-full/aegis-full_3.0.1-1_amd64.deb
-Size: 4011596
-SHA256: 462c574412e9f0b38bc06b636867e762731211555b619fa30ce5c29edcbd9f05
-SHA1: 04fd13edbd086cc9df4c95fcf578f0b586dd20bf
-MD5sum: 6d66b0d8f0eb42b12f9e13c602c7f5dd
+Filename: pool/main/a/aegis-full/aegis-full_4.0.0-1_amd64.deb
+Size: 4974804
+SHA256: b82aa005f0bf51d71f3bdda210c5b6c4a581b5d76a9f93e6f63143f9e18fa49c
+SHA1: cb8c02322bc420944111a516f1f2ce94f890f7fa
+MD5sum: 82529e46c977f0c94b6f68b944cafa86
 Description: Linux Security Monitoring & Response Tool
  Aegis with web dashboard. Monitors your Linux server for network attacks,
  malware, brute-force attempts, file tampering, web exploits, and

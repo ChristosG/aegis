@@ -4,44 +4,44 @@ Hash: SHA512
 Origin: Aegis
 Label: Aegis
 Codename: stable
-Date: Thu, 04 Jun 2026 10:38:40 UTC
+Date: Sun, 20 Dec 2026 05:42:20 UTC
 Architectures: amd64 arm64
 Components: main
 Description: Aegis Linux Security Monitoring
 MD5Sum:
- 0543d5d0bb77e856c7d7508447436507 1458 main/binary-amd64/Packages
- cbca3d91d80c2bcee37423bab5ca7b63 678 main/binary-amd64/Packages.gz
+ 8d5c6776d7ac6e70c533004629d1b115 1459 main/binary-amd64/Packages
+ e8b0503a093ae515387a905e6e9a759b 682 main/binary-amd64/Packages.gz
  b5286484d798333c0b73d5d804793242 108 main/binary-amd64/Release
- 24f1659e738a9119dd7e6337df9c0525 1458 main/binary-arm64/Packages
- e1a61a526095ff1b5178074a688342b0 679 main/binary-arm64/Packages.gz
+ 6817f5c4b1907e478ca27c9242305b08 1459 main/binary-arm64/Packages
+ 76ca0a7e66f754f34c899dc32a59acff 683 main/binary-arm64/Packages.gz
  5b293232f7cff94481a676ab015f94c8 108 main/binary-arm64/Release
 SHA1:
- f77b2bd292daecac5c1a1429b143740b1e3e8c11 1458 main/binary-amd64/Packages
- 2067aefb890466e5c3f42a551f455d42328e9156 678 main/binary-amd64/Packages.gz
+ 8b4aac2f95a8681b5cc06ea36af8a354bbb8f02b 1459 main/binary-amd64/Packages
+ cd71bab2bc5a664a630e934b60bca5a0e545ec95 682 main/binary-amd64/Packages.gz
  fcd572c70f7646d6a7608ea19254b4d8536e07c3 108 main/binary-amd64/Release
- b92ab14c7ae2665d1bb6b54a26dfc47ec01d6790 1458 main/binary-arm64/Packages
- fa32399a6bfc8fccd4237f6f9817b1c5f75148e0 679 main/binary-arm64/Packages.gz
+ 9ed147a4ce477a4b4346aecbf51a1234849e090f 1459 main/binary-arm64/Packages
+ 7986ac5916737de279c10f59814e6f8b1f98f20b 683 main/binary-arm64/Packages.gz
  dd399189261790b2ae3ff06fb671ee7374454085 108 main/binary-arm64/Release
 SHA256:
- 7b7b60424fc4f307e03a1dea3b87c449613050a1e95a7c61c2b8f46129e585a6 1458 main/binary-amd64/Packages
- 4215422de2f66cf6e55a323a7ae0b400e8e739d11f3c3002f93a385b26a50a74 678 main/binary-amd64/Packages.gz
+ 35d5635190aefd6ce5cb80abf3c195b64b95055187e62d2f83dca53499798a9b 1459 main/binary-amd64/Packages
+ 3940497b8ad2ca5aff9ab6b692e47982d3c289f3d930007566dd5075fa2ad840 682 main/binary-amd64/Packages.gz
  4976b97e66d114b004c8a7a3c5e53eed2d4a81986d6def337177fc287466bd9e 108 main/binary-amd64/Release
- 1f3615cfc2a8bb601dde0f9ae27d65d4028ec3265bfd97ba1b4dadcd5a6e23c3 1458 main/binary-arm64/Packages
- d7a8c781fb55ced2d0afc3914865ce1fef97b7dea9b08d1ad593a9dd22cdaa22 679 main/binary-arm64/Packages.gz
+ 325e585ad45ec043e8ff5ac9140a1572f323fc9eaa88cd0d9334a2d4e5ee5f21 1459 main/binary-arm64/Packages
+ 26cb1f620f24b94f5b7eeb18f857a82e7549ddc1f91937ec32db4e717bcfa772 683 main/binary-arm64/Packages.gz
  58fc6a41380227433cd0d3d614eedb7867a07763c528255713c9d6aaa688e644 108 main/binary-arm64/Release
 -----BEGIN PGP SIGNATURE-----
 
-iQIzBAEBCgAdFiEEHse5iA326PzJfVccDUOcOHsezP8FAmohVbAACgkQDUOcOHse
-zP8sLQ/+Pm7CE47l4rW+isD1MxpxJgQKKNKXzEk/cdAZm9LA0ZJYzJcJPWqRs0lC
-+MTmn/tnS4zfhuwxRds5C52xUOnxDPGxK+IpG7t9+1Ddr63Ey/zsWmrzc10WnHkB
-RNBAA0qL7y8cWBM9x2GbnvbYyb2NpntYJ8udTVbuHNMNJs56gFCOAQ9CLIEd7zv3
-nHtNLbpOCR7VSgbzY5jAS6+ILcnZZqMvdFMQ/2O0jBXM6qOMrU2IPYSbllF9o83a
-D3DO/0qykqg/Q4N3diWwMaVWjSqjDGakIeeL7G0+wKHfWE/tWprBAcGrWvOh4oGt
-xJcq7LZMFMv/ABBo8jbkoP2YTPWTPHJBrAN7nEqsLnDD8sHxVIT+0vCw4T0g8L6x
-0tcd+JbWtwqr7QY9hojGqjIUzCFYoibGQQrZiJqecAYCf00jXIdSFrP8cF//34ZC
-OlhimvjRPgIVYAWzjCqHhwc8g+f48t9ieMtI9JGgb86GrOPEo1RiX6w6spCphTzb
-z3EDAKVC0DlzHi5PdOJawHqEWQ5T1u75l3SoTU0gELAaowpNRPuXEcyuQqMY4gmJ
-h4D8rE1nxmxhoK6lZzoCfiEMbkBVNvg8cxjY3WOCtUruE4uAbggrC8eFcgED+MQd
-6ybv3v0q9YdGKwGXrdAmFllfTR5w2p6ZzHBjLCFr2RxlU2b1hzA=
-=UPnE
+iQIzBAEBCgAdFiEEHse5iA326PzJfVccDUOcOHsezP8FAmsnarwACgkQDUOcOHse
+zP+82w/+OLHP7khnztrsSPWzg5S4VFmrI9TL/mwZSsqU4n3jRk4oBqRQF1vvqofP
+CUaOtJ3QZSLbUljBiomxPkOm8SI5HocRmJug8Xn/Bdf5Ysku5koARRcsb9cQvu3g
+DruIPo8OFFC8KuXPgUtpJ7Henu45kqbSe/7MG2/q5JABSLJzkAaDn5Io9+DgGLtU
+u27ZyqaZWcejiYEHiCTCC3SpjjJTyA8AdaHPr74PaELZrnqFcMGalokyu+Dmb9ge
+bvZisU/pD6rY8y5lv5J6mrCNltlrEVvB1YjbOVlWTyk643DiBIWhCv8PObS2Qt+A
+8XATFZFz07dUovyrotORXyIG9rYx+muRV+Gsv0X6i4Y6+/2ijWwATi+B4IriGJhf
+dSNQN3fm0ezhObnxxMrwGPK5Cl0a/omOGIpGAVYQ4jrgJ3q+imuF6oHi3T8cia2U
+GQgLxYh2NNjyZ7xcBejOuMnOCC0Hj55+ASRyXfIYEVrsxubCy7UXZH8asp8fS6zd
+XElp7ICAYFKgHp6fUk4O70VOyowQWSVKoE7FKVWafK3zDy7j3PBX7MT/9+cIlobK
+Q0hanBlnTc3XRw2iQnDjTaJMUBolcBlARqoGbKtqQUW1hFztVEI+m1yNEavo9jmG
+fEofr8eKT5H+Y+aE1KQKFegOfCK944JK1TGOFX0eW54GTPo875k=
+=fO7I
 -----END PGP SIGNATURE-----
