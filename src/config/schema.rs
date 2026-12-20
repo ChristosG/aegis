@@ -1108,6 +1108,11 @@ pub struct ResponseConfig {
     /// is unavailable. Default true.
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
+    /// v4.2: also pop a desktop notification for every automatic block.
+    /// Off by default: a public server blocks ~100 IPs a day, all already
+    /// handled. Kills and health problems always notify.
+    #[serde(default)]
+    pub desktop_notify_blocks: bool,
     /// v4 (WP-A): CIDRs never auto-blocked for INBOUND threat types. The
     /// default is Cloudflare's published edge ranges, because sites proxied
     /// through Cloudflare see every visitor as a Cloudflare IP. Userspace
@@ -1260,6 +1265,8 @@ impl Default for ResponseConfig {
         overrides.insert("honeypot_connection".into(), "block".into());
         // An nginx config finding has no source IP; it only ever alerts.
         overrides.insert("nginx_config_issue".into(), "alert".into());
+        // A failing integration (expired Cloudflare token, ...) only alerts.
+        overrides.insert("integration_failure".into(), "alert".into());
 
         Self {
             enabled: true,
@@ -1285,6 +1292,7 @@ impl Default for ResponseConfig {
             auto_reconcile_firewall: default_auto_reconcile_firewall(),
             reconcile_interval_minutes: default_reconcile_interval_minutes(),
             desktop_notifications: true,
+            desktop_notify_blocks: false,
             inbound_never_block: default_inbound_never_block(),
             nginx_blocklist: NginxBlocklistConfig::default(),
             verified_crawler_domains: default_verified_crawler_domains(),

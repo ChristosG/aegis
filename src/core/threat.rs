@@ -109,6 +109,10 @@ pub enum ThreatType {
     /// not read/parse. One event summarizes all issues; never has a source
     /// IP and never blocks (default action "alert").
     NginxConfigIssue,
+    /// v4.2: an outside integration Aegis depends on stopped working (e.g.
+    /// the Cloudflare token expired, was revoked or lost a permission).
+    /// No source IP; never blocks (default action "alert").
+    IntegrationFailure,
 }
 
 impl fmt::Display for ThreatType {
@@ -159,6 +163,7 @@ impl fmt::Display for ThreatType {
             ThreatType::SshInvalidUser => write!(f, "SSH Invalid User"),
             ThreatType::SshFailedAuth => write!(f, "SSH Failed Auth"),
             ThreatType::NginxConfigIssue => write!(f, "nginx Config Issue"),
+            ThreatType::IntegrationFailure => write!(f, "Integration Failure"),
         }
     }
 }
@@ -212,6 +217,7 @@ impl ThreatType {
             ThreatType::SshInvalidUser => ThreatSeverity::Low,
             ThreatType::SshFailedAuth => ThreatSeverity::Low,
             ThreatType::NginxConfigIssue => ThreatSeverity::Medium,
+            ThreatType::IntegrationFailure => ThreatSeverity::High,
         }
     }
 
@@ -263,6 +269,7 @@ impl ThreatType {
             "ssh_invalid_user" => Some(ThreatType::SshInvalidUser),
             "ssh_failed_auth" => Some(ThreatType::SshFailedAuth),
             "nginx_config_issue" => Some(ThreatType::NginxConfigIssue),
+            "integration_failure" => Some(ThreatType::IntegrationFailure),
             _ => None,
         }
     }
@@ -453,6 +460,12 @@ mod tests {
                 "nginx_config_issue",
                 "nginx Config Issue",
                 ThreatSeverity::Medium,
+            ),
+            (
+                ThreatType::IntegrationFailure,
+                "integration_failure",
+                "Integration Failure",
+                ThreatSeverity::High,
             ),
         ] {
             assert_eq!(serde_json::to_value(&tt).unwrap(), key);

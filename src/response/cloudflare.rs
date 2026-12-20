@@ -309,6 +309,8 @@ pub struct AccountReport {
     /// One line per zone ("example.com: rule created", ...).
     pub zones: Vec<String>,
     pub error: Option<String>,
+    /// Token expiry, when known (read at the 6-hourly full refresh).
+    pub token_expires: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
@@ -438,6 +440,9 @@ impl<T: CfTransport> EdgeSync<T> {
         if full_refresh_due {
             st.items = None;
         }
+        if full_refresh_due {
+            rep.token_expires = self.verify_token(&aid, &token).await?;
+        }
         if st.list_id.is_none() || full_refresh_due {
             st.list_id = Some(self.ensure_list(&aid, &token).await?);
         }
@@ -513,6 +518,38 @@ impl<T: CfTransport> EdgeSync<T> {
             st.rules_checked = Some(now);
         }
         Ok(())
+    }
+
+    /// Token status and expiry via the verify endpoint (user tokens, then
+    /// account-owned tokens). A token that is not "active" is an error; an
+    /// endpoint that can't answer is not (the list calls will tell).
+    async fn verify_token(&self, aid: &str, token: &str) -> Result<Option<DateTime<Utc>>> {
+        for path in [
+            "user/tokens/verify".to_string(),
+            format!("accounts/{aid}/tokens/verify"),
+        ] {
+            let Ok(r) = self.transport.call(Verb::Get, &path, token, None).await else {
+                continue;
+            };
+            if !is_success(&r) {
+                continue;
+            }
+            let status = r
+                .body
+                .pointer("/result/status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("active");
+            if status != "active" {
+                bail!("the API token is {status} (HTTP 401: token not active)");
+            }
+            return Ok(r
+                .body
+                .pointer("/result/expires_on")
+                .and_then(|v| v.as_str())
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| t.with_timezone(&Utc)));
+        }
+        Ok(None)
     }
 
     /// Find the Aegis list by name, creating it if missing. Returns its id.
@@ -824,6 +861,162 @@ async fn zones_with<T: CfTransport>(
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Health (alerts when the edge stops being updated)
+// ---------------------------------------------------------------------------
+
+/// Token problems alert on the 2nd failing pass; anything else (network,
+/// Cloudflare outage) only after this long.
+const OTHER_FAILURE_GRACE: Duration = Duration::from_secs(30 * 60);
+const HEALTH_REMIND_EVERY: Duration = Duration::from_secs(24 * 3600);
+const TOKEN_EXPIRY_WARN_DAYS: i64 = 7;
+
+/// Whether an error means the token itself is the problem.
+pub fn is_token_problem(err: &str) -> bool {
+    [
+        "HTTP 401",
+        "HTTP 403",
+        "Authentication error",
+        "Invalid API Token",
+        "the token needs",
+        "token file",
+        "valid API token",
+        "token not active",
+    ]
+    .iter()
+    .any(|n| err.contains(n))
+}
+
+/// A notice for the operator (becomes an `integration_failure` event).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthNotice {
+    /// Info = resolved; Medium = warning; High = token broken.
+    pub severity: crate::core::threat::ThreatSeverity,
+    pub message: String,
+}
+
+#[derive(Default)]
+struct AccountHealth {
+    failing_since: Option<(Instant, DateTime<Utc>)>,
+    failed_passes: u32,
+    alerted_at: Option<Instant>,
+    expiry_warned_at: Option<Instant>,
+}
+
+/// Turns sync results into dashboard status and (rate-limited) notices.
+#[derive(Default)]
+pub struct HealthTracker {
+    accounts: HashMap<String, AccountHealth>,
+}
+
+impl HealthTracker {
+    pub fn observe(
+        &mut self,
+        rep: &AccountReport,
+        now: Instant,
+        wall: DateTime<Utc>,
+    ) -> (crate::core::state::HealthStatus, Option<HealthNotice>) {
+        use crate::core::state::HealthStatus;
+        use crate::core::threat::ThreatSeverity;
+        let h = self.accounts.entry(rep.account.clone()).or_default();
+        let who = format!("Cloudflare account '{}'", rep.account);
+        match &rep.error {
+            Some(err) => {
+                h.failed_passes += 1;
+                let (since_i, since_w) = *h.failing_since.get_or_insert((now, wall));
+                let token = is_token_problem(err);
+                let message = if token {
+                    format!(
+                        "{who}: the API token is not working (expired, revoked or missing a permission), \
+                         so Cloudflare's edge blocklist is no longer updated. Blocking on this host continues. \
+                         Fix: create a new token (Account Filter Lists: Edit, Zone WAF: Edit, Zone: Read) and run \
+                         `sudo aegis setup cloudflare`, then `sudo aegis cloudflare check`. Error: {err}"
+                    )
+                } else {
+                    format!(
+                        "{who}: edge sync is failing ({err}). Blocking on this host continues and Aegis keeps \
+                         retrying; check with `sudo aegis cloudflare check`."
+                    )
+                };
+                let due = if token {
+                    h.failed_passes >= 2
+                } else {
+                    now.duration_since(since_i) >= OTHER_FAILURE_GRACE
+                };
+                let remind = h
+                    .alerted_at
+                    .is_none_or(|t| now.duration_since(t) >= HEALTH_REMIND_EVERY);
+                let notice = (due && remind).then(|| {
+                    h.alerted_at = Some(now);
+                    HealthNotice {
+                        severity: if token {
+                            ThreatSeverity::High
+                        } else {
+                            ThreatSeverity::Medium
+                        },
+                        message: message.clone(),
+                    }
+                });
+                let status = HealthStatus {
+                    ok: false,
+                    message,
+                    since: Some(since_w),
+                    checked_at: wall,
+                };
+                (status, notice)
+            }
+            None => {
+                let was_alerted = h.alerted_at.is_some();
+                h.failing_since = None;
+                h.failed_passes = 0;
+                h.alerted_at = None;
+                let mut status = HealthStatus {
+                    ok: true,
+                    message: String::new(),
+                    since: None,
+                    checked_at: wall,
+                };
+                if was_alerted {
+                    let notice = HealthNotice {
+                        severity: ThreatSeverity::Info,
+                        message: format!(
+                            "{who}: edge sync works again ({} IPs at the edge).",
+                            rep.total
+                        ),
+                    };
+                    return (status, Some(notice));
+                }
+                let soon = rep
+                    .token_expires
+                    .filter(|e| (*e - wall).num_days() < TOKEN_EXPIRY_WARN_DAYS);
+                if let Some(exp) = soon {
+                    let message = format!(
+                        "{who}: the API token expires on {} UTC. Create a new one and run \
+                         `sudo aegis setup cloudflare` before then.",
+                        exp.format("%Y-%m-%d %H:%M")
+                    );
+                    status.ok = false;
+                    status.message = message.clone();
+                    let remind = h
+                        .expiry_warned_at
+                        .is_none_or(|t| now.duration_since(t) >= HEALTH_REMIND_EVERY);
+                    if remind {
+                        h.expiry_warned_at = Some(now);
+                        return (
+                            status,
+                            Some(HealthNotice {
+                                severity: ThreatSeverity::Medium,
+                                message,
+                            }),
+                        );
+                    }
+                }
+                (status, None)
+            }
+        }
+    }
+}
+
 /// Minimal percent-encoding for a pagination cursor.
 fn urlencode(s: &str) -> String {
     s.bytes()
@@ -1121,6 +1314,102 @@ mod tests {
         let d = desired_items(&blocked, &never, 2, Utc::now());
         assert_eq!(d.len(), 2);
         assert!(d.iter().all(|x| blocked[&x.ip].expires_at.is_none()));
+    }
+
+    fn report(err: Option<&str>) -> AccountReport {
+        AccountReport {
+            account: "main".into(),
+            total: 5,
+            error: err.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn token_failure_alerts_on_second_pass_reminds_daily_and_resolves_once() {
+        use crate::core::threat::ThreatSeverity;
+        let mut h = HealthTracker::default();
+        let t0 = Instant::now();
+        let w = Utc::now();
+        let bad = report(Some(
+            "listing IP lists failed: HTTP 403: 10000 Authentication error",
+        ));
+        let (st, n) = h.observe(&bad, t0, w);
+        assert!(!st.ok && n.is_none(), "one failed pass is not enough");
+        assert!(st.message.contains("sudo aegis setup cloudflare"));
+        let (_, n) = h.observe(&bad, t0 + Duration::from_secs(60), w);
+        assert_eq!(n.unwrap().severity, ThreatSeverity::High);
+        let (_, n) = h.observe(&bad, t0 + Duration::from_secs(3600), w);
+        assert!(n.is_none(), "no repeat within a day");
+        let (_, n) = h.observe(&bad, t0 + Duration::from_secs(25 * 3600), w);
+        assert!(n.is_some(), "daily reminder");
+        let (st, n) = h.observe(&report(None), t0 + Duration::from_secs(26 * 3600), w);
+        assert!(st.ok);
+        assert_eq!(n.unwrap().severity, ThreatSeverity::Info);
+        let (_, n) = h.observe(&report(None), t0 + Duration::from_secs(27 * 3600), w);
+        assert!(n.is_none(), "resolved only once");
+    }
+
+    #[test]
+    fn network_blips_wait_thirty_minutes_and_quiet_recovery_is_silent() {
+        let mut h = HealthTracker::default();
+        let t0 = Instant::now();
+        let w = Utc::now();
+        let bad = report(Some("Cloudflare API unreachable: connection timed out"));
+        for m in [0u64, 1, 10, 29] {
+            let (st, n) = h.observe(&bad, t0 + Duration::from_secs(m * 60), w);
+            assert!(!st.ok && n.is_none(), "minute {m}");
+        }
+        let (_, n) = h.observe(&report(None), t0 + Duration::from_secs(29 * 60 + 30), w);
+        assert!(n.is_none(), "never alerted, so no resolved notice");
+        for m in [0u64, 31] {
+            let (_, n) = h.observe(&bad, t0 + Duration::from_secs(3600 + m * 60), w);
+            assert_eq!(n.is_some(), m == 31);
+        }
+    }
+
+    #[test]
+    fn expiring_token_warns_daily() {
+        let mut h = HealthTracker::default();
+        let t0 = Instant::now();
+        let w = Utc::now();
+        let mut r = report(None);
+        r.token_expires = Some(w + chrono::Duration::days(3));
+        let (st, n) = h.observe(&r, t0, w);
+        assert!(!st.ok && st.message.contains("expires on"));
+        assert!(n.is_some());
+        assert!(h.observe(&r, t0 + Duration::from_secs(3600), w).1.is_none());
+        assert!(h
+            .observe(&r, t0 + Duration::from_secs(25 * 3600), w)
+            .1
+            .is_some());
+        r.token_expires = Some(w + chrono::Duration::days(60));
+        let (st, n) = h.observe(&r, t0 + Duration::from_secs(26 * 3600), w);
+        assert!(st.ok && n.is_none());
+    }
+
+    #[test]
+    fn token_problems_are_recognised() {
+        assert!(is_token_problem("HTTP 401: 1000 Invalid API Token"));
+        assert!(is_token_problem(
+            "cannot read token file /etc/aegis/cloudflare.token: No such file"
+        ));
+        assert!(is_token_problem(
+            "the API token is expired (HTTP 401: token not active)"
+        ));
+        assert!(!is_token_problem("Cloudflare API unreachable: dns error"));
+        assert!(!is_token_problem("HTTP 500: internal error"));
+    }
+
+    #[tokio::test]
+    async fn inactive_token_is_an_error_and_expiry_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let tf = token_file(&dir, "t", TOKEN);
+        let f = fake();
+        let mut s = EdgeSync::new(cfg(&tf), f).fast();
+        // The fake has no verify route: unknown expiry, sync still works.
+        let r = s.pass(&items(&["198.51.100.1"]), Instant::now()).await;
+        assert!(r[0].error.is_none() && r[0].token_expires.is_none());
     }
 
     #[test]

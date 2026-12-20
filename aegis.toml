@@ -429,13 +429,13 @@ whitelist = [
 # --------------------------------------------------------------------------
 # v2.6.2 — desktop notifications on kill/block
 # --------------------------------------------------------------------------
-# Emit a desktop notification (libnotify / notify-send) whenever Aegis takes
-# a destructive auto-response (kill or block). The notification body lists
-# the threat type, target (pid+name or ip), action taken, and the threat ID
-# for journalctl correlation. Best-effort: failure to deliver (e.g. headless
-# server with no notify-send) never crashes the response engine. Disable on
-# headless / unattended deployments.
+# Desktop notifications (notify-send) to every logged-in desktop session:
+# process kills, and health problems that need you (a failing integration such
+# as an expired Cloudflare token, an nginx site Aegis cannot protect) plus their
+# "resolved" notice. Best-effort; harmless on headless servers.
 # desktop_notifications = true
+# Also notify on every automatic block (off: ~100 a day on a public server).
+# desktop_notify_blocks = false
 
 # --------------------------------------------------------------------------
 # v4 — direction-aware safety pin
@@ -526,6 +526,8 @@ hidden_process = "alert"
 honeypot_connection = "block"
 # An nginx config finding has no source IP: it only alerts.
 nginx_config_issue = "alert"
+# A failing integration (e.g. an expired Cloudflare token) has no source IP: it only alerts.
+integration_failure = "alert"
 
 # v4 — application-layer blocklist for sites behind a CDN / reverse proxy.
 # With Cloudflare (or any proxy) + nginx `real_ip_header`, nginx logs the real

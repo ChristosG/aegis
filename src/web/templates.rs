@@ -46,6 +46,7 @@ fn page_wrapper(title: &str, content: &str, token: &str, current_page: &str) -> 
         </header>
         <div class="main-content">
             {init_banner}
+            <div id="health-banner" role="alert" style="display:none;background:#da3633;color:#fff;padding:10px 16px;font-size:13px;border-radius:6px;margin-bottom:16px"></div>
             {content}
         </div>
     </main>

@@ -397,11 +397,21 @@ async fn cmd_block(
         Some(Utc::now() + chrono::Duration::from_std(duration)?)
     };
 
+    let reason = format!("Manual block via CLI (duration: {})", duration_str);
+    let op = aegis::core::control::ControlOp::Block {
+        ip,
+        expires_at,
+        reason: reason.clone(),
+    };
+    if let Some(ack) = via_daemon(&config, op).await? {
+        report_ack(&ack)?;
+        return Ok(());
+    }
     let engine = Engine::new(config);
     engine
         .cli_block_ip(BlockEntry {
             ip,
-            reason: format!("Manual block via CLI (duration: {})", duration_str),
+            reason,
             blocked_at: Utc::now(),
             expires_at,
             auto: false,
@@ -419,12 +429,64 @@ async fn cmd_block(
     Ok(())
 }
 
+/// v4.2: with the daemon running, hand a block/unblock to it, so the kernel
+/// set, the nginx blocklist and the Cloudflare list all follow. `None` when
+/// the daemon is not running (the caller then edits the saved state, which
+/// the daemon loads when it starts).
+async fn via_daemon(
+    config: &aegis::config::schema::AegisConfig,
+    op: aegis::core::control::ControlOp,
+) -> Result<Option<aegis::core::control::ControlAck>> {
+    use aegis::core::control::{control_dir, submit, wait, WaitOutcome};
+    if !is_daemon_running() {
+        return Ok(None);
+    }
+    if !aegis::util::privileges::check_root() {
+        anyhow::bail!("the Aegis daemon is running as root: run this with sudo");
+    }
+    let dir = control_dir(&resolve_path(&config.general.data_dir));
+    let id = submit(&dir, op)?;
+    let outcome =
+        tokio::task::spawn_blocking(move || wait(&dir, &id, std::time::Duration::from_secs(10)))
+            .await?;
+    match outcome {
+        WaitOutcome::Answered(a) => Ok(Some(a)),
+        WaitOutcome::Taken => anyhow::bail!(
+            "the daemon took the request but did not answer within 10s; see `journalctl -u aegis`"
+        ),
+        WaitOutcome::NotTaken => anyhow::bail!(
+            "the running daemon did not pick up the request (still on an Aegis older than 4.2? \
+             run `sudo systemctl restart aegis` and try again)"
+        ),
+    }
+}
+
+fn report_ack(ack: &aegis::core::control::ControlAck) -> Result<()> {
+    if !ack.ok {
+        anyhow::bail!("{}", ack.message);
+    }
+    let tag = if ack.changed {
+        colored::Colorize::green("OK")
+    } else {
+        colored::Colorize::yellow("WARN")
+    };
+    println!(
+        "  {} {} (applied by the running daemon: firewall, nginx and Cloudflare lists follow)",
+        tag, ack.message
+    );
+    Ok(())
+}
+
 /// Unblock an IP address manually.
 async fn cmd_unblock(config: aegis::config::schema::AegisConfig, ip_str: &str) -> Result<()> {
     let ip: IpAddr = ip_str
         .parse()
         .with_context(|| format!("Invalid IP address: '{}'", ip_str))?;
 
+    if let Some(ack) = via_daemon(&config, aegis::core::control::ControlOp::Unblock { ip }).await? {
+        report_ack(&ack)?;
+        return Ok(());
+    }
     let engine = Engine::new(config);
     let removed = engine.cli_unblock_ip(&ip).await?;
 

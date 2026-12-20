@@ -227,6 +227,14 @@ impl ReputationEngine {
         self.entries.is_empty()
     }
 
+    /// v4.2: forget an IP (a human unblocked it: start it from a clean slate,
+    /// so one more hit does not re-block it at once).
+    pub fn forget(&mut self, ip: &IpAddr) {
+        if self.entries.remove(ip).is_some() {
+            self.dirty = true;
+        }
+    }
+
     /// Current decayed score of `ip` (0 when unknown).
     pub fn score(&self, ip: &IpAddr, now: DateTime<Utc>) -> f64 {
         self.entries
