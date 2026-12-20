@@ -836,13 +836,14 @@ fn urlencode(s: &str) -> String {
         .collect()
 }
 
-/// Never-push ranges: the response whitelist, the safety pin (CDNs and
-/// Cloudflare itself) and `[network] excluded_destinations`.
+/// Never-push ranges: the response whitelist, `inbound_never_block`
+/// (Cloudflare's own edge) and `[network] excluded_destinations`
+/// (loopback/link-local). The outbound safety pin (`well_known_destinations`)
+/// is deliberately NOT used: it spans whole cloud ranges where attacker VMs
+/// live, and an IP that made it onto the block list should reach the edge.
 pub fn never_push_nets(config: &crate::config::schema::AegisConfig) -> Vec<IpNet> {
     let mut v = ip::parse_whitelist(&config.response.whitelist);
-    v.extend(ip::parse_whitelist(
-        &config.response.well_known_destinations,
-    ));
+    v.extend(ip::parse_whitelist(&config.response.inbound_never_block));
     v.extend(ip::parse_whitelist(&config.network.excluded_destinations));
     v
 }
@@ -1120,6 +1121,18 @@ mod tests {
         let d = desired_items(&blocked, &never, 2, Utc::now());
         assert_eq!(d.len(), 2);
         assert!(d.iter().all(|x| blocked[&x.ip].expires_at.is_none()));
+    }
+
+    #[test]
+    fn never_push_uses_inbound_lists_not_the_outbound_pin() {
+        let mut c = crate::config::schema::AegisConfig::default();
+        c.response.whitelist = vec!["203.0.113.7".into()];
+        let never = never_push_nets(&c);
+        let has = |s: &str| ip::is_whitelisted(&s.parse().unwrap(), &never);
+        assert!(has("203.0.113.7"), "whitelist");
+        assert!(has("104.16.0.9"), "Cloudflare edge (inbound_never_block)");
+        assert!(has("127.0.0.1"), "loopback");
+        assert!(!has("34.70.1.2"), "GCP VM is pushable");
     }
 
     #[test]

@@ -12,7 +12,7 @@
     keep syncing.
   - Only changes are sent: new IPs are appended and removed ones deleted by item id. A check with no change
     makes no API call, and the list is fully re-read every 6 hours.
-  - Never pushed: whitelisted IPs, the safety pin (Cloudflare's own ranges included), private addresses and
+  - Never pushed: whitelisted IPs, `inbound_never_block` (Cloudflare's own edge), private/loopback addresses and
     expired blocks. Permanent and newest blocks come first, capped at `max_items` (default 9000; the Free
     plan allows 10,000 items).
   - The zone rule is created, or appended next to existing rules. A rule paused in the dashboard stays paused.
@@ -29,8 +29,8 @@
   results are also shown by `aegis check`.
 
 ### Fixed
-- The fail2ban jail installed by `aegis init` now gets an `ignoreip` built from `[response] whitelist` and the
-  safety pin. Before, it banned every IP in the threat log for 24h, including whitelisted ones. Jails installed
+- The fail2ban jail installed by `aegis init` now gets an `ignoreip` built from `[response] whitelist` and
+  `inbound_never_block` (not the outbound safety pin, whose cloud ranges host attackers). Before, it banned every IP in the threat log for 24h, including whitelisted ones. Jails installed
   by older versions are left untouched: remove them as the README explains, since Aegis does its own blocking.
 - `apt purge` now removes `aegis-threat.conf` (the jail and filter `aegis init` actually installs), not only
   the old `aegis.conf` name.

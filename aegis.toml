@@ -685,8 +685,8 @@ unknown = [15]
 # Cloudflare's edge before they reach this host. Kernel and nginx blocking
 # keep working as before; this is an extra, outer layer.
 #
-# Never pushed: [response] whitelist, the well_known_destinations safety pin
-# (Cloudflare's own ranges included), private addresses, expired blocks.
+# Never pushed: [response] whitelist, inbound_never_block (Cloudflare's own
+# edge ranges), loopback/link-local and private addresses, expired blocks.
 # Only changes are sent; an idle check makes no API call.
 #
 # Give Aegis its OWN API token per account, so it never depends on or alters

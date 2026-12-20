@@ -228,7 +228,7 @@ Two of these deserve a decision:
   it later: `sudo rm /etc/sysctl.d/99-aegis-hardening.conf && sudo sysctl --system`.
 - **The fail2ban jail** bans for 24 h *every* source IP that appears in `threats.jsonl`
   (`maxretry = 1`, iptables INPUT), whatever its severity. Since 4.1 its `ignoreip` holds your
-  `[response] whitelist` and the safety pin, but it still ignores reputation scores and crawler
+  `[response] whitelist` and `inbound_never_block`, but it still ignores reputation scores and crawler
   verification. Aegis does its own blocking, so most setups are better off with `--skip-fail2ban`.
   A jail installed before 4.1 has no `ignoreip`: remove it with
   `sudo rm /etc/fail2ban/jail.d/aegis-threat.conf /etc/fail2ban/filter.d/aegis-threat.conf && sudo fail2ban-client reload`.
@@ -474,7 +474,7 @@ How the sync behaves:
 - **Diff-based.** New IPs are appended and removed ones are deleted by item id. A check with no change
   makes no API call. The list and zone rules are fully re-read every 6 hours to pick up dashboard edits.
   IPs added to the Aegis list by hand are removed.
-- **Never pushed:** whitelisted IPs, the safety-pin ranges (Cloudflare's own ranges included), private,
+- **Never pushed:** whitelisted IPs, `inbound_never_block` (Cloudflare's own edge ranges), private,
   loopback and link-local addresses, and expired blocks. When there are more than `max_items` blocks,
   permanent and newest blocks go first.
 - **The rule** is created, or appended next to your existing custom rules without changing them. If you

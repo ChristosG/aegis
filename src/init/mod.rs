@@ -170,7 +170,9 @@ pub fn run_init(config: &AegisConfig, flags: &InitFlags) -> Result<()> {
     } else {
         let threats_log = data_dir.join("threats.jsonl");
         let mut ignore = config.response.whitelist.clone();
-        ignore.extend(config.response.well_known_destinations.iter().cloned());
+        // Inbound lists only: the outbound safety pin (well_known_destinations)
+        // spans whole cloud ranges where attacker VMs live.
+        ignore.extend(config.response.inbound_never_block.iter().cloned());
         ignore.extend(config.network.excluded_destinations.iter().cloned());
         fail2ban::install_fail2ban(&threats_log, &ignore)?
     };

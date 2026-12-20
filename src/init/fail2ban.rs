@@ -20,7 +20,7 @@ ignoreregex =
 /// - Skips entirely if fail2ban is not installed.
 ///
 /// `threats_log_path` should be the resolved absolute path to threats.jsonl.
-/// Jail text. `ignore` (whitelist + safety pin) becomes fail2ban's
+/// Jail text. `ignore` (whitelist + inbound never-block) becomes fail2ban's
 /// `ignoreip`, so the jail never bans what Aegis itself would never block.
 pub fn jail_content(threats_log_path: &Path, ignore: &[String]) -> String {
     let mut ips = vec!["127.0.0.1/8".to_string(), "::1".to_string()];
@@ -43,7 +43,7 @@ logpath = {}
 maxretry = 1
 findtime = 24h
 bantime = 24h
-# Never ban what Aegis never blocks ([response] whitelist + safety pin).
+# Never ban what Aegis never blocks inbound ([response] whitelist + inbound_never_block).
 ignoreip = {}
 action = iptables-allports[name=aegis, chain=INPUT]
 "#,
