@@ -11,7 +11,7 @@
 <h3 align="center">Linux host intrusion detection and automated response</h3>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-4.1.0-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-4.1.1-blue">
   <img alt="Language" src="https://img.shields.io/badge/language-Rust-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux-green">
@@ -515,8 +515,9 @@ you are behind a proxy. It also does not verify your `set_real_ip_from` ranges.
 
 ### Commands
 
-Global options: `-c, --config <path>` (default search: `./aegis.toml`, `/etc/aegis/aegis.toml`,
-`~/.config/aegis/aegis.toml`) and `-v, --verbose`. `aegis <command> --help` documents every flag.
+Global options: `-c, --config <path>` (default search: `/etc/aegis/aegis.toml`,
+`~/.config/aegis/aegis.toml`, then `./aegis.toml`; a `-c` path that does not exist is an error) and
+`-v, --verbose`. `aegis check` and `aegis cloudflare` print which file they used. `aegis <command> --help` documents every flag.
 
 | Command | Purpose |
 |---------|---------|

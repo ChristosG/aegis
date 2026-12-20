@@ -1,5 +1,17 @@
 # Changelog
 
+## [4.1.1] - 2026-12-20
+
+### Fixed
+- **The CLI preferred `./aegis.toml` over `/etc/aegis/aegis.toml`.** When run from a source checkout (which ships an
+  example `aegis.toml`), `sudo aegis ...` silently used the example config. As a result `aegis cloudflare check`
+  and `sync` reported "no accounts" and exited 0. The search order is now `/etc/aegis/aegis.toml`,
+  `~/.config/aegis/aegis.toml`, then `./aegis.toml`. The daemon was never affected, because systemd starts it
+  in `/`.
+- A `-c` path that does not exist is now an error, instead of a silent fallback to another file.
+- `aegis cloudflare` exits non-zero when the config has no `[[cloudflare.accounts]]`. Both `aegis cloudflare`
+  and `aegis check` print the config file they used.
+
 ## [4.1.0] - 2026-12-20
 
 ### Added

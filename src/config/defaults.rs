@@ -12,20 +12,30 @@ use super::schema::AegisConfig;
 /// 4. ~/.config/aegis/aegis.toml
 pub fn find_config_path(explicit: Option<&PathBuf>) -> Option<PathBuf> {
     if let Some(p) = explicit {
-        if p.exists() {
-            return Some(p.clone());
-        }
+        return p.exists().then(|| p.clone());
     }
+    first_existing(&config_candidates())
+}
 
-    let candidates = vec![
-        PathBuf::from("./aegis.toml"),
+/// Search order without `-c`: the system config first, then the per-user
+/// one, and `./aegis.toml` only as a last resort. (Before 4.1.1 the current
+/// directory came first, so `sudo aegis ...` run from a source checkout
+/// silently used the example config shipped in the repo.)
+fn config_candidates() -> Vec<PathBuf> {
+    vec![
         PathBuf::from("/etc/aegis/aegis.toml"),
         dirs::config_dir()
             .map(|d| d.join("aegis").join("aegis.toml"))
             .unwrap_or_default(),
-    ];
+        PathBuf::from("./aegis.toml"),
+    ]
+}
 
-    candidates.into_iter().find(|p| p.exists())
+fn first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|p| !p.as_os_str().is_empty() && p.exists())
+        .cloned()
 }
 
 /// Find the system configuration file for write operations (config-upgrade,
@@ -91,6 +101,11 @@ pub fn load_config(path: &Path) -> Result<AegisConfig> {
 /// Load config with automatic discovery. Searches standard locations
 /// if no explicit path is provided.
 pub fn load_or_default(explicit: Option<&PathBuf>) -> Result<AegisConfig> {
+    if let Some(p) = explicit {
+        // An explicit -c that does not exist is an error, never a silent
+        // fallback to some other file.
+        anyhow::ensure!(p.exists(), "config file {} not found", p.display());
+    }
     match find_config_path(explicit) {
         Some(path) => load_config(&path),
         None => {
@@ -120,6 +135,35 @@ pub fn resolve_path(path: &str) -> PathBuf {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn test_system_config_wins_over_current_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = dir.path().join("etc.toml");
+        let cwd = dir.path().join("cwd.toml");
+        std::fs::write(&sys, "").unwrap();
+        std::fs::write(&cwd, "").unwrap();
+        let missing = dir.path().join("missing.toml");
+        assert_eq!(
+            first_existing(&[sys.clone(), missing.clone(), cwd.clone()]),
+            Some(sys)
+        );
+        assert_eq!(
+            first_existing(&[missing, PathBuf::new(), cwd.clone()]),
+            Some(cwd)
+        );
+        let order = config_candidates();
+        assert_eq!(order[0], PathBuf::from("/etc/aegis/aegis.toml"));
+        assert_eq!(order.last().unwrap(), &PathBuf::from("./aegis.toml"));
+    }
+
+    #[test]
+    fn test_explicit_missing_config_is_an_error() {
+        let p = PathBuf::from("/nonexistent/aegis-test.toml");
+        let e = load_or_default(Some(&p)).unwrap_err().to_string();
+        assert!(e.contains("not found"), "{e}");
+        assert_eq!(find_config_path(Some(&p)), None);
+    }
 
     #[test]
     fn test_default_config_is_valid() {
