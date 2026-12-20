@@ -898,7 +898,9 @@ pub struct ResponseConfig {
     pub default_block_duration: String,
     /// Maximum firewall rules in the AEGIS_BLOCK chain.
     pub max_firewall_rules: u32,
-    /// Firewall backend: "iptables", "nftables", or "ufw".
+    /// Firewall backend: "auto" (default: "nftset" when `nft list tables`
+    /// works, else "iptables"), "nftset", "iptables", "nftables" (legacy
+    /// per-rule chain), or "ufw".
     pub firewall_backend: String,
     /// CIDR ranges that must never be blocked.
     pub whitelist: Vec<String>,
@@ -966,6 +968,97 @@ pub struct ResponseConfig {
     /// is unavailable. Default true.
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
+    /// v4 (WP-A): CIDRs never auto-blocked for INBOUND threat types. The
+    /// default is Cloudflare's published edge ranges, because sites proxied
+    /// through Cloudflare see every visitor as a Cloudflare IP. Also loaded
+    /// into the nftset `allow4`/`allow6` sets.
+    #[serde(default = "default_inbound_never_block")]
+    pub inbound_never_block: Vec<String>,
+    /// v4 (WP-A): PTR domain suffixes of search-engine crawlers that are
+    /// exempt from inbound auto-blocks after reverse + forward DNS
+    /// verification.
+    #[serde(default = "default_verified_crawler_domains")]
+    pub verified_crawler_domains: Vec<String>,
+    /// v4 (WP-A, nftset only): preemptively drop new inbound connections
+    /// from high-weight threat-feed CIDRs.
+    #[serde(default = "default_true")]
+    pub preemptive_feed_block: bool,
+    /// Minimum feed weight for preemptive blocking (90 = firehol_level1
+    /// and spamhaus_drop with the shipped weights).
+    #[serde(default = "default_preemptive_min_weight")]
+    pub preemptive_min_weight: u32,
+    /// Cap on CIDRs loaded into feed4 + feed6.
+    #[serde(default = "default_preemptive_max_entries")]
+    pub preemptive_max_entries: usize,
+    /// v4 (WP-A, nftset only): kernel-side port-scan detection.
+    #[serde(default = "default_true")]
+    pub port_scan_kernel_detect: bool,
+    /// Distinct destination ports within 60 s that make a `port_scan`.
+    #[serde(default = "default_port_scan_distinct_ports")]
+    pub port_scan_distinct_ports: usize,
+}
+
+/// Cloudflare edge ranges (https://www.cloudflare.com/ips-v4 and ips-v6).
+pub fn default_inbound_never_block() -> Vec<String> {
+    [
+        "173.245.48.0/20",
+        "103.21.244.0/22",
+        "103.22.200.0/22",
+        "103.31.4.0/22",
+        "141.101.64.0/18",
+        "108.162.192.0/18",
+        "190.93.240.0/20",
+        "188.114.96.0/20",
+        "197.234.240.0/22",
+        "198.41.128.0/17",
+        "162.158.0.0/15",
+        "104.16.0.0/13",
+        "104.24.0.0/14",
+        "172.64.0.0/13",
+        "131.0.72.0/22",
+        "2400:cb00::/32",
+        "2606:4700::/32",
+        "2803:f800::/32",
+        "2405:b500::/32",
+        "2405:8100::/32",
+        "2a06:98c0::/29",
+        "2c0f:f248::/32",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Crawler PTR suffixes. Deliberately NOT `googleusercontent.com` (Google
+/// Cloud customer VMs).
+pub fn default_verified_crawler_domains() -> Vec<String> {
+    [
+        ".googlebot.com",
+        ".google.com",
+        ".search.msn.com",
+        ".applebot.apple.com",
+        ".crawl.yahoo.net",
+        ".yandex.com",
+        ".yandex.ru",
+        ".yandex.net",
+        ".baidu.com",
+        ".baidu.jp",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn default_preemptive_min_weight() -> u32 {
+    90
+}
+
+fn default_preemptive_max_entries() -> usize {
+    200_000
+}
+
+fn default_port_scan_distinct_ports() -> usize {
+    15
 }
 
 impl Default for ResponseConfig {
@@ -1004,7 +1097,7 @@ impl Default for ResponseConfig {
             max_blocks_per_minute: 100,
             default_block_duration: "24h".into(),
             max_firewall_rules: 10_000,
-            firewall_backend: "iptables".into(),
+            firewall_backend: "auto".into(),
             whitelist: vec![
                 "127.0.0.0/8".into(),
                 "::1/128".into(),
@@ -1022,6 +1115,13 @@ impl Default for ResponseConfig {
             auto_reconcile_firewall: default_auto_reconcile_firewall(),
             reconcile_interval_minutes: default_reconcile_interval_minutes(),
             desktop_notifications: true,
+            inbound_never_block: default_inbound_never_block(),
+            verified_crawler_domains: default_verified_crawler_domains(),
+            preemptive_feed_block: true,
+            preemptive_min_weight: default_preemptive_min_weight(),
+            preemptive_max_entries: default_preemptive_max_entries(),
+            port_scan_kernel_detect: true,
+            port_scan_distinct_ports: default_port_scan_distinct_ports(),
         }
     }
 }

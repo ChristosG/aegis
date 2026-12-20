@@ -247,6 +247,8 @@ scanner_agents = ["nikto", "sqlmap", "nmap", "masscan", "zgrab", "gobuster", "di
 enabled = true
 feed_dir = "~/.aegis/feeds"
 update_on_scan = true
+# Feeds older than this are re-downloaded. The parsed lookup is cached and
+# rebuilt only when a feed file changes.
 update_interval = "6h"
 
 [threat_intel.feeds.firehol]
@@ -288,8 +290,17 @@ max_blocks_per_minute = 100
 default_block_duration = "24h"
 # Maximum rules in AEGIS_BLOCK chain
 max_firewall_rules = 10000
-# Firewall backend: iptables, nftables, ufw
-firewall_backend = "iptables"
+# Firewall backend:
+#   "auto"     (default) nftset when `nft list tables` works, else iptables
+#   "nftset"   v4 kernel sets in table `inet aegis_hd`: per-element block
+#              timeouts, IPv4+IPv6, covers Docker-published ports (prerouting
+#              hook, priority -150), preemptive feed blocking and kernel
+#              port-scan detection. On first start it migrates and removes a
+#              legacy iptables AEGIS_BLOCK chain.
+#   "iptables" AEGIS_BLOCK chain (iptables + ip6tables, INPUT and DOCKER-USER)
+#   "nftables" legacy per-rule `inet aegis` table
+#   "ufw"
+firewall_backend = "auto"
 # Whitelist - never block these (user-curated; fully blocks any auto-response)
 whitelist = [
     "127.0.0.0/8",
@@ -345,6 +356,47 @@ whitelist = [
 # server with no notify-send) never crashes the response engine. Disable on
 # headless / unattended deployments.
 # desktop_notifications = true
+
+# --------------------------------------------------------------------------
+# v4 — direction-aware safety pin
+# --------------------------------------------------------------------------
+# well_known_destinations (above) now only protects OUTBOUND threat types
+# (c2_beacon, suspicious_connection, new_outbound_destination, dns_*,
+# dga_domain, data_exfiltration, threat_intel_match, tor_exit, reverse_shell,
+# crypto_miner). INBOUND attackers (scanners, brute force, web exploits) are
+# exempt only via `whitelist`, `inbound_never_block`, or a verified crawler.
+#
+# CIDRs never auto-blocked for inbound threats. Default: Cloudflare's
+# published edge ranges (IPv4 + IPv6), because sites proxied through
+# Cloudflare see every visitor as a Cloudflare IP. Also loaded into the
+# nftset allow sets. Leave commented to use the default list.
+# inbound_never_block = ["173.245.48.0/20", "2606:4700::/32", ...]
+#
+# Search-engine crawlers are exempt from inbound blocks when their reverse
+# DNS (PTR) ends with one of these suffixes AND the name resolves back to
+# the same IP. Results are cached for 24h. googleusercontent.com (Google
+# Cloud customer VMs) is deliberately not in the list. Set to [] to disable.
+# verified_crawler_domains = [".googlebot.com", ".google.com", ".search.msn.com",
+#     ".applebot.apple.com", ".crawl.yahoo.net", ".yandex.com", ".yandex.ru",
+#     ".yandex.net", ".baidu.com", ".baidu.jp"]
+
+# --------------------------------------------------------------------------
+# v4 — nftset kernel defenses (ignored by other backends)
+# --------------------------------------------------------------------------
+# Preemptively drop NEW inbound connections from CIDRs in threat feeds with
+# weight >= preemptive_min_weight (90 = firehol + spamhaus_drop). Bogons,
+# private/CGNAT ranges, the host's interface networks, the whitelist and
+# inbound_never_block are always subtracted. Outbound connections are never
+# affected (the rule only matches `ct state new` inbound packets).
+# preemptive_feed_block = true
+# preemptive_min_weight = 90
+# preemptive_max_entries = 200000
+#
+# Kernel port-scan detection: SYNs to local addresses are recorded in a
+# 60-second set; a source that hits >= port_scan_distinct_ports distinct
+# TCP ports emits a `port_scan` threat (High).
+# port_scan_kernel_detect = true
+# port_scan_distinct_ports = 15
 
 # Severity -> default action: info=log, low=log, medium=alert, high=block, critical=block+kill
 # Per-threat-type overrides:
