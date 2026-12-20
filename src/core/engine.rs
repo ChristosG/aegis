@@ -10,7 +10,7 @@ use chrono::Utc;
 use colored::Colorize;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::alerting::AlertManager;
 use crate::cli::output::{self, ScanSummary};
@@ -23,6 +23,7 @@ use crate::core::threat::ThreatEvent;
 use crate::modules::{self, ScanModule};
 use crate::response::{ResponseAction, ResponseEngine};
 use crate::storage::{SeenEntry, Storage};
+use crate::util::trusted_ips::TrustedIpsReader;
 
 /// The central Aegis engine that orchestrates scanning modules, processes
 /// threat events, and coordinates automated responses.
@@ -41,6 +42,10 @@ pub struct Engine {
     alert_manager: Arc<AlertManager>,
     /// Persistence layer for threat logs and dedup state (Arc for sharing).
     storage: Arc<Storage>,
+    /// v4 WP-B: IPs with a recent successful SSH login (never auto-blocked).
+    trusted_ips: TrustedIpsReader,
+    /// WP-E: opt-in AbuseIPDB reporter (no-op unless `[abuseipdb] enabled`).
+    abuseipdb: crate::alerting::abuseipdb::AbuseIpdbReporter,
 }
 
 impl Engine {
@@ -65,7 +70,18 @@ impl Engine {
             &config.network.excluded_destinations,
         );
         let alert_manager = AlertManager::new(config.alerting.clone());
-        let enabled_modules = modules::create_modules(&config);
+        let abuseipdb = crate::alerting::abuseipdb::AbuseIpdbReporter::new(&data_dir);
+        let mut enabled_modules = modules::create_modules(&config);
+        // v4 WP-A: the nftset backend's companion (feed sets + kernel
+        // port-scan detection) runs whenever nftset is active.
+        if response_engine.firewall_backend_name() == "nftset" {
+            enabled_modules.push(Arc::new(
+                modules::kernel_guard::KernelGuardModule::from_config(
+                    &config,
+                    crate::response::runner::system_runner(),
+                ),
+            ));
+        }
 
         info!(
             module_count = enabled_modules.len(),
@@ -76,7 +92,11 @@ impl Engine {
         // Build initial state and try to load persisted block list.
         let mut initial_state = AppState::with_config(config.clone());
         let storage = Storage::new(&data_dir);
-        if let Ok(blocked) = storage.load_block_list() {
+        let block_list = storage.load_block_list();
+        // Non-empty persisted list = we are looking at the daemon's real
+        // data_dir (guards the legacy migration below).
+        let block_list_present = matches!(&block_list, Ok(m) if !m.is_empty());
+        if let Ok(blocked) = block_list {
             if !blocked.is_empty() {
                 // Filter out expired blocks before restoring.
                 let now = chrono::Utc::now();
@@ -120,19 +140,26 @@ impl Engine {
                         "Restoring {} blocked IP(s) from disk",
                         active.len()
                     );
-                    // Re-apply firewall rules for persisted blocks.
-                    let mut restored = 0u32;
-                    for ip in active.keys() {
-                        if let Err(e) = response_engine.block_ip_firewall(ip) {
-                            warn!(ip = %ip, error = %e, "Failed to restore firewall block");
-                        } else {
-                            restored += 1;
-                        }
-                    }
+                    // Re-apply firewall rules for persisted blocks, with
+                    // their remaining duration (nftset: one transaction).
+                    let restored = response_engine.restore_firewall_blocks(&active);
                     info!(restored, "Restored firewall rules for blocked IPs");
                     initial_state.blocked_ips = active;
                 }
             }
+        }
+
+        // v4 WP-C: reputation scores survive restarts (data_dir/reputation.json).
+        initial_state.reputation =
+            crate::core::reputation::ReputationEngine::load(config.reputation.clone(), &data_dir);
+
+        // v4 WP-A: move a legacy iptables AEGIS_BLOCK chain into the nftset
+        // sets (still-active IPs only), then delete it. No-op for other
+        // backends and once migrated. Skipped if the block list is missing,
+        // empty or unreadable: without it every legacy rule would look like
+        // an orphan and be dropped.
+        if block_list_present {
+            let _ = response_engine.migrate_legacy_firewall(&initial_state.blocked_ips);
         }
 
         // Restore strike history for repeat offender tracking.
@@ -177,6 +204,8 @@ impl Engine {
             response_engine: Arc::new(response_engine),
             alert_manager: Arc::new(alert_manager),
             storage: Arc::new(storage),
+            trusted_ips: TrustedIpsReader::new(&data_dir),
+            abuseipdb,
         }
     }
 
@@ -227,7 +256,11 @@ impl Engine {
 
     /// Block an IP manually (CLI). Adds firewall rule, updates state, persists.
     pub async fn cli_block_ip(&self, entry: crate::core::state::BlockEntry) -> Result<()> {
-        if let Err(e) = self.response_engine.block_ip_firewall(&entry.ip) {
+        let duration = crate::response::remaining_duration(&entry);
+        if let Err(e) = self
+            .response_engine
+            .block_ip_firewall_for(&entry.ip, duration)
+        {
             warn!(ip = %entry.ip, error = %e, "Firewall block failed (may need root)");
         }
         let mut state = self.state.write().await;
@@ -460,7 +493,7 @@ impl Engine {
         info!("Starting daemon mode");
 
         println!(
-            "\n  {} Daemon is running. Modules will scan every 60 seconds.",
+            "\n  {} Daemon is running. Modules scan on their [general.scan_intervals].",
             "ACTIVE".green().bold()
         );
         println!("  Press Ctrl+C to stop.\n");
@@ -475,7 +508,9 @@ impl Engine {
 
         // Spawn a watch task for each module. Modules with a real watch()
         // implementation (e.g. file_integrity with inotify) use native
-        // watching; others fall back to a 60-second scan loop.
+        // watching; others run a periodic scan loop at their configured
+        // [general.scan_intervals] period (auth/web 2s, network/process 15s,
+        // threat_intel 30s, others 60s).
         let mut tasks = Vec::new();
         for module in &self.modules {
             let module = Arc::clone(module);
@@ -499,10 +534,17 @@ impl Engine {
                 }));
             } else {
                 // Fallback: periodic scan loop.
-                let scan_interval = std::time::Duration::from_secs(60);
+                let scan_interval = self.config.general.scan_interval_for(&module_name);
                 tasks.push(tokio::spawn(async move {
-                    info!(module = %module_name, "Watch task started (60s scan loop)");
+                    info!(
+                        module = %module_name,
+                        interval_secs = scan_interval.as_secs(),
+                        "Watch task started (periodic scan loop)"
+                    );
                     let mut interval = tokio::time::interval(scan_interval);
+                    // A scan slower than the period delays the next tick
+                    // instead of firing a burst of catch-up scans.
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
                     loop {
                         tokio::select! {
@@ -511,7 +553,8 @@ impl Engine {
                                 break;
                             }
                             _ = interval.tick() => {
-                                info!(module = %module_name, "Running periodic scan");
+                                // Per-tick: debug, or a 2s interval floods journald.
+                                debug!(module = %module_name, "Running periodic scan");
                                 match module.scan().await {
                                     Ok(threats) => {
                                         if !threats.is_empty() {
@@ -564,6 +607,16 @@ impl Engine {
         // Don't fire immediately on startup.
         housekeeping_interval.tick().await;
 
+        // v4: mirror the active block list into an nginx geo map for sites
+        // behind a CDN/reverse proxy (kernel blocks can't reach those).
+        if self.config.response.nginx_blocklist.enabled {
+            tasks.push(spawn_nginx_blocklist_sync(
+                &self.config.response.nginx_blocklist,
+                Arc::clone(&self.state),
+                cancel.clone(),
+            ));
+        }
+
         info!("Event processing loop started");
         loop {
             tokio::select! {
@@ -576,7 +629,15 @@ impl Engine {
                     {
                         let mut state = self.state.write().await;
                         let evicted = state.cap_threats();
-                        let expired = state.expire_blocks();
+                        // v4 F3 fix: remove expired blocks from the firewall
+                        // too, not just from state (any backend).
+                        let expired_ips = state.expire_blocks_collect();
+                        for ip in &expired_ips {
+                            if let Err(e) = self.response_engine.unblock_ip_firewall(ip) {
+                                tracing::debug!(ip = %ip, error = %e, "Expired block not removed from firewall (already gone?)");
+                            }
+                        }
+                        let expired = expired_ips.len();
                         if evicted > 0 {
                             info!(evicted, "Housekeeping: trimmed in-memory threats");
                         }
@@ -642,6 +703,9 @@ impl Engine {
                 maybe_threat = rx.recv() => {
                     match maybe_threat {
                         Some(threat) => {
+                            // v4 WP-C: score before dedup, so repeated low-confidence
+                            // signals accumulate even when their alerts are suppressed.
+                            self.observe_reputation(&threat).await;
                             let fingerprint = threat_fingerprint(&threat);
                             let now = Utc::now();
 
@@ -705,6 +769,7 @@ impl Engine {
         {
             let mut state = self.state.write().await;
             state.daemon_running = false;
+            state.reputation.persist(Utc::now());
         }
 
         // Persist seen-threats, block list, and strike history on shutdown.
@@ -745,16 +810,39 @@ impl Engine {
         // Auto-respond if the response engine is enabled.
         if self.config.response.enabled {
             let action = self.response_engine.determine_action(&threat);
-            if action != ResponseAction::Log {
+            let trust = self.apply_trust(&mut threat, &action);
+            if matches!(trust, TrustOutcome::BlockSkipped) {
+                println!(
+                    "    {} trusted IP, block skipped",
+                    "RESPONSE:".yellow().bold()
+                );
+            } else if action != ResponseAction::Log {
+                // v4: crawler rDNS verification, once per event, before the
+                // state lock is taken (crawler UAs only, bounded, cached).
+                self.response_engine
+                    .prefetch_crawler_verification(&threat)
+                    .await;
                 let mut state = self.state.write().await;
-                match self.response_engine.respond(&threat, &mut state).await {
+                let was_blocked = threat.source_ip.is_some_and(|ip| state.is_ip_blocked(&ip));
+                let subject = trust.subject().unwrap_or(&threat);
+                match self.response_engine.respond(subject, &mut state).await {
                     Ok(msg) => {
                         info!(action = %msg, "Auto-response executed");
                         threat.auto_responded = true;
                         threat
                             .details
-                            .insert("response_action".to_string(), format!("{}", action));
+                            .insert("response_action".to_string(), trust.action_label(&action));
                         println!("    {} {}", "RESPONSE:".green().bold(), msg);
+                        // WP-E: fire-and-forget AbuseIPDB report (opt-in). A
+                        // block "installed" iff the IP became blocked just now.
+                        let installed = !was_blocked
+                            && threat.source_ip.is_some_and(|ip| state.is_ip_blocked(&ip));
+                        self.abuseipdb.submit(
+                            &state.config.abuseipdb,
+                            &state.config.response,
+                            &threat,
+                            installed.into(),
+                        );
                     }
                     Err(e) => error!(error = %e, "Auto-response failed"),
                 }
@@ -781,18 +869,64 @@ impl Engine {
         }
     }
 
+    /// v4 WP-C: feed an inbound event into the reputation engine. When the
+    /// updated score crosses the threshold and the event's own action would
+    /// not block, the synthesized `ReputationBlock` runs through the normal
+    /// daemon path (`respond()`: whitelist, safety pin, trusted IPs, strikes,
+    /// AbuseIPDB, notifications).
+    ///
+    /// Threat-feed listing (any enabled feed, max weight) adds a one-off
+    /// `threat_feed` bonus to the score before the event itself is scored.
+    async fn observe_reputation(&self, threat: &ThreatEvent) {
+        let Some(ip) = threat.source_ip else {
+            return;
+        };
+        let action = self.response_engine.determine_action(threat);
+        let event_blocks = self.config.response.enabled
+            && matches!(action, ResponseAction::Block | ResponseAction::BlockAndKill);
+        let synthesized = {
+            let mut state = self.state.write().await;
+            let now = Utc::now();
+            let ip_blocked = state.is_ip_blocked(&ip);
+            let feed_weight = state.threat_intel.as_ref().and_then(|l| l.lookup(&ip));
+            if let Some(w) = feed_weight {
+                let pts = state.reputation.note_feed_listing(threat, w, now);
+                if pts > 0.0 {
+                    tracing::debug!(ip = %ip, feed_weight = w, points = pts, "Threat-feed listing added to reputation");
+                }
+            }
+            let ev = state
+                .reputation
+                .evaluate(threat, now, event_blocks, ip_blocked);
+            state.reputation.maybe_persist(now);
+            ev
+        };
+        if let Some(ev) = synthesized {
+            info!(ip = %ip, description = %ev.description, "Reputation threshold crossed");
+            self.handle_daemon_threat(ev).await;
+        }
+    }
+
     /// Run the response engine against each threat, mutating each threat's
     /// `auto_responded` flag when an action is taken.
     async fn auto_respond(&self, threats: &mut [ThreatEvent]) {
+        // v4: crawler verification (DNS) once per event, before the lock.
+        for threat in threats.iter() {
+            self.response_engine
+                .prefetch_crawler_verification(threat)
+                .await;
+        }
         let mut state = self.state.write().await;
 
         for threat in threats.iter_mut() {
             let action = self.response_engine.determine_action(threat);
-            if action == ResponseAction::Log {
+            let trust = self.apply_trust(threat, &action);
+            if action == ResponseAction::Log || matches!(trust, TrustOutcome::BlockSkipped) {
                 continue;
             }
 
-            match self.response_engine.respond(threat, &mut state).await {
+            let subject = trust.subject().unwrap_or(threat);
+            match self.response_engine.respond(subject, &mut state).await {
                 Ok(msg) => {
                     info!(
                         threat_id = %threat.id,
@@ -802,7 +936,7 @@ impl Engine {
                     threat.auto_responded = true;
                     threat
                         .details
-                        .insert("response_action".to_string(), format!("{}", action));
+                        .insert("response_action".to_string(), trust.action_label(&action));
                 }
                 Err(e) => {
                     error!(
@@ -815,6 +949,40 @@ impl Engine {
         }
     }
 
+    /// v4 WP-B: a source IP with a recent successful SSH login from a public
+    /// address (journald-attested, see `util::trusted_ips`) is never
+    /// auto-blocked. Only the AUTO-BLOCK part of a decision is affected:
+    /// * `Block` -> skipped; the threat is tagged `trusted_ip: true`,
+    ///   `response_action: alert`, and alerting still runs.
+    /// * `BlockAndKill` -> the kill still runs, on a copy of the threat
+    ///   without `source_ip` (so the response engine cannot block it);
+    ///   tagged `trusted_ip: true`, `response_action: kill`.
+    /// * Every other action, and untrusted IPs, are unchanged.
+    fn apply_trust(&self, threat: &mut ThreatEvent, action: &ResponseAction) -> TrustOutcome {
+        if !matches!(action, ResponseAction::Block | ResponseAction::BlockAndKill) {
+            return TrustOutcome::Untrusted;
+        }
+        let Some(ip) = threat.source_ip else {
+            return TrustOutcome::Untrusted;
+        };
+        if !self.trusted_ips.is_trusted(&ip) {
+            return TrustOutcome::Untrusted;
+        }
+        info!(ip = %ip, threat_type = %threat.threat_type, action = %action, "Trusted IP (recent successful login): auto-block suppressed");
+        threat
+            .details
+            .insert("trusted_ip".to_string(), "true".to_string());
+        if *action == ResponseAction::BlockAndKill {
+            let mut kill_only = threat.clone();
+            kill_only.source_ip = None;
+            return TrustOutcome::KillOnly(Box::new(kill_only));
+        }
+        threat
+            .details
+            .insert("response_action".to_string(), "alert".to_string());
+        TrustOutcome::BlockSkipped
+    }
+
     /// Save the current block list to disk.
     async fn persist_block_list(&self) {
         let state = self.state.read().await;
@@ -822,6 +990,34 @@ impl Engine {
             warn!(error = %e, "Failed to persist block list to disk");
         } else if !state.blocked_ips.is_empty() {
             info!(count = state.blocked_ips.len(), "Block list saved to disk");
+        }
+    }
+}
+
+/// Result of the trusted-IP check for one response decision.
+enum TrustOutcome {
+    /// Not trusted (or not a blocking action): respond normally.
+    Untrusted,
+    /// Trusted IP and a plain `Block`: skip the response engine.
+    BlockSkipped,
+    /// Trusted IP and `BlockAndKill`: respond with this IP-less copy so only
+    /// the kill runs.
+    KillOnly(Box<ThreatEvent>),
+}
+
+impl TrustOutcome {
+    /// The event to hand to the response engine instead of the original.
+    fn subject(&self) -> Option<&ThreatEvent> {
+        match self {
+            TrustOutcome::KillOnly(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    fn action_label(&self, action: &ResponseAction) -> String {
+        match self {
+            TrustOutcome::KillOnly(_) => ResponseAction::Kill.to_string(),
+            _ => action.to_string(),
         }
     }
 }
@@ -838,6 +1034,53 @@ fn threat_fingerprint(threat: &ThreatEvent) -> String {
             .unwrap_or_default(),
         threat.target.as_deref().unwrap_or("")
     )
+}
+
+/// Spawn the periodic (10 s) nginx blocklist sync task. File IO and the
+/// reload command run on the blocking pool.
+fn spawn_nginx_blocklist_sync(
+    cfg: &crate::config::schema::NginxBlocklistConfig,
+    state: Arc<RwLock<AppState>>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    use crate::response::nginx_blocklist::NginxBlocklist;
+    let Some(nb) = NginxBlocklist::new(cfg, crate::response::runner::system_runner()) else {
+        return tokio::spawn(async {});
+    };
+    let nb = Arc::new(std::sync::Mutex::new(nb));
+    info!(path = %cfg.path, "nginx blocklist sync enabled");
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tick.tick() => {
+                    let now = Utc::now();
+                    let ips: std::collections::BTreeSet<std::net::IpAddr> = {
+                        let st = state.read().await;
+                        st.blocked_ips
+                            .values()
+                            .filter(|e| e.expires_at.is_none_or(|x| x > now))
+                            .map(|e| e.ip)
+                            .collect()
+                    };
+                    let nb = Arc::clone(&nb);
+                    let res = tokio::task::spawn_blocking(move || {
+                        nb.lock()
+                            .map_err(|_| anyhow::anyhow!("nginx blocklist lock poisoned"))?
+                            .sync(&ips, Instant::now())
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => warn!(error = %e, "nginx blocklist sync failed"),
+                        Err(e) => warn!(error = %e, "nginx blocklist sync task panicked"),
+                    }
+                }
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -931,6 +1174,194 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_trusted_ip_downgrades_block_to_alert() {
+        use crate::core::threat::ThreatType;
+        use crate::util::trusted_ips::TrustedIps;
+
+        let (config, tmp) = test_config();
+        let engine = Engine::new(config);
+        let trusted: std::net::IpAddr = "8.8.8.8".parse().unwrap();
+        let other: std::net::IpAddr = "9.9.9.9".parse().unwrap();
+
+        let mut store = TrustedIps::default();
+        store.mark(trusted, "chris", Utc::now(), 30);
+        store.save(&TrustedIps::path_in(tmp.path())).unwrap();
+
+        let bf = |ip| ThreatEvent::new(ThreatType::BruteForce, "auth", "bf").with_source_ip(ip);
+
+        let mut t = bf(trusted);
+        assert!(matches!(
+            engine.apply_trust(&mut t, &ResponseAction::Block),
+            TrustOutcome::BlockSkipped
+        ));
+        assert_eq!(
+            t.details.get("trusted_ip").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            t.details.get("response_action").map(String::as_str),
+            Some("alert")
+        );
+
+        // BlockAndKill: only the block is suppressed; the kill runs on an
+        // IP-less copy.
+        let mut t = bf(trusted);
+        let out = engine.apply_trust(&mut t, &ResponseAction::BlockAndKill);
+        let subject = out.subject().expect("kill-only subject");
+        assert_eq!(subject.source_ip, None);
+        assert_eq!(t.source_ip, Some(trusted));
+        assert_eq!(out.action_label(&ResponseAction::BlockAndKill), "kill");
+        assert_eq!(
+            t.details.get("trusted_ip").map(String::as_str),
+            Some("true")
+        );
+
+        // Non-blocking actions and untrusted IPs are untouched.
+        for action in [
+            ResponseAction::Alert,
+            ResponseAction::Kill,
+            ResponseAction::Log,
+        ] {
+            let mut t = bf(trusted);
+            assert!(matches!(
+                engine.apply_trust(&mut t, &action),
+                TrustOutcome::Untrusted
+            ));
+            assert!(!t.details.contains_key("trusted_ip"));
+        }
+        let mut t = bf(other);
+        assert!(matches!(
+            engine.apply_trust(&mut t, &ResponseAction::Block),
+            TrustOutcome::Untrusted
+        ));
+        assert!(!t.details.contains_key("trusted_ip"));
+    }
+
+    /// v4 WP-C end-to-end: web log lines -> web module events (daemon
+    /// path) -> reputation (before dedup) -> synthesized ReputationBlock ->
+    /// respond(). dry_run keeps the firewall and notifications untouched.
+    #[tokio::test]
+    async fn test_daemon_web_reputation_end_to_end() {
+        use crate::core::threat::ThreatType;
+
+        let (mut config, tmp) = test_config();
+        config.general.modules = vec!["web".to_string()];
+        config.response.dry_run = true;
+        config.response.desktop_notifications = false;
+        config.alerting.log_file = tmp.path().join("alerts.jsonl").to_string_lossy().into();
+        let log = tmp.path().join("access.log");
+        let line = |ip: &str, path: &str, status: u16, sec: u32| {
+            format!(
+                "{ip} - - [20/Dec/2026:10:00:{sec:02} +0000] \"GET {path} HTTP/1.1\" {status} 0 \"-\" \"Mozilla/5.0\"\n"
+            )
+        };
+        let mut text = String::new();
+        // Three refused probe paths: 3 x 35 = 105 (scanner_probe alone is "alert").
+        for (i, p) in ["/admin", "/phpmyadmin/", "/wp-login.php"]
+            .iter()
+            .enumerate()
+        {
+            text.push_str(&line("203.0.113.50", p, 404, i as u32));
+        }
+        // Six 444s from the default-deny vhost: 6 x 20 = 120.
+        for i in 0..6 {
+            text.push_str(&line("198.51.100.52", "/", 444, i));
+        }
+        // A sensitive-file grab blocks directly (zero tolerance).
+        text.push_str(&line("203.0.113.51", "/.env", 404, 9));
+        // A real user of the /console app: never blocked.
+        for i in 0..20 {
+            text.push_str(&line("198.51.100.53", "/console/sign-up", 200, 10 + i));
+        }
+        std::fs::write(&log, text).unwrap();
+        config.web.access_log_paths = vec![log.to_string_lossy().into()];
+
+        let engine = Engine::new(config);
+        let cancel = CancellationToken::new();
+        let state = engine.state();
+        let watcher = {
+            let cancel = cancel.clone();
+            async move {
+                for _ in 0..100 {
+                    let n = state
+                        .read()
+                        .await
+                        .threats
+                        .iter()
+                        .filter(|t| t.threat_type == ThreatType::ReputationBlock)
+                        .count();
+                    if n >= 2 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                cancel.cancel();
+            }
+        };
+        let (res, ()) = tokio::join!(engine.run_daemon(cancel.clone()), watcher);
+        res.unwrap();
+
+        let state = engine.state.read().await;
+        let rep_blocks: Vec<&ThreatEvent> = state
+            .threats
+            .iter()
+            .filter(|t| t.threat_type == ThreatType::ReputationBlock)
+            .collect();
+        let ips: std::collections::BTreeSet<String> = rep_blocks
+            .iter()
+            .map(|t| t.source_ip.unwrap().to_string())
+            .collect();
+        assert_eq!(
+            ips,
+            ["198.51.100.52", "203.0.113.50"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        );
+        for t in &rep_blocks {
+            assert!(
+                t.auto_responded,
+                "ReputationBlock must go through respond()"
+            );
+            assert_eq!(
+                t.details.get("response_action").map(String::as_str),
+                Some("block")
+            );
+            assert!(t.description.contains("top signals"));
+        }
+        // The low-confidence events themselves were only alerted/logged.
+        let probe = state
+            .threats
+            .iter()
+            .find(|t| t.threat_type == ThreatType::ScannerProbe)
+            .expect("scanner_probe emitted");
+        assert_eq!(
+            probe.details.get("response_action").map(String::as_str),
+            Some("alert")
+        );
+        assert!(state
+            .threats
+            .iter()
+            .any(|t| t.threat_type == ThreatType::HttpAnomaly
+                && t.details.get("signal").map(String::as_str) == Some("http_444")));
+        let sfp = state
+            .threats
+            .iter()
+            .find(|t| t.threat_type == ThreatType::SensitiveFileProbe)
+            .expect("sensitive_file_probe emitted in the daemon path");
+        assert_eq!(
+            sfp.details.get("response_action").map(String::as_str),
+            Some("block")
+        );
+        // No reputation block for the real /console user or the direct-block IP.
+        let real: std::net::IpAddr = "198.51.100.53".parse().unwrap();
+        assert!(!state.threats.iter().any(|t| t.source_ip == Some(real)));
+        assert!(state.reputation.score(&real, Utc::now()) == 0.0);
+        // Scores were persisted on shutdown.
+        assert!(tmp.path().join("reputation.json").exists());
+    }
+
+    #[tokio::test]
     async fn test_engine_state_sharing() {
         let config = AegisConfig::default();
         let engine = Engine::new(config);
@@ -943,5 +1374,55 @@ mod tests {
 
         let state = engine.state.read().await;
         assert!(state.modules_run.contains("test_module"));
+    }
+
+    /// Counts scans; never reports threats.
+    struct CountingModule {
+        name: &'static str,
+        scans: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ScanModule for CountingModule {
+        fn name(&self) -> &str {
+            self.name
+        }
+        async fn scan(&self) -> Result<Vec<ThreatEvent>> {
+            self.scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_daemon_uses_per_module_scan_intervals() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (mut config, _tmp) = test_config();
+        config.general.modules.clear();
+        config.general.scan_intervals.insert("fast".into(), 1);
+        let mut engine = Engine::new(config);
+        let fast = Arc::new(AtomicUsize::new(0));
+        let slow = Arc::new(AtomicUsize::new(0));
+        engine.register_module(Box::new(CountingModule {
+            name: "fast",
+            scans: Arc::clone(&fast),
+        }));
+        // Unlisted module: falls back to the 60 s default.
+        engine.register_module(Box::new(CountingModule {
+            name: "slow",
+            scans: Arc::clone(&slow),
+        }));
+
+        let cancel = CancellationToken::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            stopper.cancel();
+        });
+        engine.run_daemon(cancel).await.unwrap();
+
+        // Ticks at t = 0, 1, 2 s.
+        let f = fast.load(Ordering::SeqCst);
+        assert!((2..=4).contains(&f), "fast module scanned {f} times");
+        assert_eq!(slow.load(Ordering::SeqCst), 1);
     }
 }

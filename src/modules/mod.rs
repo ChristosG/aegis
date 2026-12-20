@@ -8,6 +8,7 @@ pub mod enrichment;
 pub mod file_integrity;
 pub mod forensic;
 pub mod honeypot;
+pub mod kernel_guard;
 pub mod network;
 pub mod process;
 pub mod rootkit;
@@ -63,6 +64,17 @@ pub trait ScanModule: Send + Sync {
     /// Whether this module supports continuous watch mode.
     fn supports_watch(&self) -> bool {
         false
+    }
+}
+
+/// Log the end of a scan: `debug` when nothing was found (daemon scans run
+/// every few seconds, so an info line per scan floods journald), `info`
+/// when there are threats.
+pub fn log_scan_complete(module: &str, count: usize) {
+    if count == 0 {
+        tracing::debug!(module, count, "Scan complete");
+    } else {
+        tracing::info!(module, count, "Scan complete");
     }
 }
 

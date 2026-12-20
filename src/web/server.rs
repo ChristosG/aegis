@@ -90,6 +90,7 @@ pub async fn start_server(
         .route("/config", get(routes::config::config_page))
         .route("/logs", get(routes::logs::logs_page))
         .route("/web-rules", get(routes::web_rules::web_rules_page))
+        .route("/defense", get(routes::defense::defense_page))
         // Health check (no auth)
         .route("/health", get(routes::dashboard::health))
         // API routes
@@ -165,6 +166,11 @@ pub async fn start_server(
             "/api/web-rules/suggest",
             get(routes::web_rules::api_web_rules_suggest),
         )
+        .route(
+            "/api/abuseipdb",
+            get(routes::defense::api_abuseipdb_get).post(routes::defense::api_abuseipdb_update),
+        )
+        .route("/api/defense", get(routes::defense::api_defense))
         .layer(middleware::from_fn_with_state(ctx.clone(), auth_middleware))
         .layer(RateLimitLayer::new(is_localhost))
         .layer(cors)

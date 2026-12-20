@@ -1,5 +1,50 @@
 # Changelog
 
+## [4.0.0] - 2026-12-20 — "Hyper Defense"
+
+Built from an audit of 67 days of the production journal (2.8M lines) plus
+a week of nginx logs and 70 days of sshd records. Design: `docs/specs/2026-12-20-hyper-defense.md`.
+
+### Added
+- **nftset kernel firewall** (`firewall_backend = "auto"` picks it when nft works): one `inet aegis_hd`
+  table with timeout sets (kernel-managed expiry, no orphan rules), a `prerouting` guard that also covers
+  Docker-published ports, preemptive drop of high-weight threat-feed CIDRs, and kernel port-scan detection.
+  Legacy `AEGIS_BLOCK` iptables rules migrate automatically. Validated on a real kernel in an isolated netns.
+- **SSH via journald**: sshd logs only to the journal on modern Ubuntu, so v3 never saw SSH attacks.
+  Anchored, injection-proof parsing; `_UID=0` provenance; low-and-slow brute-force window (24h);
+  per-attempt `ssh_invalid_user` / `ssh_failed_auth` signals; successful logins mark an IP trusted for 30 days.
+- **Reputation engine** (`[reputation]`): weighted, decaying per-IP score across web, SSH, network and
+  threat-feed signals. Blocks at 100 via a `reputation_block` that goes through every normal safety check.
+  Calibrated on a week of real traffic: 85 scanners blocked, 0 of 41 legit clients.
+- **Web hardening**: URL normalization (multi-round percent-decoding), `sensitive_file_probe`
+  (`.env`, `.git/config`, keys, cloud-metadata SSRF), 404-burst / 444 signals, scanner User-Agent signal,
+  optional `$host` vhost field, status-aware probe matching (real apps under `/console` are not probes).
+- **nginx geo blocklist** (`[response.nginx_blocklist]`, opt-in): mirrors blocks to an nginx `geo` map so
+  attackers reaching CDN-proxied sites (Cloudflare + realip) are refused with 444.
+- **Verified crawlers**: Googlebot/Bingbot/etc. are exempt only after forward-confirmed reverse DNS;
+  Google Cloud customer VMs are no longer exempt.
+- **AbuseIPDB reporting** (`[abuseipdb]`, **off by default**) with a dashboard toggle on the new `/defense`
+  page (live kernel set sizes, reputation leaderboard, strike stats).
+- **Owner protection**: build-tool and interactive-session protection (exe-verified, comm-bound, not
+  for remote logind sessions) so `go test` binaries, vllm and editor shells are not killed.
+- `aegis config-upgrade` migrations, per-module scan intervals.
+
+### Changed
+- Direction-aware safety pin: `well_known_destinations` now only protects outbound threat types;
+  inbound scanners from cloud ranges are blockable. Cloudflare edges are never auto-blocked inbound.
+- Default overrides: `scanner_probe`, `port_scan` (SYN-only), `c2_beacon`, `syn_flood` → `alert`
+  (blocking now flows through reputation or verified evidence). `hidden_process` → `alert`.
+- New-outbound-destination noise (34K events / 67 days) demoted to info and filterable per trusted process.
+- Plain IPs in `whitelist` now work (previously only CIDRs matched).
+
+### Security
+- Spoofable evidence (SYN-only scans, SYN-flood sources, half-open connections) never leads to a block.
+- Addresses the kernel always passes (CGNAT, link-local, ULA, host networks) are refused rather than
+  "blocked" as a no-op.
+- Dashboard: same-origin + loopback-Host guards (DNS rebinding) on config writes, secret redaction
+  registry, 0600 atomic config writes, fixed allowlist for the nginx reload command.
+- Test builds never send desktop notifications or run firewall commands; fixtures use RFC 5737 IPs.
+
 ## [2.6.2] - 2026-05-09
 
 ### Fixed

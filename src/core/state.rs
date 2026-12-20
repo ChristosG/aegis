@@ -233,6 +233,10 @@ pub struct AppState {
     pub daemon_running: bool,
     /// Overall security posture assessment.
     pub posture: SecurityPosture,
+    /// v4 WP-C: per-IP decaying reputation scores. The daemon writes it
+    /// (`Engine::observe_reputation`); the dashboard reads `top_json()`.
+    #[serde(skip)]
+    pub reputation: crate::core::reputation::ReputationEngine,
 }
 
 impl Default for AppState {
@@ -249,6 +253,7 @@ impl Default for AppState {
             modules_run: HashSet::new(),
             daemon_running: false,
             posture: SecurityPosture::Secure,
+            reputation: Default::default(),
         }
     }
 }
@@ -261,6 +266,7 @@ impl AppState {
 
     /// Create a new AppState with the given configuration.
     pub fn with_config(config: AegisConfig) -> Self {
+        let reputation = crate::core::reputation::ReputationEngine::new(config.reputation.clone());
         Self {
             config,
             started_at: Utc::now(),
@@ -273,6 +279,7 @@ impl AppState {
             modules_run: HashSet::new(),
             daemon_running: false,
             posture: SecurityPosture::Secure,
+            reputation,
         }
     }
 
@@ -341,11 +348,24 @@ impl AppState {
 
     /// Remove expired block entries. Returns the number of entries removed.
     pub fn expire_blocks(&mut self) -> usize {
+        self.expire_blocks_collect().len()
+    }
+
+    /// Remove expired block entries and return their IPs, so the caller
+    /// can also remove them from the firewall (v4 F3 fix: expired blocks
+    /// used to stay in iptables forever).
+    pub fn expire_blocks_collect(&mut self) -> Vec<IpAddr> {
         let now = Utc::now();
-        let before = self.blocked_ips.len();
-        self.blocked_ips
-            .retain(|_, entry| entry.expires_at.is_none_or(|exp| now <= exp));
-        before - self.blocked_ips.len()
+        let expired: Vec<IpAddr> = self
+            .blocked_ips
+            .iter()
+            .filter(|(_, entry)| entry.expires_at.is_some_and(|exp| now > exp))
+            .map(|(ip, _)| *ip)
+            .collect();
+        for ip in &expired {
+            self.blocked_ips.remove(ip);
+        }
+        expired
     }
 
     /// Record that a module has been run.
@@ -404,7 +424,7 @@ impl AppState {
             }
         }
         let mut sorted: Vec<_> = ip_counts.into_iter().collect();
-        sorted.sort_by(|a, b| b.1.cmp(&a.1));
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
         sorted.truncate(limit);
         sorted
     }
@@ -587,6 +607,30 @@ mod tests {
         let removed = state.expire_blocks();
         assert_eq!(removed, 1);
         assert!(state.blocked_ips.is_empty());
+    }
+
+    #[test]
+    fn test_expire_blocks_collect_returns_only_expired_ips() {
+        let mut state = AppState::with_config(test_config());
+        let old: IpAddr = "203.0.113.1".parse().unwrap();
+        let fresh: IpAddr = "203.0.113.2".parse().unwrap();
+        let perm: IpAddr = "203.0.113.3".parse().unwrap();
+        for (ip, exp) in [
+            (old, Some(Utc::now() - chrono::Duration::minutes(1))),
+            (fresh, Some(Utc::now() + chrono::Duration::hours(1))),
+            (perm, None),
+        ] {
+            state.block_ip(BlockEntry {
+                ip,
+                reason: "t".into(),
+                blocked_at: Utc::now(),
+                expires_at: exp,
+                auto: true,
+            });
+        }
+        assert_eq!(state.expire_blocks_collect(), vec![old]);
+        assert_eq!(state.blocked_ips.len(), 2);
+        assert!(state.expire_blocks_collect().is_empty());
     }
 
     #[test]

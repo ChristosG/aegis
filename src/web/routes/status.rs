@@ -213,7 +213,7 @@ pub async fn status_page(State(ctx): State<AppContext>) -> Html<String> {
     }
 
     let mut top_ips_sorted: Vec<_> = top_ips.into_iter().collect();
-    top_ips_sorted.sort_by(|a, b| b.1.cmp(&a.1));
+    top_ips_sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
     top_ips_sorted.truncate(10);
 
     let mut top_ips_rows = String::new();

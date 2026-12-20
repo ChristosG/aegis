@@ -43,6 +43,11 @@ pub fn notify_action_taken(event: &ThreatEvent, action: &ResponseAction) -> bool
     if !notable {
         return false;
     }
+    // Hermetic tests: never spawn notify-send from `cargo test` (it would
+    // pop real notifications in the developer's desktop session).
+    if cfg!(test) {
+        return false;
+    }
 
     let summary = format!("Aegis: {} {}", action, event.threat_type);
     let body = build_body(event, action);

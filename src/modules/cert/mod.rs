@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::config::schema::CertConfig;
 use crate::core::threat::{ThreatEvent, ThreatSeverity, ThreatType};
@@ -46,11 +46,21 @@ impl CertModule {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-        let config = Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth(),
-        );
+        // rustls >= 0.23.3x deprecates the implicit-provider `builder()`;
+        // use the process default provider if one is installed, else the
+        // crate's aws-lc-rs default (rustls' default feature).
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        let config = match rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+        {
+            Ok(b) => Arc::new(b.with_root_certificates(root_store).with_no_client_auth()),
+            Err(e) => {
+                warn!(domain = %domain, error = %e, "TLS provider setup failed");
+                return None;
+            }
+        };
 
         let server_name = match rustls::pki_types::ServerName::try_from(host.to_string()) {
             Ok(n) => n,
@@ -143,7 +153,7 @@ impl ScanModule for CertModule {
     }
 
     async fn scan(&self) -> Result<Vec<ThreatEvent>> {
-        info!("Running TLS certificate check");
+        debug!("Running TLS certificate check");
         let mut threats = Vec::new();
 
         for domain in &self.config.domains {
@@ -152,7 +162,7 @@ impl ScanModule for CertModule {
             }
         }
 
-        info!(count = threats.len(), "Certificate check complete");
+        super::log_scan_complete("cert", threats.len());
         Ok(threats)
     }
 

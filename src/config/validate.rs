@@ -47,8 +47,88 @@ pub fn validate_config(config: &AegisConfig) -> ValidationResult {
     validate_honeypot(config, &mut result);
     // Dashboard (if present in config)
     validate_dashboard(config, &mut result);
+    // AbuseIPDB reporting (opt-in)
+    validate_abuseipdb(config, &mut result);
 
     result
+}
+
+/// Lenient AbuseIPDB key format check: real keys are 80 hex chars, but we
+/// accept 20..=128 ASCII alphanumerics so a future format change does not
+/// lock users out.
+pub fn is_plausible_abuseipdb_key(key: &str) -> bool {
+    (20..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn validate_abuseipdb(config: &AegisConfig, result: &mut ValidationResult) {
+    let cfg = &config.abuseipdb;
+    if !cfg.enabled {
+        return;
+    }
+    let env_key = std::env::var("AEGIS_ABUSEIPDB_KEY")
+        .ok()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    let key = env_key.unwrap_or_else(|| cfg.api_key.trim().to_string());
+    if key.is_empty() {
+        result.errors.push(
+            "[abuseipdb] Reporting enabled but api_key is empty (set it or AEGIS_ABUSEIPDB_KEY)"
+                .to_string(),
+        );
+    } else if !is_plausible_abuseipdb_key(&key) {
+        // Never echo the key itself.
+        result.errors.push(format!(
+            "[abuseipdb] api_key does not look valid (expected 20-128 alphanumeric characters, got {})",
+            key.len()
+        ));
+    }
+    if ThreatSeverity::from_str_loose(&cfg.min_severity).is_none() {
+        result.errors.push(format!(
+            "[abuseipdb] Invalid min_severity: '{}'",
+            cfg.min_severity
+        ));
+    }
+    if cfg.daily_limit == 0 {
+        result
+            .errors
+            .push("[abuseipdb] daily_limit must be greater than 0".to_string());
+    }
+    if cfg.cooldown_minutes < 15 {
+        result.warnings.push(format!(
+            "[abuseipdb] cooldown_minutes = {} is below AbuseIPDB's 15-minute per-IP limit; duplicates will be rejected",
+            cfg.cooldown_minutes
+        ));
+    }
+    const SPOOFABLE_OR_INDIRECT: &[&str] = &[
+        "port_scan",
+        "syn_flood",
+        "threat_intel_match",
+        "tor_exit",
+        "c2_beacon",
+        "suspicious_connection",
+        "new_outbound_destination",
+    ];
+    for t in &cfg.report_threat_types {
+        if SPOOFABLE_OR_INDIRECT.contains(&t.trim()) {
+            result.warnings.push(format!(
+                "[abuseipdb] report_threat_types includes '{}', which may be spoofed or not an observed inbound attack; reports could hit innocent IPs",
+                t
+            ));
+        }
+    }
+    if cfg.report_threat_types.is_empty() {
+        result.warnings.push(
+            "[abuseipdb] report_threat_types is empty, so nothing will be reported".to_string(),
+        );
+    }
+    for (key, cats) in &cfg.categories {
+        if cats.is_empty() || cats.iter().any(|c| !(1..=23).contains(c)) {
+            result.errors.push(format!(
+                "[abuseipdb] categories.{} must be a non-empty list of ids 1-23",
+                key
+            ));
+        }
+    }
 }
 
 fn validate_general(config: &AegisConfig, result: &mut ValidationResult) {
@@ -76,6 +156,31 @@ fn validate_general(config: &AegisConfig, result: &mut ValidationResult) {
                 valid_modules.join(", ")
             ));
         }
+    }
+
+    let mut intervals: Vec<_> = config.general.scan_intervals.iter().collect();
+    intervals.sort();
+    for (module, secs) in intervals {
+        if *secs < 1 {
+            result.errors.push(format!(
+                "[general.scan_intervals] '{}' = {}: minimum is 1 second",
+                module, secs
+            ));
+        }
+        if module != "default" && !valid_modules.contains(&module.as_str()) {
+            result.warnings.push(format!(
+                "[general.scan_intervals] Unknown module '{}' (ignored)",
+                module
+            ));
+        }
+    }
+
+    if config.general.config_version < crate::config::schema::CURRENT_CONFIG_VERSION {
+        result.warnings.push(format!(
+            "[general] config_version {} is older than {}: run 'sudo aegis config-upgrade'",
+            config.general.config_version,
+            crate::config::schema::CURRENT_CONFIG_VERSION
+        ));
     }
 
     let valid_levels = ["trace", "debug", "info", "warn", "error"];
@@ -131,6 +236,14 @@ fn validate_network(config: &AegisConfig, result: &mut ValidationResult) {
                 "[network] known_outbound_ports contains port 0, which is invalid".to_string(),
             );
         }
+    }
+    // v4 WP-D: new_outbound_alert_severity must be a known severity.
+    if ThreatSeverity::from_str_loose(&config.network.new_outbound_alert_severity).is_none() {
+        result.errors.push(format!(
+            "[network] new_outbound_alert_severity '{}' is invalid; expected one of \
+             info, low, medium, high, critical",
+            config.network.new_outbound_alert_severity
+        ));
     }
     // v2.6.1: validate excluded_destinations CIDRs and refuse public ranges.
     // This list is meant for "obviously not a remote attacker" address space
@@ -188,6 +301,17 @@ fn validate_process(config: &AegisConfig, result: &mut ValidationResult) {
             ));
         }
     }
+    // v4 WP-D: benign_exec_patterns must be valid regexes. An invalid entry
+    // is skipped at runtime, which would silently re-enable kills of the
+    // binaries it was meant to exempt.
+    for pat in &config.process.benign_exec_patterns {
+        if let Err(e) = regex::Regex::new(pat) {
+            result.errors.push(format!(
+                "[process] benign_exec_patterns entry '{}' is not a valid regex: {}",
+                pat, e
+            ));
+        }
+    }
     // v2.6.2: dev_parent_allowlist must be process basenames, not paths.
     // A path-like entry would never match `parent_name` (which comes from
     // /proc/[pid]/comm and is a basename) and would silently disable the
@@ -229,6 +353,15 @@ fn validate_auth(config: &AegisConfig, result: &mut ValidationResult) {
             "[auth] brute_force_threshold is 0, brute force detection effectively disabled"
                 .to_string(),
         );
+    }
+    if !matches!(
+        config.auth.journald.trim().to_ascii_lowercase().as_str(),
+        "auto" | "on" | "off" | "true" | "false" | "yes" | "no" | "always" | "never" | ""
+    ) {
+        result.warnings.push(format!(
+            "[auth] journald = '{}' is not one of auto|on|off; using auto",
+            config.auth.journald
+        ));
     }
     for lp in &config.auth.log_paths {
         let path = Path::new(lp);
@@ -338,13 +471,45 @@ fn validate_response(config: &AegisConfig, result: &mut ValidationResult) {
     if !config.response.enabled {
         return;
     }
-    let valid_backends = ["iptables", "nftables", "ufw"];
+    let valid_backends = ["auto", "nftset", "iptables", "nftables", "ufw"];
     if !valid_backends.contains(&config.response.firewall_backend.as_str()) {
         result.errors.push(format!(
             "[response] Invalid firewall_backend: '{}'. Valid: {}",
             config.response.firewall_backend,
             valid_backends.join(", ")
         ));
+    }
+    if !matches!(
+        config.response.port_scan_kernel_action.as_str(),
+        "alert" | "block"
+    ) {
+        result.errors.push(format!(
+            "[response] Invalid port_scan_kernel_action: '{}'. Valid: alert, block",
+            config.response.port_scan_kernel_action
+        ));
+    }
+
+    let nb = &config.response.nginx_blocklist;
+    if nb.enabled {
+        use crate::response::nginx_blocklist as nbl;
+        if !nbl::blocklist_path_allowed(&nb.path) {
+            result.errors.push(format!(
+                "[response.nginx_blocklist] path '{}' not allowed: must be an absolute .conf file under {}",
+                nb.path,
+                nbl::ALLOWED_PATH_DIRS.join(" or ")
+            ));
+        }
+        if !nbl::reload_command_allowed(&nb.reload_command) {
+            result.errors.push(format!(
+                "[response.nginx_blocklist] reload_command {:?} not allowed. Allowed: {}",
+                nb.reload_command,
+                nbl::ALLOWED_RELOAD_COMMANDS
+                    .iter()
+                    .map(|c| format!("{:?}", c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
     }
 
     if Scheduler::parse_duration(&config.response.default_block_duration).is_err() {
@@ -604,6 +769,47 @@ mod tests {
     }
 
     #[test]
+    fn test_shipped_toml_matches_wpd_defaults() {
+        let shipped: AegisConfig = toml::from_str(include_str!("../../aegis.toml")).unwrap();
+        let d = AegisConfig::default();
+        assert_eq!(
+            shipped.process.benign_exec_patterns,
+            d.process.benign_exec_patterns
+        );
+        assert!(shipped.process.protect_user_sessions);
+        assert_eq!(
+            shipped.network.new_outbound_ignore_processes,
+            d.network.new_outbound_ignore_processes
+        );
+        assert_eq!(shipped.network.new_outbound_alert_severity, "info");
+        assert_eq!(
+            shipped
+                .response
+                .overrides
+                .get("hidden_process")
+                .map(String::as_str),
+            Some("alert")
+        );
+        assert!(validate_config(&shipped).errors.is_empty());
+    }
+
+    #[test]
+    fn test_wpd_invalid_benign_pattern_and_severity() {
+        let mut config = AegisConfig::default();
+        config.process.benign_exec_patterns.push("([".into());
+        config.network.new_outbound_alert_severity = "loud".into();
+        let result = validate_config(&config);
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.contains("benign_exec_patterns")));
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.contains("new_outbound_alert_severity")));
+    }
+
+    #[test]
     fn test_invalid_module_name() {
         let mut config = AegisConfig::default();
         config
@@ -626,11 +832,114 @@ mod tests {
     }
 
     #[test]
+    fn test_scan_intervals_validation() {
+        let mut config = AegisConfig::default();
+        assert!(validate_config(&config).errors.is_empty());
+        config.general.scan_intervals.insert("web".into(), 0);
+        config.general.scan_intervals.insert("bogus".into(), 5);
+        let result = validate_config(&config);
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.contains("scan_intervals") && e.contains("'web'")));
+        assert!(result.warnings.iter().any(|w| w.contains("'bogus'")));
+        // The engine never sees a zero period even when validation fails.
+        assert_eq!(
+            config.general.scan_interval_for("web"),
+            std::time::Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn test_scan_interval_defaults_and_fallbacks() {
+        use std::time::Duration;
+        let d = AegisConfig::default();
+        let g = &d.general;
+        assert_eq!(g.scan_interval_for("auth"), Duration::from_secs(2));
+        assert_eq!(g.scan_interval_for("web"), Duration::from_secs(2));
+        assert_eq!(g.scan_interval_for("network"), Duration::from_secs(15));
+        assert_eq!(g.scan_interval_for("process"), Duration::from_secs(15));
+        assert_eq!(g.scan_interval_for("threat_intel"), Duration::from_secs(30));
+        assert_eq!(g.scan_interval_for("anomaly"), Duration::from_secs(60));
+        assert_eq!(g.scan_interval_for("cert"), Duration::from_secs(60));
+
+        // A partial table overrides only what it lists.
+        let partial: AegisConfig =
+            toml::from_str("[general.scan_intervals]\nweb = 5\ndefault = 120\n").unwrap();
+        let g = &partial.general;
+        assert_eq!(g.scan_interval_for("web"), Duration::from_secs(5));
+        assert_eq!(g.scan_interval_for("auth"), Duration::from_secs(2));
+        assert_eq!(g.scan_interval_for("cert"), Duration::from_secs(120));
+
+        // Shipped file and Default agree.
+        let shipped: AegisConfig = toml::from_str(include_str!("../../aegis.toml")).unwrap();
+        assert_eq!(shipped.general.scan_intervals, d.general.scan_intervals);
+        assert_eq!(
+            shipped.general.config_version,
+            crate::config::schema::CURRENT_CONFIG_VERSION
+        );
+    }
+
+    #[test]
+    fn test_config_version_absent_is_legacy() {
+        let legacy: AegisConfig = toml::from_str("[general]\nlog_level = \"info\"\n").unwrap();
+        assert_eq!(legacy.general.config_version, 0);
+        assert!(validate_config(&legacy)
+            .warnings
+            .iter()
+            .any(|w| w.contains("config-upgrade")));
+        assert_eq!(
+            AegisConfig::default().general.config_version,
+            crate::config::schema::CURRENT_CONFIG_VERSION
+        );
+    }
+
+    #[test]
     fn test_invalid_firewall_backend() {
         let mut config = AegisConfig::default();
         config.response.firewall_backend = "pf".to_string();
         let result = validate_config(&config);
         assert!(result.errors.iter().any(|e| e.contains("firewall_backend")));
+    }
+
+    #[test]
+    fn test_port_scan_kernel_action_values() {
+        for (v, ok) in [("alert", true), ("block", true), ("kill", false)] {
+            let mut config = AegisConfig::default();
+            config.response.port_scan_kernel_action = v.to_string();
+            let bad = validate_config(&config)
+                .errors
+                .iter()
+                .any(|e| e.contains("port_scan_kernel_action"));
+            assert_eq!(!bad, ok, "{v}");
+        }
+    }
+
+    #[test]
+    fn test_v4_firewall_backends_are_valid() {
+        for backend in ["auto", "nftset", "iptables", "nftables", "ufw"] {
+            let mut config = AegisConfig::default();
+            config.response.firewall_backend = backend.to_string();
+            let result = validate_config(&config);
+            assert!(
+                !result.errors.iter().any(|e| e.contains("firewall_backend")),
+                "{backend} rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_shipped_config_parses_with_v4_response_keys() {
+        let config: AegisConfig = toml::from_str(include_str!("../../aegis.toml")).unwrap();
+        assert_eq!(config.response.firewall_backend, "auto");
+        assert!(config.response.preemptive_feed_block);
+        assert_eq!(config.response.preemptive_min_weight, 90);
+        assert_eq!(config.response.port_scan_distinct_ports, 15);
+        assert!(config
+            .response
+            .inbound_never_block
+            .iter()
+            .any(|c| c == "2606:4700::/32"));
     }
 
     #[test]
@@ -681,5 +990,69 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.contains("Webhook enabled but URL")));
+    }
+
+    #[test]
+    fn test_abuseipdb_disabled_never_errors() {
+        let mut config = AegisConfig::default();
+        config.abuseipdb.api_key = "bad key!".into();
+        config.abuseipdb.min_severity = "bogus".into();
+        let result = validate_config(&config);
+        assert!(!result.errors.iter().any(|e| e.contains("[abuseipdb]")));
+    }
+
+    #[test]
+    fn test_abuseipdb_key_format() {
+        assert!(is_plausible_abuseipdb_key(&"a1".repeat(40)));
+        assert!(is_plausible_abuseipdb_key(&"x".repeat(20)));
+        assert!(!is_plausible_abuseipdb_key(&"x".repeat(19)));
+        assert!(!is_plausible_abuseipdb_key(&"x".repeat(129)));
+        assert!(!is_plausible_abuseipdb_key("abcdefghijklmnopqrst-uvw"));
+        assert!(!is_plausible_abuseipdb_key(""));
+    }
+
+    #[test]
+    fn test_abuseipdb_enabled_validation() {
+        // Only meaningful when the env override is absent.
+        if std::env::var("AEGIS_ABUSEIPDB_KEY").is_ok() {
+            return;
+        }
+        let mut config = AegisConfig::default();
+        config.abuseipdb.enabled = true;
+        let result = validate_config(&config);
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.contains("[abuseipdb]") && e.contains("api_key is empty")));
+
+        config.abuseipdb.api_key = "short".into();
+        let result = validate_config(&config);
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.contains("does not look valid") && !e.contains("short")));
+
+        config.abuseipdb.api_key = "0123456789abcdef".repeat(5);
+        config
+            .abuseipdb
+            .categories
+            .insert("port_scan".into(), vec![99]);
+        config.abuseipdb.cooldown_minutes = 5;
+        let result = validate_config(&config);
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.contains("categories.port_scan")));
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.contains("cooldown_minutes")));
+
+        config
+            .abuseipdb
+            .categories
+            .insert("port_scan".into(), vec![14]);
+        let result = validate_config(&config);
+        assert!(!result.errors.iter().any(|e| e.contains("[abuseipdb]")));
     }
 }

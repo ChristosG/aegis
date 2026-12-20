@@ -66,56 +66,10 @@ const VALID_MODULES: &[&str] = &[
 
 // ─── Existing endpoints ───────────────────────────────────────────────────────
 
-/// Return sanitized config (masks sensitive fields).
+/// Return sanitized config: every secret field is masked via the shared
+/// redaction helper (see `crate::config::redact::SECRET_PATHS`).
 pub async fn api_config(State(ctx): State<AppContext>) -> Json<serde_json::Value> {
-    let config = &*ctx.config;
-    let mut config_json = serde_json::to_value(config).unwrap_or(serde_json::json!({}));
-
-    // Sanitize sensitive fields
-    if let Some(obj) = config_json.as_object_mut() {
-        if let Some(alerting) = obj.get_mut("alerting").and_then(|a| a.as_object_mut()) {
-            if let Some(email) = alerting.get_mut("email").and_then(|e| e.as_object_mut()) {
-                if email.contains_key("smtp_password") {
-                    email.insert("smtp_password".to_string(), serde_json::json!("***"));
-                }
-            }
-            if let Some(telegram) = alerting.get_mut("telegram").and_then(|t| t.as_object_mut()) {
-                if telegram.contains_key("bot_token") {
-                    telegram.insert("bot_token".to_string(), serde_json::json!("***"));
-                }
-            }
-            if let Some(slack) = alerting.get_mut("slack").and_then(|s| s.as_object_mut()) {
-                if let Some(url) = slack.get("webhook_url").and_then(|u| u.as_str()) {
-                    if !url.is_empty() {
-                        slack.insert("webhook_url".to_string(), serde_json::json!("***"));
-                    }
-                }
-            }
-            if let Some(webhook) = alerting.get_mut("webhook").and_then(|w| w.as_object_mut()) {
-                if let Some(url) = webhook.get("url").and_then(|u| u.as_str()) {
-                    if !url.is_empty() {
-                        webhook.insert("url".to_string(), serde_json::json!("***"));
-                    }
-                }
-            }
-        }
-        // Mask GeoIP license key
-        if let Some(response) = obj.get_mut("response").and_then(|r| r.as_object_mut()) {
-            if let Some(geoip) = response.get_mut("geoip").and_then(|g| g.as_object_mut()) {
-                if let Some(key) = geoip.get("maxmind_license_key").and_then(|k| k.as_str()) {
-                    if !key.is_empty() {
-                        geoip.insert("maxmind_license_key".to_string(), serde_json::json!("***"));
-                    }
-                }
-            }
-        }
-        // Mask dashboard token file path
-        if let Some(dashboard) = obj.get_mut("dashboard").and_then(|d| d.as_object_mut()) {
-            dashboard.remove("token_file");
-        }
-    }
-
-    Json(config_json)
+    Json(crate::config::redact::redacted_config_json(&ctx.config))
 }
 
 /// Render config page — minimal skeleton, JS builds editable forms via /api/config.
@@ -157,9 +111,34 @@ pub struct ConfigUpdateRequest {
 
 /// POST /api/config — Update a config section.
 pub async fn api_config_update(
-    State(_ctx): State<AppContext>,
+    State(ctx): State<AppContext>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<ConfigUpdateRequest>,
 ) -> Json<serde_json::Value> {
+    // Same CSRF / DNS-rebinding guards as the AbuseIPDB settings endpoint:
+    // this handler rewrites the root-owned daemon config.
+    if !crate::web::routes::defense::is_same_origin(&headers)
+        || !crate::web::routes::defense::host_allowed(&headers, &ctx.config.dashboard.bind)
+    {
+        return Json(serde_json::json!({
+            "status": "error",
+            "message": "Cross-origin or unexpected Host: request refused"
+        }));
+    }
+    // Keys are single TOML keys; nested tables are edited via `section`.
+    // Reject anything that isn't a plain identifier so a key can never be
+    // smuggled into a sub-table that isn't on ALLOWED_SECTIONS (e.g.
+    // response.nginx_blocklist, whose reload command runs as root).
+    if let Some(bad) = payload
+        .updates
+        .keys()
+        .find(|k| k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        return Json(serde_json::json!({
+            "status": "error",
+            "message": format!("Invalid key: '{}'", bad)
+        }));
+    }
     // Validate section name (static list + dynamic threat_intel.feeds.*)
     let is_feed_section = payload.section.starts_with("threat_intel.feeds.");
     if !ALLOWED_SECTIONS.contains(&payload.section.as_str()) && !is_feed_section {
@@ -229,7 +208,7 @@ pub async fn api_config_update(
     // Apply updates
     for (key, val) in &payload.updates {
         // Skip masked secrets sent back unchanged
-        if val.as_str() == Some("***") {
+        if val.as_str().is_some_and(crate::config::redact::is_mask) {
             continue;
         }
 

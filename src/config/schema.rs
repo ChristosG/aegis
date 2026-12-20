@@ -26,6 +26,12 @@ pub struct AegisConfig {
     pub enrichment: EnrichmentConfig,
     pub audit: AuditConfig,
     pub forensic: ForensicConfig,
+    /// v4 WP-C: per-IP decaying reputation score (`[reputation]`).
+    #[serde(default)]
+    pub reputation: ReputationConfig,
+    /// Optional AbuseIPDB reporting of blocked attackers (opt-in, default off).
+    #[serde(default)]
+    pub abuseipdb: AbuseIpdbConfig,
     #[cfg(feature = "tls-fingerprint")]
     #[serde(default)]
     pub tls_fingerprint: TlsFingerprintConfig,
@@ -51,6 +57,79 @@ pub struct GeneralConfig {
     /// Set to "0s" to disable deduplication entirely.
     #[serde(default = "default_dedup_ttl")]
     pub dedup_ttl: String,
+    /// Schema version of the config file, maintained by `aegis config-upgrade`.
+    /// A file without the key is a legacy (pre-v4) config and deserializes
+    /// as 0; `Default` (no file at all) is [`CURRENT_CONFIG_VERSION`].
+    #[serde(default = "legacy_config_version")]
+    pub config_version: u32,
+    /// Daemon scan interval in seconds per non-watch module (module name ->
+    /// seconds, minimum 1). The key `default` sets the fallback for modules
+    /// not listed. Missing entries use [`default_scan_interval_secs`].
+    #[serde(default = "default_scan_intervals")]
+    pub scan_intervals: HashMap<String, u64>,
+}
+
+/// Config schema version written by this release's `config-upgrade`.
+pub const CURRENT_CONFIG_VERSION: u32 = 4;
+
+fn legacy_config_version() -> u32 {
+    0
+}
+
+/// Fallback scan interval for modules without a built-in or configured one.
+pub const DEFAULT_SCAN_INTERVAL_SECS: u64 = 60;
+
+/// Built-in daemon scan interval (seconds) for a module. Log-tailing
+/// modules (auth, web) poll fast because they only read bytes appended
+/// since the last scan; /proc walkers are slower.
+pub fn default_scan_interval_secs(module: &str) -> u64 {
+    match module {
+        "auth" | "web" => 2,
+        "network" | "process" => 15,
+        "threat_intel" => 30,
+        "anomaly" => 60,
+        _ => DEFAULT_SCAN_INTERVAL_SECS,
+    }
+}
+
+fn default_scan_intervals() -> HashMap<String, u64> {
+    [
+        "auth",
+        "web",
+        "network",
+        "process",
+        "threat_intel",
+        "anomaly",
+    ]
+    .iter()
+    .map(|m| (m.to_string(), default_scan_interval_secs(m)))
+    .chain(std::iter::once((
+        "default".to_string(),
+        DEFAULT_SCAN_INTERVAL_SECS,
+    )))
+    .collect()
+}
+
+impl GeneralConfig {
+    /// Effective daemon scan interval for `module`: the configured value,
+    /// else the built-in per-module default, else the configured `default`
+    /// key, else 60 s. Never below 1 s (a zero period would panic tokio).
+    pub fn scan_interval_for(&self, module: &str) -> std::time::Duration {
+        let builtin = match module {
+            "auth" | "web" | "network" | "process" | "threat_intel" | "anomaly" => {
+                Some(default_scan_interval_secs(module))
+            }
+            _ => None,
+        };
+        let secs = self
+            .scan_intervals
+            .get(module)
+            .copied()
+            .or(builtin)
+            .or_else(|| self.scan_intervals.get("default").copied())
+            .unwrap_or(DEFAULT_SCAN_INTERVAL_SECS);
+        std::time::Duration::from_secs(secs.max(1))
+    }
 }
 
 fn default_dedup_ttl() -> String {
@@ -197,6 +276,10 @@ fn default_zero_tolerance_threats() -> Vec<String> {
         "path_traversal".into(),
         "sqli_attempt".into(),
         "reverse_shell".into(),
+        // sensitive_file_probe is deliberately NOT zero-tolerance: a
+        // malicious page can make a visitor's browser request /.env
+        // (`<img src=...>`), so a single hit gets a normal (timed, strike
+        // counted) block rather than a permaban of a possibly innocent IP.
     ]
 }
 
@@ -229,6 +312,8 @@ impl Default for GeneralConfig {
             log_level: "info".into(),
             data_dir: "~/.aegis".into(),
             dedup_ttl: default_dedup_ttl(),
+            config_version: CURRENT_CONFIG_VERSION,
+            scan_intervals: default_scan_intervals(),
         }
     }
 }
@@ -313,6 +398,75 @@ pub struct NetworkConfig {
     /// logged and skipped.
     #[serde(default = "default_excluded_destinations")]
     pub excluded_destinations: Vec<String>,
+    /// v4 WP-D: process names (from `/proc/<pid>/comm`, case-insensitive)
+    /// whose new outbound destinations never produce a "New Outbound
+    /// Destination" event. An entry ending in `*` is a prefix match
+    /// (`guardian-*` matches `guardian-2.10.8`). The ignore applies only
+    /// when the process's executable is a root-owned system binary whose
+    /// basename matches the comm (or an entry) and is not an interpreter
+    /// or loader (comm is spoofable). Production showed ~34K of
+    /// these events per two months from browsers, IDEs and chat apps.
+    /// Only the new-outbound detector honours this list: C2 beacon,
+    /// suspicious-outbound and threat-intel checks still see these processes.
+    #[serde(default = "default_new_outbound_ignore_processes")]
+    pub new_outbound_ignore_processes: Vec<String>,
+    /// v4 WP-D: severity of "New Outbound Destination" events for processes
+    /// that are not ignored. One of info, low, medium, high, critical.
+    /// Default "info" (record only).
+    #[serde(default = "default_new_outbound_alert_severity")]
+    pub new_outbound_alert_severity: String,
+}
+
+/// v4 WP-D default for `NetworkConfig::new_outbound_ignore_processes`:
+/// browsers, IDEs, chat apps, container daemons, package managers and the
+/// maintainer's own long-running tools. Generic interpreters (python3, node)
+/// are deliberately absent: their first contact with a new host is one of
+/// the few signals left for a script-based implant.
+pub fn default_new_outbound_ignore_processes() -> Vec<String> {
+    [
+        // Browsers (comm is truncated to 15 chars by the kernel).
+        "chrome*",
+        "chromium*",
+        "firefox*",
+        "brave*",
+        "msedge",
+        "opera",
+        "vivaldi*",
+        // IDEs / AI coding tools.
+        "code",
+        "code-insiders",
+        "cursor",
+        "zed",
+        "claude",
+        // Chat / media apps.
+        "viber",
+        "slack",
+        "discord",
+        "telegram-deskto",
+        "signal-desktop",
+        "teams*",
+        "zoom",
+        "thunderbird",
+        "spotify",
+        "steam*",
+        // Container / system daemons.
+        "dockerd",
+        "containerd",
+        "docker-proxy",
+        "snapd",
+        "ollama",
+        // Maintainer's own tools.
+        "guardian-*",
+        "pm-bot*",
+        "pm-dash*",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn default_new_outbound_alert_severity() -> String {
+    "info".into()
 }
 
 /// Default loopback + link-local CIDRs that are excluded from network
@@ -384,6 +538,8 @@ impl Default for NetworkConfig {
             c2_beacon_max_keys: default_c2_beacon_max_keys(),
             c2_beacon_max_samples_per_key: default_c2_beacon_max_samples_per_key(),
             excluded_destinations: default_excluded_destinations(),
+            new_outbound_ignore_processes: default_new_outbound_ignore_processes(),
+            new_outbound_alert_severity: default_new_outbound_alert_severity(),
         }
     }
 }
@@ -415,6 +571,53 @@ pub struct ProcessConfig {
     /// in environments where dev-tool processes shouldn't be running.
     #[serde(default)]
     pub strict_under_dev_tools: bool,
+    /// v4 WP-D: regexes matched against a process's executable path
+    /// (` (deleted)` suffix stripped) for build/test artefacts such as
+    /// `go test` binaries in `/tmp/go-build*/`. Because /tmp is
+    /// world-writable a path match alone proves nothing: the binary is
+    /// treated as a build artefact only if (i) the process is root or a
+    /// login user, (ii) the binary AND its directory are owned by the
+    /// process uid, and (iii) a build tool (go, cargo, rustc, pytest, bazel,
+    /// nix) is an ancestor whose exe basename matches its comm and whose
+    /// exe is a root-owned system binary or, owned by the same uid, lives in
+    /// ~/.cargo/bin, ~/.rustup/toolchains, ~/go, ~/sdk or ~/.local/go. Verified artefacts produce an Info, log-only
+    /// event tagged `benign_build_artifact: true`; anything else is checked
+    /// normally. Invalid regexes are rejected by config validation and
+    /// skipped at runtime.
+    #[serde(default = "default_benign_exec_patterns")]
+    pub benign_exec_patterns: Vec<String>,
+    /// v4 WP-D: never auto-kill a login user's (UID_MIN <= uid <= UID_MAX
+    /// from /etc/login.defs) suspicious-binary process that descends from an
+    /// interactive session (gnome-session, gnome-shell, plasmashell, tmux,
+    /// screen, code, claude, cursor, terminal emulators). A session ancestor
+    /// only counts if its executable is a root-owned system binary whose
+    /// basename matches its comm (comm can be spoofed) and is not an
+    /// interpreter. Any sshd ancestor anywhere in the chain disables the
+    /// protection (stolen credentials must not buy it), and
+    /// `systemd --user` is not a session (`systemd-run --user`). Reverse
+    /// shells and crypto miners are high-confidence and stay kill-bound.
+    /// The detection still fires but is demoted to Medium/alert with
+    /// `protected_user_session: true`.
+    #[serde(default = "default_true")]
+    pub protect_user_sessions: bool,
+}
+
+/// v4 WP-D default for `ProcessConfig::benign_exec_patterns`.
+pub fn default_benign_exec_patterns() -> Vec<String> {
+    [
+        r"^/tmp/go-build\d+/",
+        r"^/tmp/\.mount_",
+        r"^/tmp/cargo-install",
+        r"^/tmp/rustc",
+        r"^/tmp/pytest-of-",
+        r"^/tmp/nix-build-",
+        r"^/tmp/bazel",
+        r"^/tmp/\.org\.chromium\.",
+        r"^/tmp/tmp\w+/target/(debug|release)/",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 /// v2.6.2 default list of interactive dev-tool process names whose child
@@ -443,6 +646,21 @@ pub fn default_dev_parent_allowlist() -> Vec<String> {
         "fleet".into(),
         "rider".into(),
         "pycharm".into(),
+        // v4 WP-D: compile-time build tools. Test suites they spawn
+        // routinely open loopback sockets and probe ports.
+        //
+        // Deliberately NOT listed: node, npm, pnpm, yarn, bun, deno, python.
+        // Those are *server runtimes* — production web apps (Next.js under
+        // pm2/systemd, etc.) run beneath them, and a web RCE that spawns a
+        // reverse shell must stay Critical rather than being demoted.
+        "go".into(),
+        "cargo".into(),
+        "rustc".into(),
+        "make".into(),
+        "cmake".into(),
+        "ninja".into(),
+        "gradle".into(),
+        "mvn".into(),
     ]
 }
 
@@ -472,6 +690,8 @@ impl Default for ProcessConfig {
             detect_reverse_shells: true,
             dev_parent_allowlist: default_dev_parent_allowlist(),
             strict_under_dev_tools: false,
+            benign_exec_patterns: default_benign_exec_patterns(),
+            protect_user_sessions: true,
         }
     }
 }
@@ -532,6 +752,23 @@ pub struct AuthConfig {
     pub alert_new_ip: bool,
     /// Auth log files to monitor.
     pub log_paths: Vec<String>,
+    /// v4 (WP-B): stream sshd events from journald in real time.
+    /// `"auto"` (use it when the `journalctl` binary exists), `"on"`, or `"off"`.
+    /// The file sources in `log_paths` keep running either way.
+    pub journald: String,
+    /// journalctl match expressions (`FIELD=value`). They are joined with `+`
+    /// (logical OR) on the journalctl command line.
+    pub journald_matches: Vec<String>,
+    /// An `Accepted ...` login from a public IP marks that IP trusted for this
+    /// many days (never auto-blocked). Loopback and private IPs never become
+    /// trusted. 0 disables the feature.
+    pub trust_successful_logins_days: u64,
+    /// Low-and-slow brute force: weighted attempts per IP within
+    /// `slow_brute_force_window` (attempts against invalid/disallowed users
+    /// or root weigh 2). 0 disables.
+    pub slow_brute_force_threshold: u32,
+    /// Window for the low-and-slow detector ("24h", "2d", "3600s", ...).
+    pub slow_brute_force_window: String,
 }
 
 impl Default for AuthConfig {
@@ -543,6 +780,11 @@ impl Default for AuthConfig {
             alert_root_login: true,
             alert_new_ip: true,
             log_paths: vec!["/var/log/auth.log".into(), "/var/log/secure".into()],
+            journald: "auto".into(),
+            journald_matches: vec!["_COMM=sshd".into(), "_COMM=sshd-session".into()],
+            trust_successful_logins_days: 30,
+            slow_brute_force_threshold: 8,
+            slow_brute_force_window: "24h".into(),
         }
     }
 }
@@ -562,6 +804,10 @@ pub struct WebConfig {
     pub detect_path_traversal: bool,
     /// Detect known vulnerability scanners.
     pub detect_scanners: bool,
+    /// v4 WP-C: detect requests for credential/config files and cloud
+    /// metadata endpoints (`sensitive_file_probe`, High: timed block).
+    #[serde(default = "default_true")]
+    pub detect_sensitive_files: bool,
     /// User-agent substrings for scanner detection.
     pub scanner_agents: Vec<String>,
     /// Path prefixes with higher DDoS thresholds for high-frequency
@@ -616,6 +862,7 @@ impl Default for WebConfig {
             detect_sqli: true,
             detect_path_traversal: true,
             detect_scanners: true,
+            detect_sensitive_files: true,
             scanner_agents: vec![
                 "nikto".into(),
                 "sqlmap".into(),
@@ -749,6 +996,34 @@ fn default_weight() -> u32 {
 }
 
 /// Automated response configuration.
+/// `[response.nginx_blocklist]`: mirror active blocks into an nginx `geo`
+/// map (`$aegis_blocked`) and reload nginx when it changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NginxBlocklistConfig {
+    pub enabled: bool,
+    /// Absolute path of the generated map (must be writable by the daemon;
+    /// /etc/aegis is in the systemd unit's ReadWritePaths).
+    pub path: String,
+    /// Command (argv, no shell) run after the file changes.
+    pub reload_command: Vec<String>,
+    /// Minimum seconds between nginx reloads.
+    pub min_reload_interval_secs: u64,
+}
+
+impl Default for NginxBlocklistConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: "/etc/aegis/nginx-blocklist.conf".into(),
+            // systemctl works under the unit's ProtectSystem=strict sandbox
+            // (`nginx -s reload` may fail opening its log read-only).
+            reload_command: vec!["systemctl".into(), "reload".into(), "nginx".into()],
+            min_reload_interval_secs: 30,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResponseConfig {
@@ -761,7 +1036,9 @@ pub struct ResponseConfig {
     pub default_block_duration: String,
     /// Maximum firewall rules in the AEGIS_BLOCK chain.
     pub max_firewall_rules: u32,
-    /// Firewall backend: "iptables", "nftables", or "ufw".
+    /// Firewall backend: "auto" (default: "nftset" when `nft list tables`
+    /// works, else "iptables"), "nftset", "iptables", "nftables" (legacy
+    /// per-rule chain), or "ufw".
     pub firewall_backend: String,
     /// CIDR ranges that must never be blocked.
     pub whitelist: Vec<String>,
@@ -829,6 +1106,113 @@ pub struct ResponseConfig {
     /// is unavailable. Default true.
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
+    /// v4 (WP-A): CIDRs never auto-blocked for INBOUND threat types. The
+    /// default is Cloudflare's published edge ranges, because sites proxied
+    /// through Cloudflare see every visitor as a Cloudflare IP. Userspace
+    /// refusal only: NOT loaded into the nftset allow sets. Operators whose
+    /// sites are not behind Cloudflare can set it to `[]`.
+    #[serde(default = "default_inbound_never_block")]
+    pub inbound_never_block: Vec<String>,
+    /// v4: application-layer mirror of the block list as an nginx `geo` map,
+    /// for sites behind a CDN/reverse proxy where kernel blocks of the real
+    /// visitor IP cannot take effect. Off by default.
+    #[serde(default)]
+    pub nginx_blocklist: NginxBlocklistConfig,
+    /// v4 (WP-A): PTR domain suffixes of search-engine crawlers that are
+    /// exempt from inbound auto-blocks after reverse + forward DNS
+    /// verification.
+    #[serde(default = "default_verified_crawler_domains")]
+    pub verified_crawler_domains: Vec<String>,
+    /// v4 (WP-A, nftset only): preemptively drop new inbound connections
+    /// from high-weight threat-feed CIDRs.
+    #[serde(default = "default_true")]
+    pub preemptive_feed_block: bool,
+    /// Minimum feed weight for preemptive blocking (90 = firehol_level1
+    /// and spamhaus_drop with the shipped weights).
+    #[serde(default = "default_preemptive_min_weight")]
+    pub preemptive_min_weight: u32,
+    /// Cap on CIDRs loaded into feed4 + feed6.
+    #[serde(default = "default_preemptive_max_entries")]
+    pub preemptive_max_entries: usize,
+    /// v4 (WP-A, nftset only): kernel-side port-scan detection.
+    #[serde(default = "default_true")]
+    pub port_scan_kernel_detect: bool,
+    /// Distinct destination ports within 60 s that make a `port_scan`.
+    #[serde(default = "default_port_scan_distinct_ports")]
+    pub port_scan_distinct_ports: usize,
+    /// Action for kernel (`kernel_guard`) port-scan events: "alert"
+    /// (default) or "block". The evidence is SYN-only and spoofable, so
+    /// "alert" marks the event degraded (severity defaults, Medium →
+    /// alert); "block" lets `[response.overrides] port_scan` apply.
+    #[serde(default = "default_port_scan_kernel_action")]
+    pub port_scan_kernel_action: String,
+}
+
+fn default_port_scan_kernel_action() -> String {
+    "alert".into()
+}
+
+/// Cloudflare edge ranges (https://www.cloudflare.com/ips-v4 and ips-v6).
+pub fn default_inbound_never_block() -> Vec<String> {
+    [
+        "173.245.48.0/20",
+        "103.21.244.0/22",
+        "103.22.200.0/22",
+        "103.31.4.0/22",
+        "141.101.64.0/18",
+        "108.162.192.0/18",
+        "190.93.240.0/20",
+        "188.114.96.0/20",
+        "197.234.240.0/22",
+        "198.41.128.0/17",
+        "162.158.0.0/15",
+        "104.16.0.0/13",
+        "104.24.0.0/14",
+        "172.64.0.0/13",
+        "131.0.72.0/22",
+        "2400:cb00::/32",
+        "2606:4700::/32",
+        "2803:f800::/32",
+        "2405:b500::/32",
+        "2405:8100::/32",
+        "2a06:98c0::/29",
+        "2c0f:f248::/32",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Crawler PTR suffixes. Deliberately NOT `googleusercontent.com` (Google
+/// Cloud customer VMs) nor `.google.com` (any Google host);
+/// `.googlebot.com` covers Googlebot including `geo.googlebot.com`.
+pub fn default_verified_crawler_domains() -> Vec<String> {
+    [
+        ".googlebot.com",
+        ".search.msn.com",
+        ".applebot.apple.com",
+        ".crawl.yahoo.net",
+        ".yandex.com",
+        ".yandex.ru",
+        ".yandex.net",
+        ".baidu.com",
+        ".baidu.jp",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn default_preemptive_min_weight() -> u32 {
+    90
+}
+
+fn default_preemptive_max_entries() -> usize {
+    200_000
+}
+
+fn default_port_scan_distinct_ports() -> usize {
+    15
 }
 
 impl Default for ResponseConfig {
@@ -836,10 +1220,19 @@ impl Default for ResponseConfig {
         let mut overrides = HashMap::new();
         overrides.insert("crypto_miner".into(), "kill".into());
         overrides.insert("reverse_shell".into(), "kill".into());
-        overrides.insert("scanner_probe".into(), "block".into());
-        overrides.insert("syn_flood".into(), "block".into());
+        // v4: single probes and SYN-only port scans are low-confidence (real
+        // app paths like /console, spoofable SYNs). They alert, and the
+        // reputation engine blocks IPs whose evidence accumulates.
+        overrides.insert("scanner_probe".into(), "alert".into());
+        // v4 WP-C: per-attempt SSH signals never block on their own; they
+        // feed the reputation engine (ssh_invalid_user 50, ssh_failed_auth 20).
+        overrides.insert("ssh_invalid_user".into(), "log".into());
+        overrides.insert("ssh_failed_auth".into(), "log".into());
+        // v4: SYN-flood sources come from half-open connections and are
+        // trivially spoofed; blocking them lets an attacker choose victims.
+        overrides.insert("syn_flood".into(), "alert".into());
         overrides.insert("brute_force".into(), "block".into());
-        overrides.insert("port_scan".into(), "block".into());
+        overrides.insert("port_scan".into(), "alert".into());
         // TEMPORARY downgrade to "alert" until v2.6.0's time-series beacon
         // detector (Bucket E) has soaked in production. The legacy count-based
         // detector produces too many false positives against legitimate
@@ -856,6 +1249,13 @@ impl Default for ResponseConfig {
         overrides.insert("file_deleted".into(), "alert".into());
         overrides.insert("suspicious_binary".into(), "kill".into());
         overrides.insert("tor_exit".into(), "log".into());
+        // v4 WP-D: a hidden-process hit is a forensic lead, never a kill
+        // target (pre-v4 the check misreported thread IDs, and the default
+        // critical->block+kill sent SIGTERM to the owning process).
+        overrides.insert("hidden_process".into(), "alert".into());
+        // Matches the shipped aegis.toml (only reachable with [honeypot]
+        // enabled; a decoy-port connection is a deliberate probe).
+        overrides.insert("honeypot_connection".into(), "block".into());
 
         Self {
             enabled: true,
@@ -863,7 +1263,7 @@ impl Default for ResponseConfig {
             max_blocks_per_minute: 100,
             default_block_duration: "24h".into(),
             max_firewall_rules: 10_000,
-            firewall_backend: "iptables".into(),
+            firewall_backend: "auto".into(),
             whitelist: vec![
                 "127.0.0.0/8".into(),
                 "::1/128".into(),
@@ -881,6 +1281,15 @@ impl Default for ResponseConfig {
             auto_reconcile_firewall: default_auto_reconcile_firewall(),
             reconcile_interval_minutes: default_reconcile_interval_minutes(),
             desktop_notifications: true,
+            inbound_never_block: default_inbound_never_block(),
+            nginx_blocklist: NginxBlocklistConfig::default(),
+            verified_crawler_domains: default_verified_crawler_domains(),
+            preemptive_feed_block: true,
+            preemptive_min_weight: default_preemptive_min_weight(),
+            preemptive_max_entries: default_preemptive_max_entries(),
+            port_scan_kernel_detect: true,
+            port_scan_distinct_ports: default_port_scan_distinct_ports(),
+            port_scan_kernel_action: default_port_scan_kernel_action(),
         }
     }
 }
@@ -1377,6 +1786,173 @@ impl Default for ForensicConfig {
     }
 }
 
+/// v4 WP-C: reputation engine (`[reputation]`).
+///
+/// Every inbound event with a source IP adds `weights[key] x signal_count`
+/// points to that IP's score; the score decays exponentially with
+/// `half_life_minutes`. When it reaches `block_threshold` and the event itself
+/// would not block, a `reputation_block` event goes through the normal
+/// response path (whitelist, trusted IPs, safety pin, strikes, AbuseIPDB).
+///
+/// Weight keys are threat config keys (`scanner_probe`, `path_traversal`,
+/// `sqli_attempt`, ...) plus signal keys: `http_444`, `http_404_burst`,
+/// `http_404_flood` (web module) and `ssh_protocol_probe` (auth module).
+/// `ssh_invalid_user` / `ssh_failed_auth` are the per-attempt SSH events from
+/// public IPs (auth module). A key missing from a configured `[reputation.weights]` table
+/// falls back to the built-in default, so old configs keep new keys.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReputationConfig {
+    pub enabled: bool,
+    /// Score at which a `reputation_block` is synthesized.
+    pub block_threshold: f64,
+    /// Exponential-decay half-life of a score, in minutes.
+    pub half_life_minutes: f64,
+    /// Hard cap on tracked IPs (lowest scores are evicted first).
+    pub max_tracked_ips: usize,
+    /// Threat/signal key -> points per occurrence.
+    pub weights: std::collections::BTreeMap<String, f64>,
+}
+
+/// Built-in reputation weights (calibrated on a week of production nginx
+/// traffic: 3 probes, 5 x 444 or one sensitive-file grab reach 100).
+pub fn default_reputation_weights() -> std::collections::BTreeMap<String, f64> {
+    [
+        // Web
+        ("scanner_probe", 35.0),
+        // A self-identifying scanner User-Agent (nikto, zgrab, sqlmap, ...)
+        // blocks on its own.
+        ("scanner_ua", 100.0),
+        ("http_444", 20.0),
+        ("http_404_burst", 60.0),
+        ("http_404_flood", 100.0),
+        ("sensitive_file_probe", 100.0),
+        ("path_traversal", 100.0),
+        ("sqli_attempt", 100.0),
+        ("web_ddos", 60.0),
+        // SSH
+        ("ssh_invalid_user", 50.0),
+        ("ssh_failed_auth", 20.0),
+        ("brute_force", 100.0),
+        // Per malformed handshake; the auth module's burst event carries
+        // signal_count >= 10, so a real burst scores >= 150.
+        ("ssh_protocol_probe", 15.0),
+        // Network
+        ("port_scan", 100.0),
+        ("honeypot_connection", 100.0),
+        // One-off bonus when a scoring inbound event comes from an IP listed
+        // in a threat feed, scaled by the feed weight (firehol 90 -> 36).
+        ("threat_feed", 40.0),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
+
+impl Default for ReputationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            block_threshold: 100.0,
+            half_life_minutes: 60.0,
+            max_tracked_ips: 100_000,
+            weights: default_reputation_weights(),
+        }
+    }
+}
+
+impl ReputationConfig {
+    /// Points for one occurrence of `key`: configured weight, else the
+    /// built-in default, else 0.
+    pub fn weight(&self, key: &str) -> f64 {
+        self.weights
+            .get(key)
+            .copied()
+            .or_else(|| default_reputation_weights().get(key).copied())
+            .unwrap_or(0.0)
+    }
+}
+
+/// AbuseIPDB reporting (`[abuseipdb]`). Opt-in: nothing is ever sent to a
+/// third party unless `enabled = true` and an API key is configured.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AbuseIpdbConfig {
+    pub enabled: bool,
+    /// AbuseIPDB v2 API key. The `AEGIS_ABUSEIPDB_KEY` env var overrides it.
+    pub api_key: String,
+    /// Minimum threat severity that may be reported.
+    pub min_severity: String,
+    /// Only report IPs whose firewall block was actually installed.
+    pub report_on_block_only: bool,
+    /// Per-IP cooldown between reports (AbuseIPDB itself enforces 15 min).
+    pub cooldown_minutes: u32,
+    /// Maximum reports per UTC day (free tier: 1000).
+    pub daily_limit: u32,
+    /// Allowlist of threat-type keys that may be reported. Only directly
+    /// observed inbound attacks belong here: spoofable (port_scan, syn_flood)
+    /// and feed-derived/outbound types (threat_intel_match, tor_exit,
+    /// c2_beacon, suspicious_connection, ...) are excluded by default.
+    pub report_threat_types: Vec<String>,
+    /// Threat-type key -> AbuseIPDB category ids. Keys missing here fall
+    /// back to the built-in defaults, then to `unknown`.
+    pub categories: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+/// Default `report_threat_types`: observed, non-spoofable inbound attacks.
+pub fn default_abuseipdb_report_types() -> Vec<String> {
+    [
+        "brute_force",
+        "ssh_protocol_probe",
+        "scanner_probe",
+        "sensitive_file_probe",
+        "path_traversal",
+        "sqli_attempt",
+        "web_ddos",
+        "honeypot_connection",
+        "reputation_block",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Built-in AbuseIPDB category mapping (https://www.abuseipdb.com/categories).
+pub fn default_abuseipdb_categories() -> std::collections::BTreeMap<String, Vec<u8>> {
+    [
+        ("brute_force", vec![18, 22]),
+        ("port_scan", vec![14]),
+        ("scanner_probe", vec![21, 19]),
+        ("sensitive_file_probe", vec![21]),
+        ("path_traversal", vec![21]),
+        ("sqli_attempt", vec![16, 21]),
+        ("web_ddos", vec![4, 21]),
+        ("ssh_protocol_probe", vec![22, 14]),
+        ("honeypot_connection", vec![14, 15]),
+        ("threat_intel_match", vec![15]),
+        ("reputation_block", vec![15]),
+        ("unknown", vec![15]),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
+
+impl Default for AbuseIpdbConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_key: String::new(),
+            min_severity: "high".into(),
+            report_on_block_only: true,
+            cooldown_minutes: 15,
+            daily_limit: 1000,
+            report_threat_types: default_abuseipdb_report_types(),
+            categories: default_abuseipdb_categories(),
+        }
+    }
+}
+
 /// TLS fingerprinting (JA3/JA4) configuration.
 #[cfg(feature = "tls-fingerprint")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1519,5 +2095,73 @@ log_level = "debug"
         assert!(config.network.enabled);
         assert_eq!(config.network.syn_flood_threshold, 50);
         assert!(config.process.enabled);
+    }
+
+    #[test]
+    fn test_reputation_defaults_and_partial_weights() {
+        let config = AegisConfig::default();
+        assert!(config.reputation.enabled);
+        assert_eq!(config.reputation.block_threshold, 100.0);
+        assert_eq!(config.reputation.half_life_minutes, 60.0);
+        assert_eq!(config.reputation.weight("scanner_probe"), 35.0);
+        assert_eq!(config.reputation.weight("http_444"), 20.0);
+        assert_eq!(config.reputation.weight("nope"), 0.0);
+        assert_eq!(
+            config
+                .response
+                .overrides
+                .get("scanner_probe")
+                .map(String::as_str),
+            Some("alert")
+        );
+        assert!(!config
+            .response
+            .zero_tolerance_threats
+            .iter()
+            .any(|t| t == "sensitive_file_probe"));
+
+        // A partial weights table overrides only the listed keys.
+        let raw = "[reputation]\nblock_threshold = 80\n[reputation.weights]\nscanner_probe = 10\n";
+        let config: AegisConfig = toml::from_str(raw).unwrap();
+        assert_eq!(config.reputation.block_threshold, 80.0);
+        assert_eq!(config.reputation.weight("scanner_probe"), 10.0);
+        assert_eq!(config.reputation.weight("sensitive_file_probe"), 100.0);
+    }
+
+    #[test]
+    fn test_abuseipdb_defaults_off() {
+        let config: AegisConfig = toml::from_str("[general]\nlog_level = \"info\"\n").unwrap();
+        assert!(!config.abuseipdb.enabled);
+        assert!(config.abuseipdb.api_key.is_empty());
+        assert_eq!(config.abuseipdb.min_severity, "high");
+        assert!(config.abuseipdb.report_on_block_only);
+        assert_eq!(config.abuseipdb.cooldown_minutes, 15);
+        assert_eq!(config.abuseipdb.daily_limit, 1000);
+        assert_eq!(config.abuseipdb.categories["brute_force"], vec![18, 22]);
+        assert_eq!(config.abuseipdb.categories["unknown"], vec![15]);
+        let types = &config.abuseipdb.report_threat_types;
+        for allowed in ["brute_force", "sqli_attempt", "honeypot_connection"] {
+            assert!(types.iter().any(|t| t == allowed), "{allowed}");
+        }
+        for excluded in [
+            "port_scan",
+            "syn_flood",
+            "threat_intel_match",
+            "tor_exit",
+            "c2_beacon",
+            "suspicious_connection",
+            "new_outbound_destination",
+        ] {
+            assert!(!types.iter().any(|t| t == excluded), "{excluded}");
+        }
+    }
+
+    #[test]
+    fn test_abuseipdb_partial_section() {
+        let raw = "[abuseipdb]\nenabled = true\n[abuseipdb.categories]\nport_scan = [14, 15]\n";
+        let config: AegisConfig = toml::from_str(raw).unwrap();
+        assert!(config.abuseipdb.enabled);
+        assert_eq!(config.abuseipdb.cooldown_minutes, 15);
+        assert_eq!(config.abuseipdb.categories["port_scan"], vec![14, 15]);
     }
 }

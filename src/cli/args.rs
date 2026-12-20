@@ -194,13 +194,20 @@ pub enum Commands {
         off: bool,
     },
 
-    /// Merge new config options into an existing aegis.toml.
+    /// Upgrade an existing aegis.toml to the current config schema.
     ///
-    /// Adds any keys/sections from the default config that are missing in
-    /// the user's config, without changing existing values. Called
-    /// automatically by the .deb postinst on upgrades.
+    /// Adds every key/section of the shipped default that is missing (at
+    /// any depth, comments kept), then applies versioned migrations of
+    /// known-bad legacy values (only while they still equal the old
+    /// default). Writes a timestamped backup next to the file and prints
+    /// every change. Uses --config if given, else /etc/aegis/aegis.toml.
+    /// Called automatically by the .deb postinst on upgrades.
     #[command(name = "config-upgrade")]
-    ConfigUpgrade,
+    ConfigUpgrade {
+        /// Show what would change without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
 
     /// Run CIS benchmark compliance audit.
     Audit {
