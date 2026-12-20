@@ -443,7 +443,7 @@ impl ScanModule for ThreatIntelModule {
     }
 
     async fn scan(&self) -> Result<Vec<ThreatEvent>> {
-        info!(
+        debug!(
             "Running threat intel scan (feeds={}, update_on_scan={})",
             self.config.feeds.len(),
             self.config.update_on_scan
@@ -460,7 +460,7 @@ impl ScanModule for ThreatIntelModule {
         let lookup = self.cached_lookup()?;
 
         if lookup.is_empty() {
-            info!("No threat intel data loaded, skipping connection check");
+            debug!("No threat intel data loaded, skipping connection check");
             return Ok(Vec::new());
         }
 
@@ -474,7 +474,7 @@ impl ScanModule for ThreatIntelModule {
         // Step 4: Cross-reference
         let threats = self.check_connections(&connections, lookup.as_ref());
 
-        info!(count = threats.len(), "Threat intel scan complete");
+        super::log_scan_complete("threat_intel", threats.len());
         Ok(threats)
     }
 }

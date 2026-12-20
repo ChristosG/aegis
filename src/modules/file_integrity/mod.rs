@@ -508,7 +508,7 @@ impl ScanModule for FileIntegrityModule {
     }
 
     async fn scan(&self) -> Result<Vec<ThreatEvent>> {
-        info!(
+        debug!(
             "Running file integrity scan (watch_paths={:?})",
             self.config.watch_paths
         );
@@ -532,7 +532,7 @@ impl ScanModule for FileIntegrityModule {
         // Apply auto-accept logic to suppress stale file integrity alerts
         let threats = self.apply_auto_accept(threats, &mut baseline);
 
-        info!(count = threats.len(), "File integrity scan complete");
+        super::log_scan_complete("file_integrity", threats.len());
         Ok(threats)
     }
 

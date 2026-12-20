@@ -3077,7 +3077,13 @@ Anywhere (v6)              DENY IN     2001:db8::1
                 ("2.1.70.34.bc.googleusercontent.com", "34.70.1.2"),
             ],
         ));
-        let engine = ResponseEngine::for_test_with_resolver(ResponseConfig::default(), resolver);
+        // v4 default for scanner_probe is "alert"; this test is about the
+        // crawler check on the block path, so force the block action.
+        let mut config = ResponseConfig::default();
+        config
+            .overrides
+            .insert("scanner_probe".into(), "block".into());
+        let engine = ResponseEngine::for_test_with_resolver(config, resolver);
         let mut state = default_state();
 
         let bot: IpAddr = "66.249.66.1".parse().unwrap();

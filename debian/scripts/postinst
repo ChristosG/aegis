@@ -19,10 +19,16 @@ if [ -n "$2" ]; then
         cp /etc/aegis/aegis.toml /etc/aegis/aegis.toml.bak
     fi
 
-    if upgrade_err=$($AEGIS config-upgrade 2>&1); then
+    # config-upgrade adds missing keys, migrates known-bad legacy values and
+    # writes its own timestamped backup (aegis.toml.bak-YYYYMMDDHHMMSS).
+    if upgrade_out=$($AEGIS config-upgrade 2>&1); then
+        summary=$(printf '%s\n' "$upgrade_out" | grep -m1 'Config upgrade summary:' | sed 's/^ *//' || true)
         echo "  Config merge: OK"
+        if [ -n "$summary" ]; then
+            echo "  $summary"
+        fi
     else
-        echo "  WARN: config-upgrade failed: $upgrade_err"
+        echo "  WARN: config-upgrade failed: $upgrade_out"
         if [ -f /etc/aegis/aegis.toml.bak ]; then
             cp /etc/aegis/aegis.toml.bak /etc/aegis/aegis.toml
             echo "  Restored config from backup."

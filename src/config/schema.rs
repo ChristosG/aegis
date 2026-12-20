@@ -54,6 +54,79 @@ pub struct GeneralConfig {
     /// Set to "0s" to disable deduplication entirely.
     #[serde(default = "default_dedup_ttl")]
     pub dedup_ttl: String,
+    /// Schema version of the config file, maintained by `aegis config-upgrade`.
+    /// A file without the key is a legacy (pre-v4) config and deserializes
+    /// as 0; `Default` (no file at all) is [`CURRENT_CONFIG_VERSION`].
+    #[serde(default = "legacy_config_version")]
+    pub config_version: u32,
+    /// Daemon scan interval in seconds per non-watch module (module name ->
+    /// seconds, minimum 1). The key `default` sets the fallback for modules
+    /// not listed. Missing entries use [`default_scan_interval_secs`].
+    #[serde(default = "default_scan_intervals")]
+    pub scan_intervals: HashMap<String, u64>,
+}
+
+/// Config schema version written by this release's `config-upgrade`.
+pub const CURRENT_CONFIG_VERSION: u32 = 4;
+
+fn legacy_config_version() -> u32 {
+    0
+}
+
+/// Fallback scan interval for modules without a built-in or configured one.
+pub const DEFAULT_SCAN_INTERVAL_SECS: u64 = 60;
+
+/// Built-in daemon scan interval (seconds) for a module. Log-tailing
+/// modules (auth, web) poll fast because they only read bytes appended
+/// since the last scan; /proc walkers are slower.
+pub fn default_scan_interval_secs(module: &str) -> u64 {
+    match module {
+        "auth" | "web" => 2,
+        "network" | "process" => 15,
+        "threat_intel" => 30,
+        "anomaly" => 60,
+        _ => DEFAULT_SCAN_INTERVAL_SECS,
+    }
+}
+
+fn default_scan_intervals() -> HashMap<String, u64> {
+    [
+        "auth",
+        "web",
+        "network",
+        "process",
+        "threat_intel",
+        "anomaly",
+    ]
+    .iter()
+    .map(|m| (m.to_string(), default_scan_interval_secs(m)))
+    .chain(std::iter::once((
+        "default".to_string(),
+        DEFAULT_SCAN_INTERVAL_SECS,
+    )))
+    .collect()
+}
+
+impl GeneralConfig {
+    /// Effective daemon scan interval for `module`: the configured value,
+    /// else the built-in per-module default, else the configured `default`
+    /// key, else 60 s. Never below 1 s (a zero period would panic tokio).
+    pub fn scan_interval_for(&self, module: &str) -> std::time::Duration {
+        let builtin = match module {
+            "auth" | "web" | "network" | "process" | "threat_intel" | "anomaly" => {
+                Some(default_scan_interval_secs(module))
+            }
+            _ => None,
+        };
+        let secs = self
+            .scan_intervals
+            .get(module)
+            .copied()
+            .or(builtin)
+            .or_else(|| self.scan_intervals.get("default").copied())
+            .unwrap_or(DEFAULT_SCAN_INTERVAL_SECS);
+        std::time::Duration::from_secs(secs.max(1))
+    }
 }
 
 fn default_dedup_ttl() -> String {
@@ -232,6 +305,8 @@ impl Default for GeneralConfig {
             log_level: "info".into(),
             data_dir: "~/.aegis".into(),
             dedup_ttl: default_dedup_ttl(),
+            config_version: CURRENT_CONFIG_VERSION,
+            scan_intervals: default_scan_intervals(),
         }
     }
 }
@@ -1089,10 +1164,13 @@ impl Default for ResponseConfig {
         let mut overrides = HashMap::new();
         overrides.insert("crypto_miner".into(), "kill".into());
         overrides.insert("reverse_shell".into(), "kill".into());
-        overrides.insert("scanner_probe".into(), "block".into());
+        // v4: single probes and SYN-only port scans are low-confidence (real
+        // app paths like /console, spoofable SYNs). They alert, and the
+        // reputation engine blocks IPs whose evidence accumulates.
+        overrides.insert("scanner_probe".into(), "alert".into());
         overrides.insert("syn_flood".into(), "block".into());
         overrides.insert("brute_force".into(), "block".into());
-        overrides.insert("port_scan".into(), "block".into());
+        overrides.insert("port_scan".into(), "alert".into());
         // TEMPORARY downgrade to "alert" until v2.6.0's time-series beacon
         // detector (Bucket E) has soaked in production. The legacy count-based
         // detector produces too many false positives against legitimate
@@ -1113,6 +1191,9 @@ impl Default for ResponseConfig {
         // target (pre-v4 the check misreported thread IDs, and the default
         // critical->block+kill sent SIGTERM to the owning process).
         overrides.insert("hidden_process".into(), "alert".into());
+        // Matches the shipped aegis.toml (only reachable with [honeypot]
+        // enabled; a decoy-port connection is a deliberate probe).
+        overrides.insert("honeypot_connection".into(), "block".into());
 
         Self {
             enabled: true,

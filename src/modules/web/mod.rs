@@ -350,7 +350,7 @@ impl ScanModule for WebModule {
 
     async fn scan(&self) -> Result<Vec<ThreatEvent>> {
         let mut threats = Vec::new();
-        tracing::info!(
+        tracing::debug!(
             "Running web scan (ddos_threshold={} req/min)",
             self.config.ddos_threshold
         );
@@ -774,7 +774,7 @@ impl ScanModule for WebModule {
             tracing::warn!(error = %e, "Failed to save web log cursor");
         }
 
-        tracing::info!(count = threats.len(), "Web scan complete");
+        super::log_scan_complete("web", threats.len());
         Ok(threats)
     }
 

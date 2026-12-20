@@ -18,6 +18,13 @@ use aegis::core::state::BlockEntry;
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    // config-upgrade runs before the config is loaded: it must work on a
+    // file the current schema cannot load yet, and its stdout (parsed by the
+    // .deb postinst) must not carry daemon log lines.
+    if let Commands::ConfigUpgrade { dry_run } = cli.command {
+        return cmd_config_upgrade(cli.config.as_ref(), dry_run);
+    }
+
     // -----------------------------------------------------------------------
     // Load mail credentials from env file (before config, so env vars are
     // available when AlertManager reads AEGIS_SMTP_PASSWORD).
@@ -114,7 +121,7 @@ async fn main() -> Result<()> {
             tls_cert,
             tls_key,
         } => cmd_server(config, &bind, tls_cert.as_deref(), tls_key.as_deref()).await,
-        Commands::ConfigUpgrade => cmd_config_upgrade(),
+        Commands::ConfigUpgrade { dry_run } => cmd_config_upgrade(None, dry_run),
         Commands::Init {
             skip_sysctl,
             skip_baseline,
@@ -874,28 +881,42 @@ async fn cmd_server(
     Ok(())
 }
 
-/// Merge new default config keys into the user's existing aegis.toml.
-/// Uses the system config path (/etc/aegis/) to avoid modifying a
-/// development copy in the current working directory.
-fn cmd_config_upgrade() -> Result<()> {
-    let config_path = aegis::config::defaults::find_system_config_path();
-    match config_path {
-        Some(path) => {
-            let added = aegis::config::defaults::merge_default_into(&path)?;
-            if added > 0 {
-                println!(
-                    "  Config upgraded: {} new option(s) added to {}",
-                    added,
-                    path.display()
-                );
-            } else {
-                println!("  Config up to date: {}", path.display());
+/// Upgrade aegis.toml to the current schema (see `config::upgrade`).
+/// Uses an explicit `--config` path, else the system config path
+/// (/etc/aegis/ or ~/.config/aegis/), never ./aegis.toml.
+fn cmd_config_upgrade(explicit: Option<&std::path::PathBuf>, dry_run: bool) -> Result<()> {
+    let path = match explicit {
+        Some(p) if p.exists() => p.clone(),
+        Some(p) => anyhow::bail!("Config file not found: {}", p.display()),
+        None => match aegis::config::defaults::find_system_config_path() {
+            Some(p) => p,
+            None => {
+                println!("  No config file found. Run 'aegis init' for initial setup.");
+                return Ok(());
             }
-            Ok(())
-        }
-        None => {
-            println!("  No config file found. Run 'aegis init' for initial setup.");
-            Ok(())
-        }
+        },
+    };
+    let report = aegis::config::upgrade::upgrade_file(&path, dry_run)?;
+    let o = &report.outcome;
+    println!(
+        "  Config upgrade: {} (config_version {} -> {}){}",
+        path.display(),
+        o.from_version,
+        o.to_version,
+        if dry_run { " [dry run]" } else { "" }
+    );
+    for change in &o.changes {
+        println!("    {change}");
     }
+    for e in &report.validation_errors {
+        println!("    WARN validation: {e}");
+    }
+    if let Some(b) = &report.backup {
+        println!("  Backup: {}", b.display());
+    }
+    if dry_run && o.changed() {
+        println!("  Dry run: nothing written.");
+    }
+    println!("  {}", report.summary());
+    Ok(())
 }

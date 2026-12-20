@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::config::schema::CertConfig;
 use crate::core::threat::{ThreatEvent, ThreatSeverity, ThreatType};
@@ -153,7 +153,7 @@ impl ScanModule for CertModule {
     }
 
     async fn scan(&self) -> Result<Vec<ThreatEvent>> {
-        info!("Running TLS certificate check");
+        debug!("Running TLS certificate check");
         let mut threats = Vec::new();
 
         for domain in &self.config.domains {
@@ -162,7 +162,7 @@ impl ScanModule for CertModule {
             }
         }
 
-        info!(count = threats.len(), "Certificate check complete");
+        super::log_scan_complete("cert", threats.len());
         Ok(threats)
     }
 

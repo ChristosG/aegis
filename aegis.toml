@@ -10,6 +10,22 @@ log_level = "info"
 data_dir = "~/.aegis"
 # How long to suppress duplicate threat detections (e.g. "1h", "30m", "0s" to disable)
 dedup_ttl = "1h"
+# Config schema version, maintained by `aegis config-upgrade` (run by the .deb
+# on upgrade). Do not edit: a missing key marks a pre-v4 config.
+config_version = 4
+
+# Daemon scan interval in seconds for modules without a native watch mode
+# (minimum 1). auth and web only read log bytes appended since the previous
+# scan, so a short interval is cheap; network and process walk /proc.
+# `default` applies to modules not listed here.
+[general.scan_intervals]
+auth = 2
+web = 2
+network = 15
+process = 15
+threat_intel = 30
+anomaly = 60
+default = 60
 
 [network]
 enabled = true
@@ -422,10 +438,13 @@ whitelist = [
 [response.overrides]
 crypto_miner = "kill"
 reverse_shell = "kill"
-scanner_probe = "block"
+# v4: a single probe path (real apps serve /console, /admin, ...) and a
+# SYN-only port scan (spoofable source) are low-confidence: they alert, and
+# the reputation engine blocks an IP once its evidence adds up.
+scanner_probe = "alert"
 syn_flood = "block"
 brute_force = "block"
-port_scan = "block"
+port_scan = "alert"
 # TEMPORARY downgrade to "alert" until v2.6.0's time-series beacon detector
 # (Bucket E) has soaked in production. The legacy count-based detector has
 # too many false positives against legitimate HTTP/2/gRPC API clients.

@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use async_trait::async_trait;
 use regex::Regex;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::config::schema::ProcessConfig;
 use crate::core::threat::{ThreatEvent, ThreatSeverity, ThreatType};
@@ -1651,7 +1651,7 @@ impl ScanModule for ProcessModule {
     }
 
     async fn scan(&self) -> Result<Vec<ThreatEvent>> {
-        info!(
+        debug!(
             "Running process scan (miner_cpu_threshold={:.1}%)",
             self.config.miner_cpu_threshold
         );
@@ -1733,7 +1733,7 @@ impl ScanModule for ProcessModule {
             }
         }
 
-        info!(count = threats.len(), "Process scan complete");
+        super::log_scan_complete("process", threats.len());
         Ok(threats)
     }
 }

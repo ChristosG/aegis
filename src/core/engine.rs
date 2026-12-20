@@ -10,7 +10,7 @@ use chrono::Utc;
 use colored::Colorize;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::alerting::AlertManager;
 use crate::cli::output::{self, ScanSummary};
@@ -489,7 +489,7 @@ impl Engine {
         info!("Starting daemon mode");
 
         println!(
-            "\n  {} Daemon is running. Modules will scan every 60 seconds.",
+            "\n  {} Daemon is running. Modules scan on their [general.scan_intervals].",
             "ACTIVE".green().bold()
         );
         println!("  Press Ctrl+C to stop.\n");
@@ -504,7 +504,9 @@ impl Engine {
 
         // Spawn a watch task for each module. Modules with a real watch()
         // implementation (e.g. file_integrity with inotify) use native
-        // watching; others fall back to a 60-second scan loop.
+        // watching; others run a periodic scan loop at their configured
+        // [general.scan_intervals] period (auth/web 2s, network/process 15s,
+        // threat_intel 30s, others 60s).
         let mut tasks = Vec::new();
         for module in &self.modules {
             let module = Arc::clone(module);
@@ -528,10 +530,17 @@ impl Engine {
                 }));
             } else {
                 // Fallback: periodic scan loop.
-                let scan_interval = std::time::Duration::from_secs(60);
+                let scan_interval = self.config.general.scan_interval_for(&module_name);
                 tasks.push(tokio::spawn(async move {
-                    info!(module = %module_name, "Watch task started (60s scan loop)");
+                    info!(
+                        module = %module_name,
+                        interval_secs = scan_interval.as_secs(),
+                        "Watch task started (periodic scan loop)"
+                    );
                     let mut interval = tokio::time::interval(scan_interval);
+                    // A scan slower than the period delays the next tick
+                    // instead of firing a burst of catch-up scans.
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
                     loop {
                         tokio::select! {
@@ -540,7 +549,8 @@ impl Engine {
                                 break;
                             }
                             _ = interval.tick() => {
-                                info!(module = %module_name, "Running periodic scan");
+                                // Per-tick: debug, or a 2s interval floods journald.
+                                debug!(module = %module_name, "Running periodic scan");
                                 match module.scan().await {
                                     Ok(threats) => {
                                         if !threats.is_empty() {
@@ -1131,5 +1141,55 @@ mod tests {
 
         let state = engine.state.read().await;
         assert!(state.modules_run.contains("test_module"));
+    }
+
+    /// Counts scans; never reports threats.
+    struct CountingModule {
+        name: &'static str,
+        scans: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ScanModule for CountingModule {
+        fn name(&self) -> &str {
+            self.name
+        }
+        async fn scan(&self) -> Result<Vec<ThreatEvent>> {
+            self.scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_daemon_uses_per_module_scan_intervals() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (mut config, _tmp) = test_config();
+        config.general.modules.clear();
+        config.general.scan_intervals.insert("fast".into(), 1);
+        let mut engine = Engine::new(config);
+        let fast = Arc::new(AtomicUsize::new(0));
+        let slow = Arc::new(AtomicUsize::new(0));
+        engine.register_module(Box::new(CountingModule {
+            name: "fast",
+            scans: Arc::clone(&fast),
+        }));
+        // Unlisted module: falls back to the 60 s default.
+        engine.register_module(Box::new(CountingModule {
+            name: "slow",
+            scans: Arc::clone(&slow),
+        }));
+
+        let cancel = CancellationToken::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            stopper.cancel();
+        });
+        engine.run_daemon(cancel).await.unwrap();
+
+        // Ticks at t = 0, 1, 2 s.
+        let f = fast.load(Ordering::SeqCst);
+        assert!((2..=4).contains(&f), "fast module scanned {f} times");
+        assert_eq!(slow.load(Ordering::SeqCst), 1);
     }
 }

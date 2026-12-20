@@ -67,6 +67,17 @@ pub trait ScanModule: Send + Sync {
     }
 }
 
+/// Log the end of a scan: `debug` when nothing was found (daemon scans run
+/// every few seconds, so an info line per scan floods journald), `info`
+/// when there are threats.
+pub fn log_scan_complete(module: &str, count: usize) {
+    if count == 0 {
+        tracing::debug!(module, count, "Scan complete");
+    } else {
+        tracing::info!(module, count, "Scan complete");
+    }
+}
+
 /// Create all enabled modules based on configuration.
 /// Returns Arc-wrapped modules so they can be shared with daemon watch tasks.
 pub fn create_modules(config: &AegisConfig) -> Vec<Arc<dyn ScanModule>> {
