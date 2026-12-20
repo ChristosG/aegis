@@ -1343,3 +1343,63 @@ add rule inet aegis_hd guard meta nfproto ipv6 ct state new tcp flags & (syn|ack
         assert!(!is_available(&*m));
     }
 }
+
+/// Dump generated nft scripts for validation on a real kernel (e.g. inside a
+/// throwaway container with CAP_NET_ADMIN). Ignored by default:
+/// `AEGIS_NFT_DUMP_DIR=/tmp/x cargo test dump_nft_scripts -- --ignored`
+#[cfg(test)]
+mod kernel_dump {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn dump_nft_scripts() {
+        let Ok(dir) = std::env::var("AEGIS_NFT_DUMP_DIR") else {
+            return;
+        };
+        let dir = std::path::Path::new(&dir);
+        let opts = GuardOptions {
+            preemptive_feed_block: true,
+            port_scan_detect: true,
+        };
+        let prod_allow: Vec<IpNet> = [
+            "127.0.0.0/8",
+            "::1/128",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "173.245.48.0/20",
+            "2400:cb00::/32",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        let w = |name: &str, body: String| std::fs::write(dir.join(name), body).unwrap();
+        w("ruleset_prod.nft", build_ruleset(&prod_allow, &opts));
+        // Test variant: nothing allowed except loopback, so container IPs
+        // (172.17/16) can be blocked in the functional test.
+        w("ruleset_test.nft", build_ruleset(&[], &opts));
+        w("rebuild_prefix.nft", rebuild_prefix());
+        let ip4: IpAddr = "203.0.113.7".parse().unwrap();
+        let ip6: IpAddr = "2001:db8::7".parse().unwrap();
+        w(
+            "block.nft",
+            build_restore_script(&[
+                (ip4, Some(Duration::from_secs(5))),
+                (ip6, None),
+                (ip4, Some(Duration::from_secs(3600))),
+            ]),
+        );
+        w("unblock.nft", build_unblock_script(&ip6));
+        w(
+            "feed.nft",
+            build_feed_sync_script(
+                &[
+                    "198.51.100.0/24".parse().unwrap(),
+                    "203.0.113.128/25".parse().unwrap(),
+                ],
+                &["2001:db8:1::/48".parse().unwrap()],
+            ),
+        );
+    }
+}
