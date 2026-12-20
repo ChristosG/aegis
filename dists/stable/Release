@@ -1,28 +1,28 @@
 Origin: Aegis
 Label: Aegis
 Codename: stable
-Date: Sun, 20 Dec 2026 17:54:58 UTC
+Date: Sun, 20 Dec 2026 19:21:47 UTC
 Architectures: amd64 arm64
 Components: main
 Description: Aegis Linux Security Monitoring
 MD5Sum:
- fd5a4276dc0f7f3bb4685b09336a5736 1459 main/binary-amd64/Packages
- fa62bd2869914d358cdf76c630cdda73 680 main/binary-amd64/Packages.gz
+ 603a7632dec49860d670cc3f4993e42a 1459 main/binary-amd64/Packages
+ c89e68d8fc931a4561ea7d1b2d8a6feb 682 main/binary-amd64/Packages.gz
  b5286484d798333c0b73d5d804793242 108 main/binary-amd64/Release
- 53ec8f7afffff21ac87739d73d80a03d 1459 main/binary-arm64/Packages
- f1021a88e059cb3848eddb2ee6b6d77a 680 main/binary-arm64/Packages.gz
+ d26bc8a561499f5d3334c7e50f9afe1d 1459 main/binary-arm64/Packages
+ 06123e7f764dce0c98b30f07e438b3ad 679 main/binary-arm64/Packages.gz
  5b293232f7cff94481a676ab015f94c8 108 main/binary-arm64/Release
 SHA1:
- 095944df948ca818f0d8f8b4d3071b473fefe42d 1459 main/binary-amd64/Packages
- 6a6e35edfacf51267e430d718a6130be22306c0a 680 main/binary-amd64/Packages.gz
+ 429eb88dd5d3d1adc8fcdff3dff3b40697665163 1459 main/binary-amd64/Packages
+ 021e9ace325d84bd16f886409100cec8a58f4ed9 682 main/binary-amd64/Packages.gz
  fcd572c70f7646d6a7608ea19254b4d8536e07c3 108 main/binary-amd64/Release
- ba191e2bbc9a4bf5df4d293b6b0f6c70aeaeb654 1459 main/binary-arm64/Packages
- 6b3aebe0174f0df235872780540ac6cd331d6e35 680 main/binary-arm64/Packages.gz
+ 3e6ac9bde44207267f97d4ab01b938107b8ff61e 1459 main/binary-arm64/Packages
+ c5f42c6f82ef63654af7e3dc255f66de89cc8431 679 main/binary-arm64/Packages.gz
  dd399189261790b2ae3ff06fb671ee7374454085 108 main/binary-arm64/Release
 SHA256:
- 6b3c86e33fbcd9939edc003ef925085574cb85e28d154c40e06124f4de166f82 1459 main/binary-amd64/Packages
- 66089b3dee9167bf11a54efbe602ef65b2e831270e2f2a147046ce49646c0ef5 680 main/binary-amd64/Packages.gz
+ 737c8f063387ec9a7e4d6f7d5103f9055d99d07475094192be6631a2dbf02c89 1459 main/binary-amd64/Packages
+ baf901482767cadb27321636f7cf1d1912b413e80c2aeddbd18f01cdc8cf16e8 682 main/binary-amd64/Packages.gz
  4976b97e66d114b004c8a7a3c5e53eed2d4a81986d6def337177fc287466bd9e 108 main/binary-amd64/Release
- db74df112a9bab2d9a60f131ffccf366eedc3fd61967c7d671c42034d45b0432 1459 main/binary-arm64/Packages
- 3f5d7cb56b8faf7cd0b049a7b32093bb8d76258f937e74cd2d0abddc19c95851 680 main/binary-arm64/Packages.gz
+ f293d370213a8b94f7d6423346de6fe275b6cbce57fe8675f3697448a8c71c62 1459 main/binary-arm64/Packages
+ 45079a8e3d2475a5a23267fe56842877f91ce887be6e6b8eeaac41df59acfee7 679 main/binary-arm64/Packages.gz
  58fc6a41380227433cd0d3d614eedb7867a07763c528255713c9d6aaa688e644 108 main/binary-arm64/Release
