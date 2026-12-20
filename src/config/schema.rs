@@ -484,20 +484,28 @@ pub struct ProcessConfig {
     #[serde(default)]
     pub strict_under_dev_tools: bool,
     /// v4 WP-D: regexes matched against a process's executable path
-    /// (` (deleted)` suffix stripped). A match means the binary is a known
-    /// build/test artefact (e.g. `go test` binaries in `/tmp/go-build*/`) and
-    /// it is never flagged as a suspicious binary. Honoured only for root and
-    /// login users (uid >= UID_MIN), not for service accounts, so a
-    /// compromised daemon cannot hide a payload by naming its directory
-    /// `/tmp/go-build1/`. Invalid regexes are rejected by config validation
-    /// and skipped at runtime.
+    /// (` (deleted)` suffix stripped) for build/test artefacts such as
+    /// `go test` binaries in `/tmp/go-build*/`. Because /tmp is
+    /// world-writable a path match alone proves nothing: the binary is
+    /// treated as a build artefact only if (i) the process is root or a
+    /// login user, (ii) the binary AND its directory are owned by the
+    /// process uid, and (iii) a build tool (go, cargo, rustc, pytest, bazel,
+    /// nix) is an ancestor. Verified artefacts produce an Info, log-only
+    /// event tagged `benign_build_artifact: true`; anything else is checked
+    /// normally. Invalid regexes are rejected by config validation and
+    /// skipped at runtime.
     #[serde(default = "default_benign_exec_patterns")]
     pub benign_exec_patterns: Vec<String>,
     /// v4 WP-D: never auto-kill a login user's (UID_MIN <= uid <= UID_MAX
-    /// from /etc/login.defs) process that descends from an interactive
-    /// session (gnome-session, systemd --user, sshd, login, tmux, screen,
-    /// code, claude, cursor, terminal emulators). The detection still fires
-    /// but is demoted to Medium/alert with `protected_user_session: true`.
+    /// from /etc/login.defs) suspicious-binary process that descends from an
+    /// interactive session (gnome-session, gnome-shell, plasmashell,
+    /// systemd --user, tmux, screen, code, claude, cursor, terminal
+    /// emulators). A session ancestor only counts if its executable is a
+    /// root-owned system binary (comm can be spoofed); sshd and login are
+    /// not sessions (stolen credentials must not buy protection). Reverse
+    /// shells and crypto miners are high-confidence and stay kill-bound.
+    /// The detection still fires but is demoted to Medium/alert with
+    /// `protected_user_session: true`.
     #[serde(default = "default_true")]
     pub protect_user_sessions: bool,
 }

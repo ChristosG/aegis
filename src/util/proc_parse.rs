@@ -120,6 +120,39 @@ pub fn read_proc_info(pid: u32) -> Result<ProcInfo> {
     })
 }
 
+/// Directories whose root-owned files count as system-installed executables
+/// (package manager, snap, or admin-installed under /opt).
+pub const TRUSTED_EXE_DIRS: &[&str] = &["/usr/", "/bin/", "/sbin/", "/lib/", "/opt/", "/snap/"];
+
+/// Pure check behind [`pid_exe_is_trusted_system`]: `path` (as read from
+/// `/proc/<pid>/exe`) lies under a [`TRUSTED_EXE_DIRS`] entry, is not a
+/// deleted file, has no `..` component, and the file is owned by root and
+/// not group- or world-writable. A process name (comm) is attacker-chosen;
+/// a root-owned binary in a system directory is not.
+pub fn is_trusted_system_exe(path: &str, owner_uid: u32, mode: u32) -> bool {
+    !path.ends_with(" (deleted)")
+        && !path.split('/').any(|c| c == "..")
+        && TRUSTED_EXE_DIRS.iter().any(|d| path.starts_with(d))
+        && owner_uid == 0
+        && mode & 0o022 == 0
+}
+
+/// Whether the running executable of `pid` is a root-owned, non-writable
+/// file in a system directory. The owner/mode come from the mapped inode
+/// (`stat /proc/<pid>/exe`), so swapping the file on disk after exec does
+/// not help.
+pub fn pid_exe_is_trusted_system(pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let exe_link = format!("/proc/{}/exe", pid);
+    let Ok(target) = std::fs::read_link(&exe_link) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(&exe_link) else {
+        return false;
+    };
+    is_trusted_system_exe(&target.to_string_lossy(), meta.uid(), meta.mode())
+}
+
 /// List all numeric PIDs from /proc.
 pub fn list_pids() -> Vec<u32> {
     let mut pids = Vec::new();
@@ -204,6 +237,38 @@ pub mod tcp_state {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_trusted_system_exe() {
+        assert!(is_trusted_system_exe(
+            "/usr/bin/gnome-terminal",
+            0,
+            0o100755
+        ));
+        assert!(is_trusted_system_exe(
+            "/opt/google/chrome/chrome",
+            0,
+            0o100755
+        ));
+        assert!(is_trusted_system_exe(
+            "/snap/firefox/123/usr/lib/firefox/firefox",
+            0,
+            0o100755
+        ));
+        // Not root-owned, writable, deleted, outside system dirs, traversal.
+        assert!(!is_trusted_system_exe("/usr/bin/x", 1000, 0o100755));
+        assert!(!is_trusted_system_exe("/usr/bin/x", 0, 0o100775));
+        assert!(!is_trusted_system_exe("/usr/bin/x", 0, 0o100757));
+        assert!(!is_trusted_system_exe("/usr/bin/x (deleted)", 0, 0o100755));
+        assert!(!is_trusted_system_exe(
+            "/home/u/.local/bin/claude",
+            0,
+            0o100755
+        ));
+        assert!(!is_trusted_system_exe("/tmp/gnome-terminal-", 0, 0o100755));
+        assert!(!is_trusted_system_exe("/usr/../tmp/x", 0, 0o100755));
+        assert!(!is_trusted_system_exe("/usrx/bin/x", 0, 0o100755));
+    }
 
     #[test]
     fn test_parse_hex_ip_v4_loopback() {

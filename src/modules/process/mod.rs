@@ -486,22 +486,27 @@ fn match_miner_cmdline(argv: &[String]) -> Option<String> {
 /// Maximum number of parent hops when looking for an interactive session.
 const MAX_SESSION_HOPS: usize = 64;
 
-/// The bits of a process-table entry the session walk needs.
+/// The bits of a process-table entry the ancestor walks need.
 #[derive(Debug, Clone)]
 struct ProcNode {
     ppid: u32,
     comm: String,
     /// Only populated when it matters (comm == "systemd").
     cmdline: Vec<String>,
+    /// `/proc/<pid>/exe` is a root-owned, non-writable file under a system
+    /// directory (see `proc_parse::is_trusted_system_exe`). comm is chosen
+    /// by the process itself, so a session ancestor is only believed when
+    /// its executable is a system-installed binary.
+    exe_trusted: bool,
 }
 
 /// Exact `comm` names (lowercase) of interactive-session processes.
+///
+/// sshd / sshd-session / login are deliberately absent: a remote attacker
+/// with stolen credentials would otherwise get kill protection.
 const SESSION_COMMS: &[&str] = &[
     "gnome-shell",
     "plasmashell",
-    "sshd",
-    "sshd-session",
-    "login",
     "screen",
     "code",
     "claude",
@@ -532,12 +537,31 @@ fn is_interactive_session(comm: &str, cmdline: &[String]) -> bool {
     c == "systemd" && cmdline.iter().any(|a| a == "--user")
 }
 
+/// Build tools whose children may legitimately run freshly compiled
+/// binaries out of `/tmp` (go test, cargo test, pytest, bazel, nix).
+const BUILD_TOOL_COMMS: &[&str] = &[
+    "go",
+    "cargo",
+    "rustc",
+    "pytest",
+    "py.test",
+    "bazel",
+    "bazelisk",
+    "nix",
+    "nix-build",
+];
+
+fn is_build_tool(comm: &str) -> bool {
+    BUILD_TOOL_COMMS.contains(&comm.to_lowercase().as_str())
+}
+
 /// Walk up from `pid` (excluding `pid` itself) through `lookup` and return
-/// the comm of the first interactive-session ancestor, if any. Stops after
+/// the comm of the first ancestor accepted by `pred`, if any. Stops after
 /// `MAX_SESSION_HOPS`, at pid 0/1, or on a self-referencing entry.
-fn find_session_ancestor<F>(pid: u32, lookup: F) -> Option<String>
+fn find_ancestor<F, P>(pid: u32, lookup: F, pred: P) -> Option<String>
 where
     F: Fn(u32) -> Option<ProcNode>,
+    P: Fn(&ProcNode) -> bool,
 {
     let mut current = lookup(pid)?.ppid;
     for _ in 0..MAX_SESSION_HOPS {
@@ -545,7 +569,7 @@ where
             return None;
         }
         let node = lookup(current)?;
-        if is_interactive_session(&node.comm, &node.cmdline) {
+        if pred(&node) {
             return Some(node.comm);
         }
         if node.ppid == current {
@@ -556,8 +580,28 @@ where
     None
 }
 
-/// Real process-table lookup for `find_session_ancestor`, from
-/// `/proc/<pid>/stat` (ppid, comm) and, for systemd only, `/proc/<pid>/cmdline`.
+/// First exe-verified interactive-session ancestor of `pid`.
+fn find_session_ancestor<F>(pid: u32, lookup: F) -> Option<String>
+where
+    F: Fn(u32) -> Option<ProcNode>,
+{
+    find_ancestor(pid, lookup, |n| {
+        n.exe_trusted && is_interactive_session(&n.comm, &n.cmdline)
+    })
+}
+
+/// First build-tool ancestor of `pid` (comm-based; the artefact's file and
+/// directory ownership is checked separately).
+fn find_build_tool_ancestor<F>(pid: u32, lookup: F) -> Option<String>
+where
+    F: Fn(u32) -> Option<ProcNode>,
+{
+    find_ancestor(pid, lookup, |n| is_build_tool(&n.comm))
+}
+
+/// Real process-table lookup for the ancestor walks, from
+/// `/proc/<pid>/stat` (ppid, comm), `/proc/<pid>/cmdline` for systemd only,
+/// and `/proc/<pid>/exe` only for session candidates.
 fn read_proc_node(pid: u32) -> Option<ProcNode> {
     let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
     let open = stat.find('(')?;
@@ -579,11 +623,62 @@ fn read_proc_node(pid: u32) -> Option<ProcNode> {
     } else {
         Vec::new()
     };
+    let exe_trusted = is_interactive_session(&comm, &cmdline)
+        && crate::util::proc_parse::pid_exe_is_trusted_system(pid);
     Some(ProcNode {
         ppid,
         comm,
         cmdline,
+        exe_trusted,
     })
+}
+
+/// Process-table access used by the suspicious-binary detector, injectable
+/// so ownership and ancestry checks are unit-testable.
+trait ProcView {
+    fn node(&self, pid: u32) -> Option<ProcNode>;
+    /// Owner uid of the running executable's inode and of its parent
+    /// directory.
+    fn exe_owners(&self, pid: u32, exe_path: &str) -> Option<(u32, u32)>;
+}
+
+/// The live `/proc` view.
+struct LiveProc;
+
+impl ProcView for LiveProc {
+    fn node(&self, pid: u32) -> Option<ProcNode> {
+        read_proc_node(pid)
+    }
+
+    fn exe_owners(&self, pid: u32, exe_path: &str) -> Option<(u32, u32)> {
+        use std::os::unix::fs::MetadataExt;
+        let file = std::fs::metadata(format!("/proc/{}/exe", pid)).ok()?;
+        let clean = exe_path.strip_suffix(" (deleted)").unwrap_or(exe_path);
+        let dir = std::fs::metadata(std::path::Path::new(clean).parent()?).ok()?;
+        Some((file.uid(), dir.uid()))
+    }
+}
+
+/// Mark an event log-only: severity Info, routed by severity (Info -> Log)
+/// instead of the per-type `kill` override via the response engine's
+/// `degraded_by_dev_parent` short-circuit.
+fn log_only(mut event: ThreatEvent, reason: &str) -> ThreatEvent {
+    event.severity = ThreatSeverity::Info;
+    event
+        .details
+        .insert("degraded_by_dev_parent".into(), "true".into());
+    event.details.insert("response_hint".into(), "log".into());
+    event
+        .details
+        .insert("demotion_reason".into(), reason.to_string());
+    event
+}
+
+/// Event types `protect_user_sessions` may demote: low-confidence
+/// heuristics only. Reverse shells to public targets and token-matched
+/// miners stay kill-bound even inside a session.
+fn is_session_protectable(event: &ThreatEvent) -> bool {
+    matches!(event.threat_type, ThreatType::SuspiciousBinary)
 }
 
 /// Login-user uid range `(UID_MIN, UID_MAX)` from `/etc/login.defs` content,
@@ -741,12 +836,28 @@ impl ProcessModule {
     /// the process belongs to root or a login user. Service accounts never
     /// get the exemption (a compromised daemon could otherwise drop its
     /// payload under `/tmp/go-build1/`).
-    fn is_benign_exec(&self, exe_path: &str, uid: u32) -> bool {
+    fn matches_benign_pattern(&self, exe_path: &str, uid: u32) -> bool {
         if uid != 0 && !self.is_login_uid(uid) {
             return false;
         }
         let clean = exe_path.strip_suffix(" (deleted)").unwrap_or(exe_path);
         self.benign_exec.iter().any(|re| re.is_match(clean))
+    }
+
+    /// /tmp is world-writable, so a path pattern alone proves nothing.
+    /// A benign-pattern binary is a build artefact only if (i) the binary
+    /// and its directory are owned by the process uid and (ii) a build tool
+    /// is among its ancestors. Returns that build tool's comm.
+    fn build_artifact_ancestor(&self, proc: &ProcInfo, view: &dyn ProcView) -> Option<String> {
+        let exe = proc.exe.as_deref()?;
+        if !self.matches_benign_pattern(exe, proc.uid) {
+            return None;
+        }
+        let (file_uid, dir_uid) = view.exe_owners(proc.pid, exe)?;
+        if file_uid != proc.uid || dir_uid != proc.uid {
+            return None;
+        }
+        find_build_tool_ancestor(proc.pid, |p| view.node(p))
     }
 
     /// v4 WP-D: demote a kill-bound event when its process belongs to a
@@ -759,6 +870,7 @@ impl ProcessModule {
         session: Option<String>,
     ) -> ThreatEvent {
         if !self.config.protect_user_sessions
+            || !is_session_protectable(&event)
             || event.severity <= ThreatSeverity::Medium
             || !self.is_login_uid(uid)
         {
@@ -1229,6 +1341,14 @@ impl ProcessModule {
     /// normal after a package update — the old process keeps the deleted binary in
     /// memory until restarted. We only flag deleted binaries in non-standard paths.
     fn detect_suspicious_binaries(&self, processes: &[ProcInfo]) -> Vec<ThreatEvent> {
+        self.detect_suspicious_binaries_with(processes, &LiveProc)
+    }
+
+    fn detect_suspicious_binaries_with(
+        &self,
+        processes: &[ProcInfo],
+        view: &dyn ProcView,
+    ) -> Vec<ThreatEvent> {
         let mut threats = Vec::new();
 
         /// Standard system directories where a "(deleted)" exe is normal
@@ -1250,15 +1370,34 @@ impl ProcessModule {
                 None => continue,
             };
 
-            // v4 WP-D: known build/test artefacts (go test binaries, cargo
-            // installs, pytest temp dirs, ...) are not suspicious at all.
-            if self.is_benign_exec(exe_path, proc.uid) {
+            // v4 WP-D: verified build/test artefacts (go test binaries,
+            // cargo test, pytest temp dirs, ...) are recorded at Info and
+            // never actioned. Unverified pattern matches fall through to the
+            // normal checks.
+            if let Some(tool) = self.build_artifact_ancestor(proc, view) {
                 debug!(
                     pid = proc.pid,
                     name = %proc.name,
                     exe = %exe_path,
-                    "Skipping binary matching benign_exec_patterns"
+                    build_tool = %tool,
+                    "Benign build artefact (log only)"
                 );
+                let event = ThreatEvent::new(
+                    ThreatType::SuspiciousBinary,
+                    "process",
+                    format!(
+                        "Build artefact running from temp dir: PID {} ({}) under '{}': {}",
+                        proc.pid, proc.name, tool, exe_path
+                    ),
+                )
+                .with_target(exe_path)
+                .with_detail("pid", proc.pid.to_string())
+                .with_detail("name", &proc.name)
+                .with_detail("exe", exe_path)
+                .with_detail("uid", proc.uid.to_string())
+                .with_detail("benign_build_artifact", "true")
+                .with_detail("build_tool_ancestor", tool);
+                threats.push(log_only(event, "benign_build_artifact"));
                 continue;
             }
 
@@ -1415,7 +1554,9 @@ impl ScanModule for ProcessModule {
                     let pid = t.details.get("pid").and_then(|p| p.parse::<u32>().ok());
                     match pid.and_then(|pid| uids.get(&pid).map(|uid| (pid, *uid))) {
                         Some((pid, uid))
-                            if t.severity > ThreatSeverity::Medium && self.is_login_uid(uid) =>
+                            if is_session_protectable(&t)
+                                && t.severity > ThreatSeverity::Medium
+                                && self.is_login_uid(uid) =>
                         {
                             let session = find_session_ancestor(pid, read_proc_node);
                             self.maybe_protect_user_session(t, uid, session)
@@ -1749,6 +1890,7 @@ mod tests {
                         ppid: *ppid,
                         comm: comm.to_string(),
                         cmdline: cmd.iter().map(|s| s.to_string()).collect(),
+                        exe_trusted: true,
                     },
                 )
             })
@@ -1770,6 +1912,28 @@ mod tests {
             find_session_ancestor(2003, &table),
             Some("gnome-terminal-".to_string())
         );
+    }
+
+    #[test]
+    fn test_session_ancestor_requires_trusted_exe() {
+        // An attacker process renamed to "gnome-terminal-" (exe in /tmp or
+        // $HOME, so not trusted) is not a session.
+        let spoofed = |pid: u32| match pid {
+            50 => Some(ProcNode {
+                ppid: 49,
+                comm: "miner".into(),
+                cmdline: vec![],
+                exe_trusted: false,
+            }),
+            49 => Some(ProcNode {
+                ppid: 1,
+                comm: "gnome-terminal-".into(),
+                cmdline: vec![],
+                exe_trusted: false,
+            }),
+            _ => None,
+        };
+        assert_eq!(find_session_ancestor(50, spoofed), None);
     }
 
     #[test]
@@ -1796,7 +1960,7 @@ mod tests {
         let table = fake_table(&[(20, 21, "x", &[]), (21, 20, "y", &[])]);
         assert_eq!(find_session_ancestor(20, &table), None);
         // A session root more than 64 hops up is not found.
-        let mut rows: Vec<(u32, u32, String)> = vec![(100, 1, "sshd".into())];
+        let mut rows: Vec<(u32, u32, String)> = vec![(100, 1, "tmux: server".into())];
         for pid in 101..=200u32 {
             rows.push((pid, pid - 1, "sh".into()));
         }
@@ -1809,13 +1973,17 @@ mod tests {
                         ppid,
                         comm,
                         cmdline: vec![],
+                        exe_trusted: true,
                     },
                 )
             })
             .collect();
         let lookup = |pid: u32| map.get(&pid).cloned();
         assert_eq!(find_session_ancestor(200, lookup), None);
-        assert_eq!(find_session_ancestor(150, lookup), Some("sshd".into()));
+        assert_eq!(
+            find_session_ancestor(150, lookup),
+            Some("tmux: server".into())
+        );
     }
 
     #[test]
@@ -1824,9 +1992,6 @@ mod tests {
             "gnome-session-b",
             "gnome-shell",
             "plasmashell",
-            "sshd",
-            "sshd-session",
-            "login",
             "tmux: server",
             "screen",
             "SCREEN",
@@ -1849,6 +2014,9 @@ mod tests {
             "containerd-shim",
             "nginx",
             "bash",
+            "sshd",
+            "sshd-session",
+            "login",
         ] {
             assert!(!is_interactive_session(c, &[]), "{c} is not a session");
         }
@@ -1900,6 +2068,17 @@ mod tests {
             );
         }
 
+        // High-confidence types stay kill-bound even inside a session.
+        for (tt, sev) in [
+            (ThreatType::ReverseShell, ThreatSeverity::Critical),
+            (ThreatType::CryptoMiner, ThreatSeverity::High),
+        ] {
+            let e = ThreatEvent::new(tt.clone(), "process", "t").with_severity(sev);
+            let k = module.maybe_protect_user_session(e, 1000, Some("gnome-terminal-".into()));
+            assert_eq!(k.severity, sev, "{tt:?} must not be session-protected");
+            assert!(!k.details.contains_key("protected_user_session"));
+        }
+
         // Feature switch off.
         let cfg = ProcessConfig {
             protect_user_sessions: false,
@@ -1945,37 +2124,107 @@ mod tests {
         }
     }
 
+    /// Fake `/proc` for the build-artefact checks: every pid's parent is
+    /// pid 7 (`parent_comm`), and every exe and its dir are owned by `owner`.
+    struct FakeView {
+        parent_comm: &'static str,
+        owner: (u32, u32),
+    }
+
+    impl ProcView for FakeView {
+        fn node(&self, pid: u32) -> Option<ProcNode> {
+            let (ppid, comm) = if pid == 7 {
+                (1, self.parent_comm)
+            } else {
+                (7, "child")
+            };
+            Some(ProcNode {
+                ppid,
+                comm: comm.into(),
+                cmdline: vec![],
+                exe_trusted: false,
+            })
+        }
+        fn exe_owners(&self, _pid: u32, _exe: &str) -> Option<(u32, u32)> {
+            Some(self.owner)
+        }
+    }
+
     #[test]
-    fn test_go_test_binaries_are_benign() {
+    fn test_go_test_binaries_are_log_only_build_artifacts() {
         let module = ProcessModule::with_uid_range(ProcessConfig::default(), (1000, 60000));
+        let go = FakeView {
+            parent_comm: "go",
+            owner: (1000, 1000),
+        };
         for exe in [
             "/tmp/go-build811811540/b274/sweep.test",
             "/tmp/go-build811811540/b001/files.test (deleted)",
-            "/tmp/pytest-of-chris/pytest-12/bin/helper",
             "/tmp/tmpab12cd/target/debug/deps/aegis-0123",
-            "/tmp/.org.chromium.Chromium.xyz/chrome_crashpad",
         ] {
-            let threats = module.detect_suspicious_binaries(&[tmp_proc(exe, 1000)]);
-            assert!(threats.is_empty(), "{exe} must not be flagged");
+            let threats = module.detect_suspicious_binaries_with(&[tmp_proc(exe, 1000)], &go);
+            assert_eq!(threats.len(), 1, "{exe}");
+            let t = &threats[0];
+            assert_eq!(t.severity, ThreatSeverity::Info, "{exe}");
+            assert_eq!(t.details.get("benign_build_artifact").unwrap(), "true");
+            assert_eq!(t.details.get("build_tool_ancestor").unwrap(), "go");
+            // Routed by severity (Info -> Log), not by the kill override.
+            assert_eq!(t.details.get("degraded_by_dev_parent").unwrap(), "true");
         }
-        // Lookalikes are still flagged.
+        // Lookalike paths are flagged at full severity.
         for exe in [
             "/tmp/go-buildx/payload",
             "/tmp/evil/go-build1/x",
             "/dev/shm/go-build1/x",
         ] {
-            let threats = module.detect_suspicious_binaries(&[tmp_proc(exe, 1000)]);
-            assert_eq!(threats.len(), 1, "{exe} must still be flagged");
+            let threats = module.detect_suspicious_binaries_with(&[tmp_proc(exe, 1000)], &go);
+            assert_eq!(threats.len(), 1, "{exe}");
+            assert_eq!(threats[0].severity, ThreatSeverity::High, "{exe}");
+        }
+    }
+
+    #[test]
+    fn test_build_artifact_requires_ownership_and_build_tool() {
+        let module = ProcessModule::with_uid_range(ProcessConfig::default(), (1000, 60000));
+        let exe = "/tmp/go-build1/b001/x.test";
+        let cases = [
+            // Binary owned by someone else (planted in world-writable /tmp).
+            FakeView {
+                parent_comm: "go",
+                owner: (1001, 1000),
+            },
+            // Directory owned by someone else.
+            FakeView {
+                parent_comm: "go",
+                owner: (1000, 0),
+            },
+            // Right owner, but no build tool in the ancestry.
+            FakeView {
+                parent_comm: "bash",
+                owner: (1000, 1000),
+            },
+        ];
+        for view in &cases {
+            let threats = module.detect_suspicious_binaries_with(&[tmp_proc(exe, 1000)], view);
+            assert_eq!(threats.len(), 1);
+            assert_eq!(threats[0].severity, ThreatSeverity::High);
+            assert!(!threats[0].details.contains_key("benign_build_artifact"));
         }
     }
 
     #[test]
     fn test_benign_exec_not_honoured_for_service_accounts() {
-        // www-data (33) dropping a payload under a go-build lookalike dir.
+        // www-data (33) dropping a payload under a go-build lookalike dir,
+        // even with matching ownership and a "go" parent.
         let module = ProcessModule::with_uid_range(ProcessConfig::default(), (1000, 60000));
-        let threats =
-            module.detect_suspicious_binaries(&[tmp_proc("/tmp/go-build1/b001/x.test", 33)]);
+        let view = FakeView {
+            parent_comm: "go",
+            owner: (33, 33),
+        };
+        let threats = module
+            .detect_suspicious_binaries_with(&[tmp_proc("/tmp/go-build1/b001/x.test", 33)], &view);
         assert_eq!(threats.len(), 1);
+        assert_eq!(threats[0].severity, ThreatSeverity::High);
     }
 
     #[test]
@@ -1986,12 +2235,8 @@ mod tests {
         };
         let module = ProcessModule::with_uid_range(cfg, (1000, 60000));
         assert_eq!(module.benign_exec.len(), 1);
-        assert!(module
-            .detect_suspicious_binaries(&[tmp_proc("/tmp/ok/bin", 1000)])
-            .is_empty());
+        assert!(module.matches_benign_pattern("/tmp/ok/bin", 1000));
     }
-
-    // -- v2.6.2 proximity-signature tests ----------------------------------
 
     #[test]
     fn test_python_classic_reverse_shell_matches() {
