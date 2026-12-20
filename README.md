@@ -372,6 +372,14 @@ With this on, Aegis writes every active block into an nginx `geo` map and reload
 changes (at most once per `min_reload_interval_secs`). `geo` keys on `$remote_addr`, which realip has
 already replaced with the visitor's address.
 
+**One command:** `sudo aegis setup nginx-blocklist` does steps 1-4 below. It enables the writer, creates
+`conf.d/00-aegis-blocklist.conf` (only if `nginx.conf` includes `conf.d/*.conf` inside `http {}`), and
+adds `if ($aegis_blocked) { return 444; }` to the snippet that brings `real_ip_header` into your sites,
+if that snippet is only included inside `server {}` blocks. Vhost files are never edited: sites the
+snippet does not reach are listed with the line to add. Every changed file is backed up, `nginx -t` must
+pass or everything is restored, and then nginx is reloaded and Aegis restarted. `--dry-run` shows the
+diff and writes nothing. The manual steps:
+
 1. Enable it in `/etc/aegis/aegis.toml` and restart Aegis. The map file appears within about 10 seconds:
    ```toml
    [response.nginx_blocklist]
@@ -422,6 +430,14 @@ anyone else. Google Cloud customer VMs (`googleusercontent.com`) are deliberatel
 This adds an outer layer: blocked IPs are stopped by Cloudflare and never reach the tunnel or your nginx.
 Aegis owns **one IP List per account** (`list_name`, default `aegis_blocklist`) and **one WAF custom rule
 per zone** (`ip.src in $aegis_blocklist`). It never touches other lists, rules or tokens.
+
+**One command:** after creating the token (step 1), run `sudo aegis setup cloudflare`. It asks for the
+account name, account ID, zones and the token (input hidden), stores the token in
+`/etc/aegis/cloudflare.token` (or `cloudflare-<name>.token`, mode 0600), adds or updates the
+`[[cloudflare.accounts]]` entry, and runs the read-only check. If the check fails, the config is restored
+and the missing permission is named. If it passes, the block list is pushed once and Aegis is restarted.
+Re-running it updates the entry instead of adding another. For scripts: `--account-id`, `--name`,
+`--zones` and `--token-file <path>`. `--dry-run` runs the check and writes nothing. Or do it by hand:
 
 1. **Create a dedicated API token** (My Profile → API Tokens → Create Token → Custom token). Do not reuse
    the token of a DNS updater, tunnel or certbot.
@@ -541,6 +557,8 @@ Global options: `-c, --config <path>` (default search: `/etc/aegis/aegis.toml`,
 | `aegis config-upgrade [--dry-run]` | add new options to an existing config, with a backup |
 | `aegis cloudflare check` | read-only health check of every Cloudflare account, list and zone rule |
 | `aegis cloudflare sync [--dry-run]` | push the current block list to Cloudflare now |
+| `aegis setup nginx-blocklist [--dry-run] [--nginx-conf PATH]` | turn on the nginx blocklist: enable it in the config, load the map in `http {}`, add the check to the shared real-IP snippet, `nginx -t`, reload; rolls back on failure ([step 3](#3-enforce-blocks-in-nginx-responsenginx_blocklist)) |
+| `aegis setup cloudflare [--dry-run] [--name N] [--account-id ID] [--zones a.com,b.com] [--token-file PATH]` | turn on Cloudflare edge blocking: store the token (0600, never echoed), add the account, read-only check (restores the config if it fails), first push, restart ([step 5](#5-block-at-cloudflares-edge-optional)) |
 | `aegis baseline` | create or refresh the file integrity baseline |
 | `aegis fi --on\|--off` | turn file integrity monitoring on/off in the config (`--on` offers a baseline) |
 | `aegis audit [--profile server\|workstation] [--format text\|json\|html] [-o FILE]` | CIS-style compliance audit (SSH, firewall, permissions, services, kernel params) |

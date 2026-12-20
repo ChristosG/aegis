@@ -33,6 +33,44 @@ pub enum CloudflareAction {
     },
 }
 
+/// `aegis setup` subcommands: one-command setup of the layers that need
+/// host-specific edits. Each backs up what it changes, validates, and
+/// rolls back on failure; `--dry-run` writes nothing.
+#[derive(Subcommand, Debug)]
+pub enum SetupAction {
+    /// Turn on Cloudflare edge blocking: store a dedicated API token (0600),
+    /// add the account to aegis.toml, run the read-only check (restoring the
+    /// config if it fails), push the block list once and restart Aegis.
+    Cloudflare {
+        /// Account label (default "main"; also names the token file).
+        #[arg(long)]
+        name: Option<String>,
+        /// Cloudflare account ID (32 hex digits).
+        #[arg(long)]
+        account_id: Option<String>,
+        /// Zones that get the WAF rule, comma-separated ("*" = all).
+        #[arg(long, value_delimiter = ',')]
+        zones: Option<Vec<String>>,
+        /// Read the API token from this file instead of prompting for it.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Run the read-only check and show the changes; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Make nginx refuse IPs Aegis blocked (for sites behind a proxy or
+    /// tunnel): enable [response.nginx_blocklist], load the map in http {},
+    /// add the check to the shared real-IP snippet, `nginx -t`, reload.
+    NginxBlocklist {
+        /// nginx root config file.
+        #[arg(long, default_value = "/etc/nginx/nginx.conf")]
+        nginx_conf: PathBuf,
+        /// Show the planned changes as a diff; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
 /// Aegis -- Linux Security Monitoring & Response Tool
 #[derive(Parser, Debug)]
 #[command(
@@ -187,6 +225,12 @@ pub enum Commands {
     Cloudflare {
         #[command(subcommand)]
         action: CloudflareAction,
+    },
+
+    /// Guided setup of nginx / Cloudflare blocking for proxied sites.
+    Setup {
+        #[command(subcommand)]
+        action: SetupAction,
     },
 
     /// Manage the IP whitelist (IPs that are never blocked).
@@ -443,6 +487,52 @@ mod tests {
                 assert!(auto_respond);
             }
             _ => panic!("Expected Scan command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_setup() {
+        let cli = Cli::parse_from([
+            "aegis",
+            "setup",
+            "cloudflare",
+            "--account-id",
+            "0123456789abcdef0123456789abcdef",
+            "--zones",
+            "a.com,b.com",
+            "--token-file",
+            "/root/t",
+        ]);
+        match cli.command {
+            Commands::Setup {
+                action:
+                    SetupAction::Cloudflare {
+                        zones,
+                        token_file,
+                        name,
+                        dry_run,
+                        ..
+                    },
+            } => {
+                assert_eq!(zones.unwrap(), vec!["a.com", "b.com"]);
+                assert_eq!(token_file.unwrap(), PathBuf::from("/root/t"));
+                assert!(name.is_none() && !dry_run);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let cli = Cli::parse_from(["aegis", "setup", "nginx-blocklist", "--dry-run"]);
+        match cli.command {
+            Commands::Setup {
+                action:
+                    SetupAction::NginxBlocklist {
+                        nginx_conf,
+                        dry_run,
+                    },
+            } => {
+                assert_eq!(nginx_conf, PathBuf::from("/etc/nginx/nginx.conf"));
+                assert!(dry_run);
+            }
+            other => panic!("unexpected {other:?}"),
         }
     }
 }
