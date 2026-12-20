@@ -92,6 +92,10 @@ jobs:
   audit:
     name: Security Audit
     runs-on: ubuntu-latest
+    # Least privilege: the gitleaks step gets GITHUB_TOKEN to list PR commits.
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v5
         with:
@@ -121,7 +125,8 @@ jobs:
         run: cargo audit --ignore RUSTSEC-2026-0187
 
       - name: Gitleaks secret scan
-        uses: gitleaks/gitleaks-action@v2
+        # Pinned to an immutable commit (third-party action that receives a token).
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
         env:
           # Required by gitleaks-action to scan pull requests (lists PR commits).
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
