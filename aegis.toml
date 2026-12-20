@@ -58,6 +58,11 @@ c2_beacon_window = 300
 # --------------------------------------------------------------------------
 # Processes (matched on /proc/<pid>/comm, case-insensitive; a trailing `*`
 # is a prefix match) whose new outbound destinations produce NO event.
+# The ignore applies only when /proc/<pid>/exe is a root-owned system binary
+# (under /usr, /opt, /snap, /bin, /sbin or /lib) whose file name matches the
+# process name and is not an interpreter or loader (python, node, java,
+# ld-linux, ...), so malware renamed to "chrome" still gets an event. Apps installed in $HOME or run as AppImages
+# (Claude Code, Viber, your own tools) keep producing info-level events.
 # Only this detector honours the list: C2-beacon, suspicious-outbound and
 # threat-intel checks still cover these processes.
 # Generic interpreters (python3, node) are deliberately not listed: a new
@@ -126,12 +131,19 @@ detect_reverse_shells = true
 # --------------------------------------------------------------------------
 # v4 — owner protection
 # --------------------------------------------------------------------------
-# Regexes matched against a process's executable path. Matching binaries are
-# build/test artefacts and are never flagged as suspicious binaries (this is
-# what stops Aegis killing `go test` binaries in /tmp/go-build*/).
-# Honoured only for root and login users (uid >= UID_MIN in
-# /etc/login.defs), never for service accounts such as www-data, so a
-# compromised daemon cannot hide a payload in a lookalike directory.
+# Regexes matched against a process's executable path, for build/test
+# artefacts (this is what stops Aegis killing `go test` binaries in
+# /tmp/go-build*/). /tmp is world-writable, so a path match alone is not
+# trusted. A matching binary counts as a build artefact only when:
+#   - the process is root or a login user (uid >= UID_MIN in
+#     /etc/login.defs), never a service account such as www-data;
+#   - the binary AND its directory are owned by the process uid;
+#   - a build tool (go, cargo, rustc, pytest, bazel, nix) is an ancestor,
+#     its exe basename matches its name, and its exe is either a root-owned
+#     system binary (e.g. /usr/local/go/bin/go) or owned by the same user
+#     under ~/.cargo/bin, ~/.rustup/toolchains, ~/go, ~/sdk or ~/.local/go.
+# Verified artefacts are recorded as Info, log-only events tagged
+# `benign_build_artifact: true`. Anything else is checked as usual.
 benign_exec_patterns = [
   '^/tmp/go-build\d+/',
   '^/tmp/\.mount_',
@@ -144,11 +156,18 @@ benign_exec_patterns = [
   '^/tmp/tmp\w+/target/(debug|release)/',
 ]
 
-# Never auto-kill a login user's process (UID_MIN <= uid <= UID_MAX from
-# /etc/login.defs; default 1000..60000) that descends from an interactive
-# session: gnome-session*, gnome-shell, plasmashell, `systemd --user`, sshd,
-# sshd-session, login, tmux, screen, code, claude, cursor, or any terminal
-# emulator (comm containing "term", konsole, kitty, alacritty, ...).
+# Never auto-kill a login user's suspicious-binary process
+# (UID_MIN <= uid <= UID_MAX from /etc/login.defs; default 1000..60000) that
+# descends from an interactive session: gnome-session*, gnome-shell,
+# plasmashell, tmux, screen, code, claude, cursor, or a terminal emulator
+# (comm containing "term", konsole, kitty, alacritty, ...).
+# A session ancestor only counts if its executable is a root-owned binary
+# under /usr, /bin, /sbin, /lib, /opt or /snap whose file name matches the
+# process name, and is not an interpreter (a process can rename itself).
+# An sshd ancestor ANYWHERE in the chain disables protection (stolen SSH
+# credentials buy none, even inside tmux), and `systemd --user` does not
+# count (anything can be started with `systemd-run --user`).
+# Reverse shells and crypto miners are high-confidence and are still killed.
 # The detection still fires; it is demoted to medium/alert and tagged
 # `protected_user_session: true`. Root and service-account processes are
 # unaffected. Set to false on servers where nobody works interactively.
