@@ -23,6 +23,7 @@ use crate::core::threat::ThreatEvent;
 use crate::modules::{self, ScanModule};
 use crate::response::{ResponseAction, ResponseEngine};
 use crate::storage::{SeenEntry, Storage};
+use crate::util::trusted_ips::TrustedIpsReader;
 
 /// The central Aegis engine that orchestrates scanning modules, processes
 /// threat events, and coordinates automated responses.
@@ -41,6 +42,8 @@ pub struct Engine {
     alert_manager: Arc<AlertManager>,
     /// Persistence layer for threat logs and dedup state (Arc for sharing).
     storage: Arc<Storage>,
+    /// v4 WP-B: IPs with a recent successful SSH login (never auto-blocked).
+    trusted_ips: TrustedIpsReader,
 }
 
 impl Engine {
@@ -177,6 +180,7 @@ impl Engine {
             response_engine: Arc::new(response_engine),
             alert_manager: Arc::new(alert_manager),
             storage: Arc::new(storage),
+            trusted_ips: TrustedIpsReader::new(&data_dir),
         }
     }
 
@@ -745,7 +749,12 @@ impl Engine {
         // Auto-respond if the response engine is enabled.
         if self.config.response.enabled {
             let action = self.response_engine.determine_action(&threat);
-            if action != ResponseAction::Log {
+            if self.downgrade_if_trusted(&mut threat, &action) {
+                println!(
+                    "    {} trusted IP, block skipped",
+                    "RESPONSE:".yellow().bold()
+                );
+            } else if action != ResponseAction::Log {
                 let mut state = self.state.write().await;
                 match self.response_engine.respond(&threat, &mut state).await {
                     Ok(msg) => {
@@ -788,7 +797,7 @@ impl Engine {
 
         for threat in threats.iter_mut() {
             let action = self.response_engine.determine_action(threat);
-            if action == ResponseAction::Log {
+            if action == ResponseAction::Log || self.downgrade_if_trusted(threat, &action) {
                 continue;
             }
 
@@ -813,6 +822,30 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// v4 WP-B: a source IP with a recent successful SSH login from a public
+    /// address is never auto-blocked. When `action` would block, tag the
+    /// threat (`trusted_ip: true`, `response_action: alert`) and return true
+    /// so the caller skips the response engine; the alert path still runs.
+    fn downgrade_if_trusted(&self, threat: &mut ThreatEvent, action: &ResponseAction) -> bool {
+        if !matches!(action, ResponseAction::Block | ResponseAction::BlockAndKill) {
+            return false;
+        }
+        let Some(ip) = threat.source_ip else {
+            return false;
+        };
+        if !self.trusted_ips.is_trusted(&ip) {
+            return false;
+        }
+        info!(ip = %ip, threat_type = %threat.threat_type, "Trusted IP (recent successful login): block downgraded to alert");
+        threat
+            .details
+            .insert("trusted_ip".to_string(), "true".to_string());
+        threat
+            .details
+            .insert("response_action".to_string(), "alert".to_string());
+        true
     }
 
     /// Save the current block list to disk.
@@ -928,6 +961,39 @@ mod tests {
         engine.register_module(Box::new(NetworkModule::new(NetworkConfig::default())));
         assert_eq!(engine.modules.len(), 1);
         assert_eq!(engine.modules[0].name(), "network");
+    }
+
+    #[tokio::test]
+    async fn test_trusted_ip_downgrades_block_to_alert() {
+        use crate::core::threat::ThreatType;
+        use crate::util::trusted_ips::TrustedIps;
+
+        let (config, tmp) = test_config();
+        let engine = Engine::new(config);
+        let trusted: std::net::IpAddr = "8.8.8.8".parse().unwrap();
+        let other: std::net::IpAddr = "9.9.9.9".parse().unwrap();
+
+        let mut store = TrustedIps::default();
+        store.mark(trusted, "chris", Utc::now(), 30);
+        store.save(&TrustedIps::path_in(tmp.path())).unwrap();
+
+        let mut t = ThreatEvent::new(ThreatType::BruteForce, "auth", "bf").with_source_ip(trusted);
+        assert!(engine.downgrade_if_trusted(&mut t, &ResponseAction::Block));
+        assert_eq!(
+            t.details.get("trusted_ip").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            t.details.get("response_action").map(String::as_str),
+            Some("alert")
+        );
+
+        // Non-blocking actions and untrusted IPs are untouched.
+        let mut t = ThreatEvent::new(ThreatType::BruteForce, "auth", "bf").with_source_ip(trusted);
+        assert!(!engine.downgrade_if_trusted(&mut t, &ResponseAction::Alert));
+        let mut t = ThreatEvent::new(ThreatType::BruteForce, "auth", "bf").with_source_ip(other);
+        assert!(!engine.downgrade_if_trusted(&mut t, &ResponseAction::Block));
+        assert!(!t.details.contains_key("trusted_ip"));
     }
 
     #[tokio::test]
