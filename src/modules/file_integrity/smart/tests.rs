@@ -370,7 +370,8 @@ fn snapd_units_masks_and_package_unit_links_are_silent() {
     let sys = fx.p("etc/systemd/system");
     std::fs::write(
         sys.join("snap-core22-1234.mount"),
-        "[Unit]\nDescription=Mount unit for core22\nX-Snappy=yes\n",
+        "[Unit]\nDescription=Mount unit for core22\n[Mount]\n\
+         What=/var/lib/snapd/snaps/core22_1234.snap\nWhere=/snap/core22/1234\n",
     )
     .unwrap();
     std::os::unix::fs::symlink("/dev/null", sys.join("apport.service")).unwrap();
@@ -391,6 +392,78 @@ fn snapd_units_masks_and_package_unit_links_are_silent() {
         summary(&s.scan()),
         vec![(ThreatType::PersistenceChange, ThreatSeverity::High)]
     );
+}
+
+#[test]
+fn snap_refresh_is_silent_but_fake_snap_units_are_not() {
+    let fx = Fx::new();
+    let sys = fx.p("etc/systemd/system");
+    let mount = "[Unit]\nDescription=Mount unit for code, revision 286\n[Mount]\n\
+                 What=/var/lib/snapd/snaps/code_286.snap\nWhere=/snap/code/286\nType=squashfs\n";
+    std::fs::write(sys.join("snap-code-286.mount"), mount).unwrap();
+    let s = fx.scanner();
+    s.scan();
+    tick();
+    // A refresh: new revision unit, old one removed. Real snapd mounts
+    // carry no X-Snappy marker.
+    std::fs::write(sys.join("snap-code-287.mount"), mount.replace("286", "287")).unwrap();
+    std::fs::remove_file(sys.join("snap-code-286.mount")).unwrap();
+    std::fs::write(
+        sys.join("snap.certbot.renew.service"),
+        "[Unit]\nX-Snappy=yes\n[Service]\nEnvironmentFile=-/etc/environment\n\
+         ExecStart=/usr/bin/snap run --timer=\"00:00~24:00/2\" certbot.renew\n",
+    )
+    .unwrap();
+    assert!(s.scan().is_empty());
+    // The marker alone does not make a unit snapd's.
+    tick();
+    for (name, body) in [
+        ("snap.evil.service", "[Unit]\nX-Snappy=yes\n[Service]\nExecStart=/tmp/payload\n"),
+        (
+            "snap.sneaky.service",
+            "[Unit]\nX-Snappy=yes\n[Service]\nEnvironment=LD_PRELOAD=/tmp/x.so\nExecStart=/usr/bin/snap run a\n",
+        ),
+        ("snap-fake-1.mount", "[Mount]\nWhat=/tmp/evil.img\nWhere=/snap/fake/1\n"),
+        (
+            "var-snap-x.mount",
+            "[Mount]\nWhat=/tmp/evil\nWhere=/usr/bin\nX-SnapdOrigin=mount-control\n",
+        ),
+    ] {
+        std::fs::write(sys.join(name), body).unwrap();
+    }
+    std::fs::write(
+        sys.join("var-snap-firefox-common-host\\x2dhunspell.mount"),
+        "[Mount]\nWhat=/usr/share/hunspell\nWhere=/var/snap/firefox/common/host-hunspell\n\
+         Options=ro,bind\nX-SnapdOrigin=mount-control\n",
+    )
+    .unwrap();
+    assert_eq!(
+        s.scan().len(),
+        4,
+        "the real mount-control bind is fine, the fakes are not"
+    );
+}
+
+#[test]
+fn symlinked_path_hijack_is_critical() {
+    let fx = Fx::new();
+    std::fs::write(fx.p("usr/bin/sudo"), b"real sudo").unwrap();
+    fx.install("sudo", "usr/bin/sudo", b"real sudo");
+    std::fs::create_dir_all(fx.p("usr/local/lib")).unwrap();
+    std::fs::write(fx.p("usr/local/lib/evil"), b"capture").unwrap();
+    let s = fx.scanner();
+    s.scan();
+    tick();
+    std::os::unix::fs::symlink("../lib/evil", fx.p("usr/local/bin/sudo")).unwrap();
+    // A harmless alias back to the real command stays silent.
+    std::os::unix::fs::symlink("../../bin/ls", fx.p("usr/local/bin/ls")).unwrap();
+    fx.dpkg_ran(); // not even a package run softens a hijack
+    let ev = s.scan();
+    assert_eq!(
+        summary(&ev),
+        vec![(ThreatType::PersistenceChange, ThreatSeverity::Critical)]
+    );
+    assert!(ev[0].description.contains("PATH hijack"));
 }
 
 #[test]
@@ -527,6 +600,20 @@ fn real_system_smoke() {
     }
     let st = s.state.lock().unwrap();
     println!("entries: {}", st.baseline.as_ref().unwrap().entries.len());
+    // Every real snapd unit must pass the strict check, or the next snap
+    // refresh would alert.
+    let (mut ok, mut bad) = (0, Vec::new());
+    for e in std::fs::read_dir("/etc/systemd/system").unwrap().flatten() {
+        let p = e.path();
+        if snap_unit_name(&p) && p.is_file() && !p.is_symlink() {
+            if is_snapd_unit(&p) {
+                ok += 1;
+            } else {
+                bad.push(p);
+            }
+        }
+    }
+    println!("snapd units recognised: {ok}, rejected: {bad:?}");
 }
 
 #[test]

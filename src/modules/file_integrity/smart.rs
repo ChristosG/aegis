@@ -878,18 +878,17 @@ impl SmartScanner {
                             )
                         }
                     }
-                    Category::LocalBinaries => self.local_binary(p),
+                    Category::LocalBinaries => {
+                        let (sev, detail, _) = self.local_binary(p);
+                        (sev, detail)
+                    }
                     Category::Binaries | Category::PamModules => (
                         cur.cat.severity(),
                         "not installed by any package".to_string(),
                     ),
                     c => (c.severity(), c.label().to_string()),
                 };
-                let mut note = String::new();
-                if ctx.package_ran && sev > ThreatSeverity::Low && cur.cat != Category::Preload {
-                    sev = ThreatSeverity::Low;
-                    note = " (during a package install/upgrade)".into();
-                }
+                let note = soften(&mut sev, cur.cat, ctx);
                 Some(Finding {
                     ty: if cur.cat == Category::Extra {
                         if old.is_some() {
@@ -913,7 +912,7 @@ impl SmartScanner {
 
     /// /usr/local/bin comes before /usr/bin in PATH: a file there with the
     /// name of a system command runs instead of it.
-    fn local_binary(&self, p: &Path) -> (ThreatSeverity, String) {
+    fn local_binary(&self, p: &Path) -> (ThreatSeverity, String, Option<PathBuf>) {
         let name = p
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -921,16 +920,19 @@ impl SmartScanner {
         let shadows = ["/usr/bin", "/usr/sbin", "/bin", "/sbin"]
             .iter()
             .find(|d| self.at(d).join(&name).exists());
+        let shadowed = shadows.map(|d| self.at(d).join(&name));
         match shadows {
             Some(d) if SENSITIVE_COMMANDS.contains(&name.as_str()) => (
                 ThreatSeverity::Critical,
                 format!("shadows {d}/{name}: it runs instead of the real {name} (PATH hijack)"),
+                shadowed,
             ),
             Some(d) => (
                 ThreatSeverity::Medium,
                 format!("shadows {d}/{name} (runs first in PATH)"),
+                shadowed,
             ),
-            None => (ThreatSeverity::Low, "not from a package".into()),
+            None => (ThreatSeverity::Low, "not from a package".into(), None),
         }
     }
 
@@ -958,6 +960,32 @@ impl SmartScanner {
         if target == "/dev/null" {
             return None; // a masked unit
         }
+        let shown = p.display().to_string();
+        let tag = format!("-> {}", target.chars().take(40).collect::<String>());
+        // A link named like a system command in /usr/local/bin runs first
+        // in PATH, wherever it points: judge it by its name, unless it
+        // points straight back at the command it shadows.
+        if cur.cat == Category::LocalBinaries {
+            if let (mut sev, detail, Some(shadowed)) = self.local_binary(p) {
+                let real = std::fs::canonicalize(&shadowed).ok();
+                if real.is_some() && self.resolve_link(p) == real {
+                    return None;
+                }
+                let note = soften(&mut sev, cur.cat, ctx);
+                return Some(Finding {
+                    ty: ThreatType::PersistenceChange,
+                    severity: sev,
+                    subject: shown.clone(),
+                    tag,
+                    message: format!(
+                        "{}: symlink {shown} -> {target} {detail}{note}",
+                        cur.cat.label()
+                    ),
+                    category: Some(cur.cat),
+                    package: None,
+                });
+            }
+        }
         if let Some(t) = self.resolve_link(p) {
             // Points at something we watch (reported on its own) or at a
             // file a package installed.
@@ -972,17 +1000,12 @@ impl SmartScanner {
             Category::LocalBinaries => ThreatSeverity::Low,
             c => c.severity(),
         };
-        let mut note = String::new();
-        if ctx.package_ran && sev > ThreatSeverity::Low && cur.cat != Category::Preload {
-            sev = ThreatSeverity::Low;
-            note = " (during a package install/upgrade)".into();
-        }
-        let shown = p.display().to_string();
+        let note = soften(&mut sev, cur.cat, ctx);
         Some(Finding {
             ty: ThreatType::PersistenceChange,
             severity: sev,
             subject: shown.clone(),
-            tag: format!("-> {}", target.chars().take(40).collect::<String>()),
+            tag,
             message: format!(
                 "{}: {} symlink {shown} -> {target} (target is not from any package){note}",
                 cur.cat.label(),
@@ -1007,6 +1030,21 @@ enum Pending {
     Meta(PathBuf, Entry),
     /// New or retargeted symlink: (path, is new).
     Link(PathBuf, bool),
+}
+
+/// Lower a finding made while dpkg ran to Low (package postinsts create
+/// cron jobs, units, users). Never Critical ones (PATH hijacks) and never
+/// the preload file: no package installs those.
+fn soften(sev: &mut ThreatSeverity, cat: Category, ctx: &Ctx) -> String {
+    if ctx.package_ran
+        && *sev > ThreatSeverity::Low
+        && *sev < ThreatSeverity::Critical
+        && cat != Category::Preload
+    {
+        *sev = ThreatSeverity::Low;
+        return " (during a package install/upgrade)".into();
+    }
+    String::new()
 }
 
 /// Same bytes, new metadata: only privilege-granting changes matter.
@@ -1079,6 +1117,8 @@ fn judge_gone(p: &Path, old: &Entry, idx: &PackageIndex) -> Option<Finding> {
             ),
             // Removed by apt (no package lists it any more) or by the user.
             Category::Binaries | Category::LocalBinaries => return None,
+            // snapd removes the old revision's units on every refresh.
+            Category::Services if snap_unit_name(p) => return None,
             Category::Extra => (
                 ThreatType::FileDeleted,
                 ThreatSeverity::Medium,
@@ -1147,15 +1187,71 @@ pub fn to_events(mut findings: Vec<Finding>) -> Vec<ThreatEvent> {
     out
 }
 
-/// snapd writes its own mount/service units into /etc/systemd/system on
-/// every snap refresh; it marks them `X-Snappy=yes`.
-fn is_snapd_unit(p: &Path) -> bool {
+fn snap_unit_name(p: &Path) -> bool {
     let name = p
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    (name.starts_with("snap-") || name.starts_with("snap.") || name.starts_with("var-snap-"))
-        && read_text(p).is_some_and(|t| t.lines().any(|l| l.trim() == "X-Snappy=yes"))
+    name.starts_with("snap-") || name.starts_with("snap.") || name.starts_with("var-snap-")
+}
+
+/// snapd writes its own units into /etc/systemd/system on every snap
+/// refresh. A marker in the file proves nothing (anyone can write
+/// `X-Snappy=yes`), so the content must be what snapd generates: mounts of
+/// /var/lib/snapd/snaps images under /snap, or services that only run
+/// `/usr/bin/snap run ...`, with no environment of their own.
+fn is_snapd_unit(p: &Path) -> bool {
+    if !snap_unit_name(p) {
+        return false;
+    }
+    let Some(text) = read_text(p) else {
+        return false;
+    };
+    let mount = p.extension().is_some_and(|e| e == "mount");
+    // Mounts run no code; what matters is that they only mount inside
+    // snap's own trees: a snap image, or a host directory bound in by
+    // snapd's mount-control interface.
+    let (mut marker, mut what, mut target, mut mount_control) = (false, false, false, false);
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if k.starts_with("Exec") {
+            let cmd = v.trim_start_matches(['-', '@', '+', '!', ':']);
+            let snapd = cmd == "/usr/bin/snap"
+                || cmd.starts_with("/usr/bin/snap ")
+                || cmd.starts_with("/usr/lib/snapd/");
+            if mount || !snapd {
+                return false;
+            }
+        } else if k == "What" {
+            what = v.starts_with("/var/lib/snapd/");
+        } else if k == "Where" {
+            if !(v.starts_with("/snap/") || v.starts_with("/var/snap/")) || v.contains("..") {
+                return false;
+            }
+            target = true;
+        } else if k == "X-SnapdOrigin" {
+            mount_control = v == "mount-control";
+        } else if k == "EnvironmentFile" {
+            if v.trim_start_matches('-') != "/etc/environment" {
+                return false;
+            }
+        } else if k.starts_with("Environment") || k.contains("LD_") || k == "BindPaths" {
+            return false;
+        } else if k == "X-Snappy" {
+            marker = v == "yes";
+        }
+    }
+    if mount {
+        target && (what || mount_control)
+    } else {
+        marker
+    }
 }
 
 /// authorized_keys lines reduced to "type comment [fingerprint]".

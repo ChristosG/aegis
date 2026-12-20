@@ -194,7 +194,28 @@ impl Accounts {
             }
         };
 
+        // sudo and friends match a user's primary group too (`%sudo` in
+        // sudoers), so a primary gid moving into one is a group join.
+        let privileged_gid = |gid: u32| {
+            self.groups
+                .iter()
+                .find(|(n, g)| g.gid == gid && PRIVILEGED_GROUPS.contains(&n.as_str()))
+                .map(|(n, _)| n.clone())
+        };
         for (name, u) in &self.users {
+            let gid_now = privileged_gid(u.gid);
+            let gid_was = old.users.get(name).map(|w| w.gid);
+            if let Some(g) = &gid_now {
+                if gid_was != Some(u.gid) && u.uid != 0 {
+                    out.push(finding(
+                        soften(ThreatSeverity::High),
+                        &format!("{name}@{g}"),
+                        format!(
+                            "account '{name}' now has the privileged group '{g}' as its primary group{pkg_note}"
+                        ),
+                    ));
+                }
+            }
             match old.users.get(name) {
                 None => {
                     if u.uid == 0 {
@@ -431,6 +452,27 @@ mod tests {
         let blind_old = Accounts::parse(PASSWD, None, GROUP);
         let blind_new = Accounts::parse(PASSWD, None, GROUP);
         assert!(blind_new.diff(&blind_old, false).is_empty());
+    }
+
+    #[test]
+    fn primary_group_into_sudo_is_a_group_join() {
+        let old = base();
+        let p = PASSWD.replace(
+            "chris:x:1000:1000:Chris:/home/chris:/bin/bash",
+            "chris:x:1000:27:Chris:/home/chris:/bin/bash",
+        );
+        let new = Accounts::parse(&p, Some(SHADOW), GROUP);
+        assert_eq!(
+            sevs(&new.diff(&old, false)),
+            vec![(ThreatSeverity::High, "chris@sudo".into())]
+        );
+        let p2 = format!("{PASSWD}eve:x:1001:998::/home/eve:/bin/bash\n");
+        let new2 = Accounts::parse(&p2, Some(SHADOW), GROUP);
+        let f = sevs(&new2.diff(&old, false));
+        assert!(
+            f.contains(&(ThreatSeverity::High, "eve@docker".into())),
+            "{f:?}"
+        );
     }
 
     #[test]
