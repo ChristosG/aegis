@@ -211,7 +211,14 @@ trust_successful_logins_days = 30
 
 [web]
 enabled = true
-# Nginx access log paths
+# Nginx access log paths. The format is auto-detected per line: nginx
+# "combined", or combined with a leading (recommended) or trailing $host.
+# With a host field, every web event gets a `vhost` detail. Recommended
+# nginx config (http {} block), then `access_log ... aegis;` per server:
+#
+#   log_format aegis '$host $remote_addr - $remote_user [$time_local] '
+#                    '"$request" $status $body_bytes_sent '
+#                    '"$http_referer" "$http_user_agent"';
 access_log_paths = ["/var/log/nginx/access.log"]
 # Request rate threshold per IP per minute for DDoS detection
 ddos_threshold = 200
@@ -219,9 +226,19 @@ ddos_threshold = 200
 detect_sqli = true
 # Enable path traversal detection
 detect_path_traversal = true
-# Enable scanner detection
+# Enable scanner detection. A probe path (/admin, /phpmyadmin, /.git, ...)
+# only counts when the server refused it (400/403/404/405/410/444), never for
+# /.well-known/*, robots.txt, sitemap.xml, favicon.ico or static assets.
+# One probe is low confidence: scanner_probe only alerts and the reputation
+# engine ([reputation]) blocks once probes add up. A scanner User-Agent from
+# the list below scores `scanner_ua` (100) and blocks on its own.
 detect_scanners = true
-# Known scanner user agents (partial match)
+# Credential/config grabs (/.env, /.git/config, .aws/credentials, /@fs/,
+# id_rsa, cloud metadata SSRF, ...) -> sensitive_file_probe (zero tolerance).
+# Not counted when the server answered 200/304 (except metadata SSRF).
+detect_sensitive_files = true
+# Known scanner user agents (case-insensitive substring; "httpx" matches only
+# the projectdiscovery tool, never the python-httpx library)
 scanner_agents = ["nikto", "sqlmap", "nmap", "masscan", "zgrab", "gobuster", "dirbuster", "wfuzz", "nuclei", "httpx"]
 # High-traffic path prefixes that use a separate (higher) DDoS threshold.
 # WebSocket upgrades and common SSE/streaming paths (/sse, /events, /stream,
@@ -354,7 +371,7 @@ whitelist = [
 # scanner_probe, or brute_force unless you're sure your thresholds won't
 # false-positive on legitimate traffic spikes.
 # See: docs/specs/2026-04-05-aegis-v2-design.md §3
-# zero_tolerance_threats = ["path_traversal", "sqli_attempt", "reverse_shell"]
+# zero_tolerance_threats = ["path_traversal", "sqli_attempt", "reverse_shell", "sensitive_file_probe"]
 
 # --------------------------------------------------------------------------
 # v2.6.0 — Bucket D drift detection
@@ -436,7 +453,11 @@ whitelist = [
 [response.overrides]
 crypto_miner = "kill"
 reverse_shell = "kill"
-scanner_probe = "block"
+# v4: one probe path is low confidence; the reputation engine blocks.
+scanner_probe = "alert"
+# v4: per-attempt SSH signals only feed the reputation engine.
+ssh_invalid_user = "log"
+ssh_failed_auth = "log"
 syn_flood = "block"
 brute_force = "block"
 port_scan = "block"
@@ -529,6 +550,38 @@ min_severity = "high"
 # are reported. Comments are sanitized: threat type plus the attacker's request
 # path (max 120 chars); your hostnames, vhosts, local paths and IPs are stripped.
 # Can also be toggled from the dashboard's Defense page.
+# --------------------------------------------------------------------------
+# v4 reputation engine
+# --------------------------------------------------------------------------
+# Every inbound event adds weight x count points to its source IP; scores
+# halve every half_life_minutes. At block_threshold a `reputation_block` goes
+# through the normal response path (whitelist, trusted IPs, safety pin,
+# strikes -> 1h/24h/7d/permanent, AbuseIPDB). Persisted in
+# <data_dir>/reputation.json. Top scores are on the /defense dashboard.
+[reputation]
+enabled = true
+block_threshold = 100
+half_life_minutes = 60
+# max_tracked_ips = 100000
+
+# Points per occurrence. Keys missing here use the built-in defaults.
+[reputation.weights]
+scanner_probe = 35          # refused probe path (3 -> block)
+scanner_ua = 100            # self-identifying scanner User-Agent
+http_444 = 20               # default-deny vhost, max 10 counted per 5 min
+http_404_burst = 60         # >=10 404s in 5 min, >=70% of the IP's requests
+http_404_flood = 100        # >=25 404s in 5 min, >=70% of the IP's requests
+sensitive_file_probe = 100
+path_traversal = 100
+sqli_attempt = 100
+web_ddos = 60
+ssh_invalid_user = 50       # one attempt at root / non-existent / disallowed user
+ssh_failed_auth = 20        # one failed password for a valid user
+brute_force = 100
+ssh_protocol_probe = 15     # per malformed handshake (a burst of 10 = 150)
+port_scan = 100
+honeypot_connection = 100
+
 [abuseipdb]
 enabled = false
 # AbuseIPDB v2 API key (or set the AEGIS_ABUSEIPDB_KEY env var, which wins).

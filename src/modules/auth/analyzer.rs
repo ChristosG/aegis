@@ -521,8 +521,18 @@ impl AuthAnalyzer {
     }
 
     /// Feed one counted attempt into the fast and slow windows.
+    ///
+    /// v4 WP-C: every counted attempt from a public IP also yields one
+    /// Low-severity per-attempt event (`ssh_invalid_user` for invalid,
+    /// disallowed or root users, `ssh_failed_auth` otherwise) with
+    /// `signal_count` = attempts. They never block on their own (default
+    /// override `log`) but feed the reputation engine, which catches
+    /// distributed botnets making 1-2 attempts per IP.
     fn attempt(&mut self, a: Attempt) -> Vec<ThreatEvent> {
         let mut out = Vec::new();
+        if !is_private(&a.ip) {
+            out.push(per_attempt_event(&a));
+        }
         let hit = |weight: u32| Hit {
             ts: a.ts,
             user: a.user.clone(),
@@ -609,6 +619,9 @@ impl AuthAnalyzer {
             .with_target("sshd")
             .with_detail("probe_type", "ssh_protocol_probe")
             .with_detail("probe_count", count.to_string())
+            // WP-C: reputation adds ssh_protocol_probe (15) per probe, so a
+            // real burst (>= PROBE_THRESHOLD = 10) reaches the threshold.
+            .with_detail("signal_count", count.to_string())
             .with_detail("threshold", PROBE_THRESHOLD.to_string())
             .with_detail("reasons", reasons.join(","))
             .with_detail("detection_source", source.as_str()),
@@ -688,6 +701,35 @@ impl AuthAnalyzer {
 }
 
 /// Build the `brute_force` event for a window that just crossed.
+/// Low-severity per-attempt event (see [`AuthAnalyzer::attempt`]).
+fn per_attempt_event(a: &Attempt) -> ThreatEvent {
+    let (tt, what) = if a.heavy {
+        (ThreatType::SshInvalidUser, "invalid/root/disallowed user")
+    } else {
+        (ThreatType::SshFailedAuth, "failed authentication")
+    };
+    let user: String = a.user.as_deref().unwrap_or("").chars().take(64).collect();
+    ThreatEvent::new(
+        tt,
+        "auth",
+        format!(
+            "SSH {} for '{}' from {} ({} attempt(s))",
+            what, user, a.ip, a.count
+        ),
+    )
+    .with_severity(ThreatSeverity::Low)
+    .with_source_ip(a.ip)
+    .with_target("sshd")
+    .with_detail("username", user)
+    .with_detail("attempt_kind", a.kind)
+    .with_detail("signal_count", a.count.to_string())
+    .with_detail(
+        "source_port",
+        a.port.map(|p| p.to_string()).unwrap_or_default(),
+    )
+    .with_detail("detection_source", a.source.as_str())
+}
+
 fn brute_force_event(
     ip: IpAddr,
     w: &IpWindow,
@@ -822,7 +864,7 @@ mod tests {
                 t0 + Duration::seconds(i as i64),
                 1000 + i,
                 &format!(
-                    "Failed password for invalid user root from 164.30.17.82 port {} ssh2",
+                    "Failed password for invalid user root from 203.0.113.82 port {} ssh2",
                     51000 + i
                 ),
                 Source::Journald,
@@ -831,7 +873,7 @@ mod tests {
         let bf = brute(&events);
         assert_eq!(bf.len(), 1, "emit exactly once per window crossing");
         assert_eq!(bf[0].severity, ThreatSeverity::High);
-        assert_eq!(bf[0].source_ip, Some("164.30.17.82".parse().unwrap()));
+        assert_eq!(bf[0].source_ip, Some("203.0.113.82".parse().unwrap()));
         assert_eq!(bf[0].details["failed_count"], "5");
         assert_eq!(bf[0].details["detection_source"], "journald");
     }
@@ -1046,6 +1088,123 @@ mod tests {
         assert_eq!(probes[0].severity, ThreatSeverity::Medium);
         assert_eq!(probes[0].source_ip, Some("45.1.1.1".parse().unwrap()));
         assert!(brute(&ev).is_empty(), "probes are not auth attempts");
+        // WP-C: the burst scores 15 x 10 = 150 in the reputation engine.
+        assert_eq!(probes[0].details["signal_count"], "10");
+        let mut rep = crate::core::reputation::ReputationEngine::default();
+        let blk = rep.evaluate(probes[0], t0, false, false);
+        assert!(blk.is_some(), "a real protocol-probe burst must block");
+    }
+
+    fn attempts_of(events: &[ThreatEvent]) -> Vec<&ThreatEvent> {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.threat_type,
+                    ThreatType::SshInvalidUser | ThreatType::SshFailedAuth
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn per_attempt_events_for_public_ips_only() {
+        let mut a = AuthAnalyzer::new(cfg(50));
+        let t0 = Utc::now();
+        let ev = feed(
+            &mut a,
+            &[
+                rec(
+                    t0,
+                    1,
+                    "Invalid user oracle from 203.0.113.20 port 1",
+                    Source::Journald,
+                ),
+                // Same guess as the Invalid user line: not double counted.
+                rec(
+                    t0,
+                    1,
+                    "Failed password for invalid user oracle from 203.0.113.20 port 1 ssh2",
+                    Source::Journald,
+                ),
+                rec(
+                    t0,
+                    2,
+                    "Failed password for root from 198.51.100.21 port 2 ssh2",
+                    Source::Journald,
+                ),
+                rec(
+                    t0,
+                    3,
+                    "User admin from 203.0.113.22 not allowed because not listed in AllowUsers",
+                    Source::Journald,
+                ),
+                rec(
+                    t0,
+                    4,
+                    "Failed password for chris from 198.51.100.23 port 4 ssh2",
+                    Source::Journald,
+                ),
+                // Loopback (cloudflared) and private sources emit nothing.
+                rec(
+                    t0,
+                    5,
+                    "Failed password for chris from 127.0.0.1 port 5 ssh2",
+                    Source::Journald,
+                ),
+                rec(
+                    t0,
+                    6,
+                    "Invalid user x from 192.168.1.9 port 6",
+                    Source::Journald,
+                ),
+            ],
+        );
+        let at = attempts_of(&ev);
+        let kinds: Vec<(String, ThreatType)> = at
+            .iter()
+            .map(|e| (e.source_ip.unwrap().to_string(), e.threat_type.clone()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("203.0.113.20".to_string(), ThreatType::SshInvalidUser),
+                ("198.51.100.21".to_string(), ThreatType::SshInvalidUser),
+                ("203.0.113.22".to_string(), ThreatType::SshInvalidUser),
+                ("198.51.100.23".to_string(), ThreatType::SshFailedAuth),
+            ]
+        );
+        assert!(at.iter().all(|e| e.severity == ThreatSeverity::Low));
+        assert_eq!(at[0].details["signal_count"], "1");
+        assert!(brute(&ev).is_empty());
+    }
+
+    #[test]
+    fn two_invalid_user_attempts_reach_reputation_threshold() {
+        // Distributed botnet: 2 tries per IP never trip brute_force, but
+        // ssh_invalid_user (50 each) blocks via reputation.
+        let mut a = AuthAnalyzer::new(AnalyzerConfig::default());
+        let mut rep = crate::core::reputation::ReputationEngine::default();
+        let t0 = Utc::now();
+        let mut blocks = 0;
+        for (i, ip) in ["203.0.113.30", "203.0.113.30", "198.51.100.31"]
+            .iter()
+            .enumerate()
+        {
+            let ev = a.ingest(&rec(
+                t0 + Duration::seconds(i as i64),
+                100 + i as u32,
+                &format!("Invalid user admin from {ip} port {}", 40000 + i),
+                Source::Journald,
+            ));
+            assert!(brute(&ev).is_empty());
+            for e in attempts_of(&ev) {
+                if rep.evaluate(e, t0, false, false).is_some() {
+                    blocks += 1;
+                }
+            }
+        }
+        assert_eq!(blocks, 1, "only the IP with two attempts is blocked");
     }
 
     #[test]
@@ -1186,7 +1345,7 @@ mod tests {
         );
     }
 
-    /// 164.30.17.82-style: one root attempt every ~2 hours. Fast window
+    /// 203.0.113.82-style: one root attempt every ~2 hours. Fast window
     /// never sees more than 1; slow window (weight 2 for root/invalid)
     /// crosses 8 at the 4th attempt.
     #[test]
@@ -1200,14 +1359,14 @@ mod tests {
             events.extend(a.ingest(&rec(
                 ts,
                 pid,
-                "User root from 164.30.17.82 not allowed because not listed in AllowUsers",
+                "User root from 203.0.113.82 not allowed because not listed in AllowUsers",
                 Source::Journald,
             )));
             events.extend(a.ingest(&rec(
                 ts,
                 pid,
                 &format!(
-                    "Failed password for invalid user root from 164.30.17.82 port {} ssh2",
+                    "Failed password for invalid user root from 203.0.113.82 port {} ssh2",
                     50000 + i
                 ),
                 Source::Journald,
@@ -1215,14 +1374,14 @@ mod tests {
             events.extend(a.ingest(&rec(
                 ts,
                 pid,
-                "Received disconnect from 164.30.17.82 port 50000:11: Bye Bye [preauth]",
+                "Received disconnect from 203.0.113.82 port 50000:11: Bye Bye [preauth]",
                 Source::Journald,
             )));
             events.extend(a.ingest(&rec(
                 ts,
                 pid,
                 &format!(
-                    "Disconnected from invalid user root 164.30.17.82 port {} [preauth]",
+                    "Disconnected from invalid user root 203.0.113.82 port {} [preauth]",
                     50000 + i
                 ),
                 Source::Journald,

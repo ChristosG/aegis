@@ -427,14 +427,19 @@ mod tests {
         let log_path = dir.path().join("auth.log");
         let line = |i: usize| {
             format!(
-                "2026-12-20T10:15:{:02}+00:00 host sshd-session[{}]: Failed password for invalid user root from 164.30.17.82 port {} ssh2\n",
+                "2026-12-20T10:15:{:02}+00:00 host sshd-session[{}]: Failed password for invalid user root from 203.0.113.82 port {} ssh2\n",
                 i, 100 + i, 51000 + i
             )
         };
         std::fs::write(&log_path, (0..3).map(line).collect::<String>()).unwrap();
         let module = AuthModule::new(file_config(&log_path, 5, false, false), dir.path().into());
         let rt = tokio::runtime::Runtime::new().unwrap();
-        assert!(rt.block_on(module.scan()).unwrap().is_empty());
+        // Below threshold: only the WP-C per-attempt (Low) events.
+        let first = rt.block_on(module.scan()).unwrap();
+        assert_eq!(first.len(), 3);
+        assert!(first
+            .iter()
+            .all(|t| t.threat_type == ThreatType::SshInvalidUser));
 
         // Two more lines arrive: the window carries the first three.
         use std::io::Write;

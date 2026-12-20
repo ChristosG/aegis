@@ -1958,6 +1958,11 @@ fn threat_type_to_config_key(tt: &ThreatType) -> String {
         ThreatType::SuspiciousCommand => "suspicious_command".into(),
         ThreatType::CisBenchmarkFail => "cis_benchmark_fail".into(),
         ThreatType::ForensicSnapshot => "forensic_snapshot".into(),
+        ThreatType::SensitiveFileProbe => "sensitive_file_probe".into(),
+        ThreatType::HttpAnomaly => "http_anomaly".into(),
+        ThreatType::ReputationBlock => "reputation_block".into(),
+        ThreatType::SshInvalidUser => "ssh_invalid_user".into(),
+        ThreatType::SshFailedAuth => "ssh_failed_auth".into(),
     }
 }
 
@@ -3138,13 +3143,14 @@ Anywhere (v6)              DENY IN     2001:db8::1
                 ("2.1.70.34.bc.googleusercontent.com", "34.70.1.2"),
             ],
         ));
+        // WP-C: scanner_probe alone now alerts; blocks come as reputation_block.
         let engine =
             ResponseEngine::for_test_with_resolver(ResponseConfig::default(), resolver.clone());
         let mut state = default_state();
         let gbot_ua = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
 
         let bot: IpAddr = "66.249.66.1".parse().unwrap();
-        let ev = ThreatEvent::new(ThreatType::ScannerProbe, "web", "probe")
+        let ev = ThreatEvent::new(ThreatType::ReputationBlock, "reputation", "probe")
             .with_source_ip(bot)
             .with_severity(ThreatSeverity::High)
             .with_detail("user_agent", gbot_ua);
@@ -3156,7 +3162,7 @@ Anywhere (v6)              DENY IN     2001:db8::1
         // A GCP customer VM claiming to be Googlebot (googleusercontent PTR)
         // gets blocked.
         let vm: IpAddr = "34.70.1.2".parse().unwrap();
-        let ev = ThreatEvent::new(ThreatType::ScannerProbe, "web", "GET /.env")
+        let ev = ThreatEvent::new(ThreatType::ReputationBlock, "reputation", "GET /.env")
             .with_source_ip(vm)
             .with_severity(ThreatSeverity::High)
             .with_detail("user_agent", gbot_ua);

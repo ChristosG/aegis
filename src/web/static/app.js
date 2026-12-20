@@ -2864,7 +2864,7 @@ function defStatCards(d) {
             buildNodes([{ tag: 'table', cls: 'data-table', children: [{ tag: 'tbody', children: specs }] }], fw);
         }
     }
-    // Integration hook: d.reputation (null until the reputation engine reports).
+    // d.reputation: top scored IPs from the reputation engine (WP-C).
     var rep = document.getElementById('defense-reputation');
     if (rep) {
         rep.textContent = '';
@@ -2873,10 +2873,14 @@ function defStatCards(d) {
             rep.textContent = 'n/a';
         } else {
             buildNodes([{ tag: 'table', cls: 'data-table', children: [
-                { tag: 'thead', children: [{ tag: 'tr', children: [{ tag: 'th', text: 'IP' }, { tag: 'th', text: 'Score' }] }] },
+                { tag: 'thead', children: [{ tag: 'tr', children: [{ tag: 'th', text: 'IP' }, { tag: 'th', text: 'Score' }, { tag: 'th', text: 'Signals' }] }] },
                 { tag: 'tbody', children: top.map(function(r) {
+                    var sig = Array.isArray(r.signals) ? r.signals.map(function(x) {
+                        return String(x.signal) + ' ' + (typeof x.points === 'number' ? x.points.toFixed(0) : '');
+                    }).join(', ') : '';
                     return { tag: 'tr', children: [{ tag: 'td', text: defNa(r.ip) },
-                        { tag: 'td', text: typeof r.score === 'number' ? r.score.toFixed(1) : defNa(r.score) }] };
+                        { tag: 'td', text: typeof r.score === 'number' ? r.score.toFixed(1) : defNa(r.score) },
+                        { tag: 'td', text: sig }] };
                 })}
             ]}], rep);
         }

@@ -123,8 +123,8 @@ fn abuseipdb_status(config: &AegisConfig) -> serde_json::Value {
     )
 }
 
-/// Defense page payload. `firewall` and `reputation` are integration hooks
-/// (null until the nftset backend / reputation engine provide data).
+/// Defense page payload. `firewall` is an integration hook (null until the
+/// nftset backend provides data); `reputation` is the top 20 scored IPs.
 pub fn defense_json(state: &AppState, abuse: serde_json::Value) -> serde_json::Value {
     let now = Utc::now();
     let active: Vec<_> = state
@@ -159,9 +159,9 @@ pub fn defense_json(state: &AppState, abuse: serde_json::Value) -> serde_json::V
         // INTEGRATION HOOK (WP-A): { "backend": "nftset", "sets": { "block4": n, ... },
         //   "port_scan_detections": n }. Rendered as "n/a" while null.
         "firewall": serde_json::Value::Null,
-        // INTEGRATION HOOK (WP-C): { "top": [ { "ip": "...", "score": f64 } ] }.
-        // Rendered as "n/a" while null.
-        "reputation": serde_json::Value::Null,
+        // WP-C: { "top": [ { "ip", "score", "signals": [{ "signal", "points" }] } ],
+        //   "tracked_ips", "block_threshold", "half_life_minutes" }.
+        "reputation": state.reputation.top_json(20, now),
     })
 }
 
@@ -712,7 +712,17 @@ mod tests {
         assert_eq!(v["blocked"]["temporary"], 1);
         assert_eq!(v["blocked"]["manual"], 1);
         assert!(v["firewall"].is_null());
-        assert!(v["reputation"].is_null());
+        assert_eq!(v["reputation"]["top"].as_array().unwrap().len(), 0);
+
+        let ip: std::net::IpAddr = "203.0.113.40".parse().unwrap();
+        state.reputation.add(ip, "scanner_probe", 70.0, now);
+        let v = defense_json(&state, serde_json::json!({"enabled": false}));
+        assert_eq!(v["reputation"]["top"][0]["ip"], "203.0.113.40");
+        assert_eq!(v["reputation"]["top"][0]["score"], 70.0);
+        assert_eq!(
+            v["reputation"]["top"][0]["signals"][0]["signal"],
+            "scanner_probe"
+        );
         assert_eq!(v["abuseipdb"]["enabled"], false);
         assert!(v["firewall_backend"].is_string());
     }

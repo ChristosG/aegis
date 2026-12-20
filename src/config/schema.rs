@@ -26,6 +26,9 @@ pub struct AegisConfig {
     pub enrichment: EnrichmentConfig,
     pub audit: AuditConfig,
     pub forensic: ForensicConfig,
+    /// v4 WP-C: per-IP decaying reputation score (`[reputation]`).
+    #[serde(default)]
+    pub reputation: ReputationConfig,
     /// Optional AbuseIPDB reporting of blocked attackers (opt-in, default off).
     #[serde(default)]
     pub abuseipdb: AbuseIpdbConfig,
@@ -200,6 +203,9 @@ fn default_zero_tolerance_threats() -> Vec<String> {
         "path_traversal".into(),
         "sqli_attempt".into(),
         "reverse_shell".into(),
+        // v4 WP-C: /.env, /.git/config, cloud metadata SSRF, ... Only emitted
+        // when the server did NOT serve the file (status != 200/304).
+        "sensitive_file_probe".into(),
     ]
 }
 
@@ -722,6 +728,10 @@ pub struct WebConfig {
     pub detect_path_traversal: bool,
     /// Detect known vulnerability scanners.
     pub detect_scanners: bool,
+    /// v4 WP-C: detect requests for credential/config files and cloud
+    /// metadata endpoints (`sensitive_file_probe`, zero-tolerance).
+    #[serde(default = "default_true")]
+    pub detect_sensitive_files: bool,
     /// User-agent substrings for scanner detection.
     pub scanner_agents: Vec<String>,
     /// Path prefixes with higher DDoS thresholds for high-frequency
@@ -776,6 +786,7 @@ impl Default for WebConfig {
             detect_sqli: true,
             detect_path_traversal: true,
             detect_scanners: true,
+            detect_sensitive_files: true,
             scanner_agents: vec![
                 "nikto".into(),
                 "sqlmap".into(),
@@ -1133,7 +1144,13 @@ impl Default for ResponseConfig {
         let mut overrides = HashMap::new();
         overrides.insert("crypto_miner".into(), "kill".into());
         overrides.insert("reverse_shell".into(), "kill".into());
-        overrides.insert("scanner_probe".into(), "block".into());
+        // v4 WP-C: a single probe path is low confidence. The reputation
+        // engine accumulates probes (+35 each) and blocks at the threshold.
+        overrides.insert("scanner_probe".into(), "alert".into());
+        // v4 WP-C: per-attempt SSH signals never block on their own; they
+        // feed the reputation engine (ssh_invalid_user 50, ssh_failed_auth 20).
+        overrides.insert("ssh_invalid_user".into(), "log".into());
+        overrides.insert("ssh_failed_auth".into(), "log".into());
         overrides.insert("syn_flood".into(), "block".into());
         overrides.insert("brute_force".into(), "block".into());
         overrides.insert("port_scan".into(), "block".into());
@@ -1687,6 +1704,90 @@ impl Default for ForensicConfig {
     }
 }
 
+/// v4 WP-C: reputation engine (`[reputation]`).
+///
+/// Every inbound event with a source IP adds `weights[key] x signal_count`
+/// points to that IP's score; the score decays exponentially with
+/// `half_life_minutes`. When it reaches `block_threshold` and the event itself
+/// would not block, a `reputation_block` event goes through the normal
+/// response path (whitelist, trusted IPs, safety pin, strikes, AbuseIPDB).
+///
+/// Weight keys are threat config keys (`scanner_probe`, `path_traversal`,
+/// `sqli_attempt`, ...) plus signal keys: `http_444`, `http_404_burst`,
+/// `http_404_flood` (web module) and `ssh_protocol_probe` (auth module).
+/// `ssh_invalid_user` / `ssh_failed_auth` are the per-attempt SSH events from
+/// public IPs (auth module). A key missing from a configured `[reputation.weights]` table
+/// falls back to the built-in default, so old configs keep new keys.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReputationConfig {
+    pub enabled: bool,
+    /// Score at which a `reputation_block` is synthesized.
+    pub block_threshold: f64,
+    /// Exponential-decay half-life of a score, in minutes.
+    pub half_life_minutes: f64,
+    /// Hard cap on tracked IPs (lowest scores are evicted first).
+    pub max_tracked_ips: usize,
+    /// Threat/signal key -> points per occurrence.
+    pub weights: std::collections::BTreeMap<String, f64>,
+}
+
+/// Built-in reputation weights (calibrated on a week of production nginx
+/// traffic: 3 probes, 5 x 444 or one sensitive-file grab reach 100).
+pub fn default_reputation_weights() -> std::collections::BTreeMap<String, f64> {
+    [
+        // Web
+        ("scanner_probe", 35.0),
+        // A self-identifying scanner User-Agent (nikto, zgrab, sqlmap, ...)
+        // blocks on its own.
+        ("scanner_ua", 100.0),
+        ("http_444", 20.0),
+        ("http_404_burst", 60.0),
+        ("http_404_flood", 100.0),
+        ("sensitive_file_probe", 100.0),
+        ("path_traversal", 100.0),
+        ("sqli_attempt", 100.0),
+        ("web_ddos", 60.0),
+        // SSH
+        ("ssh_invalid_user", 50.0),
+        ("ssh_failed_auth", 20.0),
+        ("brute_force", 100.0),
+        // Per malformed handshake; the auth module's burst event carries
+        // signal_count >= 10, so a real burst scores >= 150.
+        ("ssh_protocol_probe", 15.0),
+        // Network
+        ("port_scan", 100.0),
+        ("honeypot_connection", 100.0),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
+
+impl Default for ReputationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            block_threshold: 100.0,
+            half_life_minutes: 60.0,
+            max_tracked_ips: 100_000,
+            weights: default_reputation_weights(),
+        }
+    }
+}
+
+impl ReputationConfig {
+    /// Points for one occurrence of `key`: configured weight, else the
+    /// built-in default, else 0.
+    pub fn weight(&self, key: &str) -> f64 {
+        self.weights
+            .get(key)
+            .copied()
+            .or_else(|| default_reputation_weights().get(key).copied())
+            .unwrap_or(0.0)
+    }
+}
+
 /// AbuseIPDB reporting (`[abuseipdb]`). Opt-in: nothing is ever sent to a
 /// third party unless `enabled = true` and an API key is configured.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1909,6 +2010,37 @@ log_level = "debug"
         assert!(config.network.enabled);
         assert_eq!(config.network.syn_flood_threshold, 50);
         assert!(config.process.enabled);
+    }
+
+    #[test]
+    fn test_reputation_defaults_and_partial_weights() {
+        let config = AegisConfig::default();
+        assert!(config.reputation.enabled);
+        assert_eq!(config.reputation.block_threshold, 100.0);
+        assert_eq!(config.reputation.half_life_minutes, 60.0);
+        assert_eq!(config.reputation.weight("scanner_probe"), 35.0);
+        assert_eq!(config.reputation.weight("http_444"), 20.0);
+        assert_eq!(config.reputation.weight("nope"), 0.0);
+        assert_eq!(
+            config
+                .response
+                .overrides
+                .get("scanner_probe")
+                .map(String::as_str),
+            Some("alert")
+        );
+        assert!(config
+            .response
+            .zero_tolerance_threats
+            .iter()
+            .any(|t| t == "sensitive_file_probe"));
+
+        // A partial weights table overrides only the listed keys.
+        let raw = "[reputation]\nblock_threshold = 80\n[reputation.weights]\nscanner_probe = 10\n";
+        let config: AegisConfig = toml::from_str(raw).unwrap();
+        assert_eq!(config.reputation.block_threshold, 80.0);
+        assert_eq!(config.reputation.weight("scanner_probe"), 10.0);
+        assert_eq!(config.reputation.weight("sensitive_file_probe"), 100.0);
     }
 
     #[test]

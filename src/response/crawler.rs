@@ -54,11 +54,12 @@ pub const CRAWLER_UA_TOKENS: &[&str] = &[
 ];
 
 /// Whether an event plausibly comes from a search crawler: emitted by the
-/// web module with a `user_agent` (single request) or `user_agents`
-/// (aggregated, e.g. web_ddos) detail containing a crawler token. Only
-/// such events are worth a DNS round-trip.
+/// web module, or synthesized by the reputation engine from web signals
+/// (it copies the trigger's `user_agent`), with a `user_agent` (single
+/// request) or `user_agents` (aggregated, e.g. web_ddos) detail containing
+/// a crawler token. Only such events are worth a DNS round-trip.
 pub fn event_looks_like_crawler(event: &ThreatEvent) -> bool {
-    if event.source_module != "web" {
+    if event.source_module != "web" && event.source_module != "reputation" {
         return false;
     }
     ["user_agent", "user_agents"].iter().any(|k| {
@@ -458,6 +459,14 @@ pub mod tests {
         };
         let gb = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
         assert!(event_looks_like_crawler(&ev("web", "user_agent", gb)));
+        // Reputation blocks built from web signals must be verified too,
+        // or a real Googlebot accumulating 404s would be blocked.
+        assert!(event_looks_like_crawler(&ev(
+            "reputation",
+            "user_agent",
+            gb
+        )));
+        assert!(!event_looks_like_crawler(&ev("auth", "user_agent", gb)));
         assert!(event_looks_like_crawler(&ev(
             "web",
             "user_agents",
