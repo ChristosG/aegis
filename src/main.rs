@@ -616,6 +616,7 @@ fn cmd_check(config: aegis::config::schema::AegisConfig) -> Result<()> {
             "  {} Configuration is valid. No issues found.\n",
             "OK".green().bold()
         );
+        print_nginx_audit(&config);
         return Ok(());
     }
 
@@ -653,7 +654,89 @@ fn cmd_check(config: aegis::config::schema::AegisConfig) -> Result<()> {
         );
     }
 
+    print_nginx_audit(&config);
     Ok(())
+}
+
+/// `aegis check` nginx section: the same audit the daemon runs. Printed
+/// only when `[nginx_audit]` is enabled and the nginx config exists;
+/// findings are warnings and do not change the exit status.
+fn print_nginx_audit(config: &aegis::config::schema::AegisConfig) {
+    use aegis::modules::nginx_audit;
+    use colored::Colorize;
+
+    let cfg = &config.nginx_audit;
+    let path = std::path::Path::new(&cfg.config_path);
+    if !cfg.enabled || !path.is_file() {
+        return;
+    }
+    let settings = nginx_audit::AuditSettings::from_config(config);
+    let report = nginx_audit::audit(path, &settings);
+
+    println!("  {} ({}):", "NGINX".bold(), path.display());
+    if report.issues.is_empty() {
+        let mut checks = Vec::new();
+        if report.real_ip_checked {
+            checks.push("restore the real IP");
+        }
+        if report.blocklist_checked {
+            checks.push("enforce the blocklist");
+        }
+        if report.logs_checked {
+            checks.push("log where Aegis reads");
+        }
+        let what = match checks.len() {
+            0 => String::new(),
+            1 => format!(", all {}", checks[0]),
+            n => format!(", all {} and {}", checks[..n - 1].join(", "), checks[n - 1]),
+        };
+        println!(
+            "    {} {} sites checked{}",
+            "OK:".green().bold(),
+            report.servers_checked,
+            what
+        );
+    } else {
+        for issue in &report.issues {
+            let who = if issue.server_names.is_empty() {
+                "(all sites)".to_string()
+            } else {
+                issue.server_names.join(", ")
+            };
+            println!(
+                "    {} [{}] {}",
+                "!".yellow(),
+                issue.kind.as_str(),
+                who.bold()
+            );
+            println!("        {}", issue.message);
+            println!("        {} {}", "fix:".cyan(), issue.fix);
+            println!(
+                "        {}",
+                format!("at {}:{}", issue.file.display(), issue.line).dimmed()
+            );
+        }
+        println!(
+            "    {} issue(s) in {} site(s) checked",
+            report.issues.len(),
+            report.servers_checked
+        );
+    }
+    const MAX_WARNINGS: usize = 5;
+    for w in report.warnings.iter().take(MAX_WARNINGS) {
+        println!("    {} {}", "note:".dimmed(), w.dimmed());
+    }
+    if report.warnings.len() > MAX_WARNINGS {
+        println!(
+            "    {}",
+            format!(
+                "note: {} more parse warning(s)",
+                report.warnings.len() - MAX_WARNINGS
+            )
+            .dimmed()
+        );
+    }
+    println!();
 }
 
 /// Manage the response whitelist.

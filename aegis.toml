@@ -296,6 +296,27 @@ scanner_agents = ["nikto", "sqlmap", "nmap", "masscan", "zgrab", "gobuster", "di
 # threshold = 10
 # match_type = "exact"
 
+# nginx config audit. The daemon parses the nginx config (following every
+# include and sites-enabled symlink) 30 s after start, every interval_secs,
+# and within ~60 s of an edit to any parsed file. It alerts (never blocks)
+# when a site that serves content:
+#   - lacks real_ip_header while other sites use it (behind Cloudflare or a
+#     tunnel, Aegis then sees every visitor as the proxy and cannot act);
+#   - does not check $aegis_blocked while [response.nginx_blocklist] is
+#     enabled (or the blocklist geo map is not included in http {});
+#   - logs to a file not in [web] access_log_paths, has access_log off, or
+#     uses a log_format the web module cannot parse.
+# Catch-all deny servers and redirect-only blocks are skipped. One event
+# lists every issue; it is sent when new issues appear, again every
+# remind_after_hours while unresolved (0 = never), and once when all are
+# fixed. `aegis check` prints the same report. No-op if config_path is
+# missing. Runs on its own `enabled` flag; it need not be in [general] modules.
+[nginx_audit]
+enabled = true
+config_path = "/etc/nginx/nginx.conf"
+interval_secs = 3600
+remind_after_hours = 24
+
 [threat_intel]
 enabled = true
 feed_dir = "~/.aegis/feeds"
@@ -503,6 +524,8 @@ tor_exit = "log"
 # v4: a hidden-process hit is a forensic lead, never a kill target.
 hidden_process = "alert"
 honeypot_connection = "block"
+# An nginx config finding has no source IP: it only alerts.
+nginx_config_issue = "alert"
 
 # v4 — application-layer blocklist for sites behind a CDN / reverse proxy.
 # With Cloudflare (or any proxy) + nginx `real_ip_header`, nginx logs the real

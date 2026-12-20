@@ -10,6 +10,7 @@ pub mod forensic;
 pub mod honeypot;
 pub mod kernel_guard;
 pub mod network;
+pub mod nginx_audit;
 pub mod process;
 pub mod rootkit;
 pub mod ssh_session;
@@ -162,10 +163,20 @@ pub fn create_modules(config: &AegisConfig) -> Vec<Arc<dyn ScanModule>> {
             "ebpf" if config.ebpf.enabled => {
                 modules.push(Arc::new(ebpf::EbpfModule::new(config.ebpf.clone())));
             }
+            // Runs on its own `[nginx_audit] enabled` flag (below); listing
+            // it here is accepted and changes nothing.
+            "nginx_audit" => {}
             name => {
                 tracing::warn!(module = name, "Unknown or disabled module, skipping");
             }
         }
+    }
+
+    // Not gated on `[general] modules`: existing configs list modules
+    // explicitly and would otherwise never get the audit. It is a no-op
+    // (None) unless `[nginx_audit] enabled` and the nginx config exists.
+    if let Some(m) = nginx_audit::NginxAuditModule::from_config(config) {
+        modules.push(Arc::new(m));
     }
 
     modules

@@ -1151,6 +1151,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = AegisConfig::default();
         config.general.data_dir = tmp.path().to_string_lossy().to_string();
+        // Hermetic: never audit the build host's /etc/nginx.
+        config.nginx_audit.enabled = false;
         (config, tmp)
     }
 
@@ -1223,6 +1225,7 @@ mod tests {
 
         let mut config = AegisConfig::default();
         config.general.modules.clear(); // Start with no modules
+        config.nginx_audit.enabled = false; // runs outside the modules list
         let mut engine = Engine::new(config);
         assert!(engine.modules.is_empty());
 

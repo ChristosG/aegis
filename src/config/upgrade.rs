@@ -734,6 +734,8 @@ mod tests {
             "response.nginx_blocklist",
             "response.overrides.ssh_invalid_user",
             "response.overrides.ssh_failed_auth",
+            "response.overrides.nginx_config_issue",
+            "nginx_audit",
         ] {
             assert_eq!(
                 change(&o, key).map(|c| &c.kind),
@@ -751,6 +753,30 @@ mod tests {
             serde_json::to_value(&cfg.response.nginx_blocklist).unwrap(),
             serde_json::to_value(&shipped.response.nginx_blocklist).unwrap()
         );
+    }
+
+    #[test]
+    fn v4_config_gains_nginx_audit_without_version_bump() {
+        // A 4.0.x install: explicit modules list, no [nginx_audit] section.
+        let user = "[general]\nmodules = [\"network\", \"web\"]\nconfig_version = 4\n\n\
+                    [response.overrides]\nbrute_force = \"block\"\n";
+        let o = upgrade(user);
+        assert_eq!((o.from_version, o.to_version), (4, CURRENT_CONFIG_VERSION));
+        assert_eq!(
+            change(&o, "nginx_audit").map(|c| &c.kind),
+            Some(&ChangeKind::Added)
+        );
+        let cfg: AegisConfig = toml::from_str(&o.text).unwrap();
+        assert!(cfg.nginx_audit.enabled);
+        assert_eq!(cfg.nginx_audit.config_path, "/etc/nginx/nginx.conf");
+        assert_eq!(cfg.nginx_audit.interval_secs, 3600);
+        assert_eq!(cfg.nginx_audit.remind_after_hours, 24);
+        assert_eq!(cfg.response.overrides["nginx_config_issue"], "alert");
+        // The module list is left alone: the audit does not need it.
+        assert_eq!(cfg.general.modules, vec!["network", "web"]);
+        // A config without the section at all still gets the defaults.
+        let bare: AegisConfig = toml::from_str("[general]\nconfig_version = 4\n").unwrap();
+        assert!(bare.nginx_audit.enabled);
     }
 
     #[test]
