@@ -203,9 +203,10 @@ fn default_zero_tolerance_threats() -> Vec<String> {
         "path_traversal".into(),
         "sqli_attempt".into(),
         "reverse_shell".into(),
-        // v4 WP-C: /.env, /.git/config, cloud metadata SSRF, ... Only emitted
-        // when the server did NOT serve the file (status != 200/304).
-        "sensitive_file_probe".into(),
+        // sensitive_file_probe is deliberately NOT zero-tolerance: a
+        // malicious page can make a visitor's browser request /.env
+        // (`<img src=...>`), so a single hit gets a normal (timed, strike
+        // counted) block rather than a permaban of a possibly innocent IP.
     ]
 }
 
@@ -729,7 +730,7 @@ pub struct WebConfig {
     /// Detect known vulnerability scanners.
     pub detect_scanners: bool,
     /// v4 WP-C: detect requests for credential/config files and cloud
-    /// metadata endpoints (`sensitive_file_probe`, zero-tolerance).
+    /// metadata endpoints (`sensitive_file_probe`, High: timed block).
     #[serde(default = "default_true")]
     pub detect_sensitive_files: bool,
     /// User-agent substrings for scanner detection.
@@ -2034,7 +2035,7 @@ log_level = "debug"
                 .map(String::as_str),
             Some("alert")
         );
-        assert!(config
+        assert!(!config
             .response
             .zero_tolerance_threats
             .iter()

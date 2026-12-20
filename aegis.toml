@@ -234,7 +234,8 @@ detect_path_traversal = true
 # the list below scores `scanner_ua` (100) and blocks on its own.
 detect_scanners = true
 # Credential/config grabs (/.env, /.git/config, .aws/credentials, /@fs/,
-# id_rsa, cloud metadata SSRF, ...) -> sensitive_file_probe (zero tolerance).
+# id_rsa, cloud metadata SSRF, ...) -> sensitive_file_probe (High: timed block, not permaban,
+# because a malicious page can make a visitor's browser request such a URL).
 # Not counted when the server answered 200/304 (except metadata SSRF).
 detect_sensitive_files = true
 # Known scanner user agents (case-insensitive substring; "httpx" matches only
@@ -371,7 +372,7 @@ whitelist = [
 # scanner_probe, or brute_force unless you're sure your thresholds won't
 # false-positive on legitimate traffic spikes.
 # See: docs/specs/2026-04-05-aegis-v2-design.md §3
-# zero_tolerance_threats = ["path_traversal", "sqli_attempt", "reverse_shell", "sensitive_file_probe"]
+# zero_tolerance_threats = ["path_traversal", "sqli_attempt", "reverse_shell"]
 
 # --------------------------------------------------------------------------
 # v2.6.0 — Bucket D drift detection

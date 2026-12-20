@@ -481,7 +481,10 @@ impl WebPatterns {
             // e.g. `/icon.svg?x=http://169.254.169.254/` is no excuse).
             (
                 "cloud_metadata",
-                r"169\.254\.169\.254|metadata\.google\.internal",
+                // URL-shaped only: a path segment or a parameter value
+                // (`=http://169.254.169.254/...`, `/169.254.169.254/...`),
+                // not any substring (e.g. inside free text).
+                r"(?:^|[=/])(?:[a-z][a-z0-9+.-]*:/{1,2})?(?:169\.254\.169\.254|metadata\.google\.internal)(?:[:/?#&]|$)",
                 true,
             ),
         ]
@@ -2203,6 +2206,8 @@ mod tests {
                 "cloud_metadata",
             ),
             ("/?u=http://metadata.google.internal/computeMetadata/v1/", "cloud_metadata"),
+            ("/proxy/169.254.169.254/latest/meta-data/", "cloud_metadata"),
+            ("/fetch?url=gopher://169.254.169.254:80/_GET", "cloud_metadata"),
         ] {
             assert_eq!(m(u), Some(label), "{}", u);
         }
@@ -2213,6 +2218,10 @@ mod tests {
             "/wp-config.php",
             "/valid_rsa",
             "/.well-known/security.txt",
+            // Free-text mentions are not SSRF attempts.
+            "/search?q=what%20is%20169.254.169.254",
+            "/blog/aws-169.254.169.254-explained",
+            "/docs?topic=metadata.google.internalization",
         ] {
             assert_eq!(m(u), None, "{}", u);
         }
