@@ -993,8 +993,9 @@ pub struct ResponseConfig {
     pub desktop_notifications: bool,
     /// v4 (WP-A): CIDRs never auto-blocked for INBOUND threat types. The
     /// default is Cloudflare's published edge ranges, because sites proxied
-    /// through Cloudflare see every visitor as a Cloudflare IP. Also loaded
-    /// into the nftset `allow4`/`allow6` sets.
+    /// through Cloudflare see every visitor as a Cloudflare IP. Userspace
+    /// refusal only: NOT loaded into the nftset allow sets. Operators whose
+    /// sites are not behind Cloudflare can set it to `[]`.
     #[serde(default = "default_inbound_never_block")]
     pub inbound_never_block: Vec<String>,
     /// v4 (WP-A): PTR domain suffixes of search-engine crawlers that are
@@ -1019,6 +1020,16 @@ pub struct ResponseConfig {
     /// Distinct destination ports within 60 s that make a `port_scan`.
     #[serde(default = "default_port_scan_distinct_ports")]
     pub port_scan_distinct_ports: usize,
+    /// Action for kernel (`kernel_guard`) port-scan events: "alert"
+    /// (default) or "block". The evidence is SYN-only and spoofable, so
+    /// "alert" marks the event degraded (severity defaults, Medium →
+    /// alert); "block" lets `[response.overrides] port_scan` apply.
+    #[serde(default = "default_port_scan_kernel_action")]
+    pub port_scan_kernel_action: String,
+}
+
+fn default_port_scan_kernel_action() -> String {
+    "alert".into()
 }
 
 /// Cloudflare edge ranges (https://www.cloudflare.com/ips-v4 and ips-v6).
@@ -1053,11 +1064,11 @@ pub fn default_inbound_never_block() -> Vec<String> {
 }
 
 /// Crawler PTR suffixes. Deliberately NOT `googleusercontent.com` (Google
-/// Cloud customer VMs).
+/// Cloud customer VMs) nor `.google.com` (any Google host);
+/// `.googlebot.com` covers Googlebot including `geo.googlebot.com`.
 pub fn default_verified_crawler_domains() -> Vec<String> {
     [
         ".googlebot.com",
-        ".google.com",
         ".search.msn.com",
         ".applebot.apple.com",
         ".crawl.yahoo.net",
@@ -1145,6 +1156,7 @@ impl Default for ResponseConfig {
             preemptive_max_entries: default_preemptive_max_entries(),
             port_scan_kernel_detect: true,
             port_scan_distinct_ports: default_port_scan_distinct_ports(),
+            port_scan_kernel_action: default_port_scan_kernel_action(),
         }
     }
 }

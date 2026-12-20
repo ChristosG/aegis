@@ -14,7 +14,12 @@
 //! 2. **Port-scan detection** (`port_scan_kernel_detect`): reads
 //!    `probe4`/`probe6` (SYNs to local addresses, 60 s element timeout),
 //!    counts distinct destination ports per source and emits `port_scan`
-//!    (High) for sources at or above `port_scan_distinct_ports`.
+//!    for sources at or above `port_scan_distinct_ports`. The evidence is
+//!    SYN-only and therefore spoofable (forged SYNs "from" a victim could
+//!    get the victim blocked), so events are Medium with
+//!    `evidence=syn_only`, and with `port_scan_kernel_action = "alert"`
+//!    (default) they are marked degraded so the response engine only
+//!    alerts. `"block"` lets the `port_scan` override apply.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -160,6 +165,8 @@ struct Inner {
     preemptive: bool,
     port_scan: bool,
     threshold: usize,
+    /// `port_scan_kernel_action != "block"`: mark events degraded.
+    alert_only: bool,
     runner: Arc<dyn CommandRunner>,
     last_feed_signature: Mutex<Option<FeedSignature>>,
     reported: Mutex<HashMap<IpAddr, Instant>>,
@@ -263,15 +270,18 @@ impl Inner {
                 src,
                 ports.len()
             );
-            events.push(
-                ThreatEvent::new(ThreatType::PortScan, "kernel_guard", &desc)
-                    .with_severity(ThreatSeverity::High)
-                    .with_source_ip(src)
-                    .with_detail("distinct_ports", ports.len().to_string())
-                    .with_detail("ports", sample.join(","))
-                    .with_detail("direction", "inbound")
-                    .with_detail("detector", "nftset probe"),
-            );
+            let mut ev = ThreatEvent::new(ThreatType::PortScan, "kernel_guard", &desc)
+                .with_severity(ThreatSeverity::Medium)
+                .with_source_ip(src)
+                .with_detail("distinct_ports", ports.len().to_string())
+                .with_detail("ports", sample.join(","))
+                .with_detail("direction", "inbound")
+                .with_detail("evidence", "syn_only")
+                .with_detail("detector", "nftset probe");
+            if self.alert_only {
+                ev = ev.with_detail(crate::response::DEGRADED_DETAIL, "true");
+            }
+            events.push(ev);
         }
         events
     }
@@ -315,6 +325,7 @@ impl KernelGuardModule {
                 preemptive: r.preemptive_feed_block,
                 port_scan: r.port_scan_kernel_detect,
                 threshold: r.port_scan_distinct_ports,
+                alert_only: r.port_scan_kernel_action != "block",
                 runner,
                 last_feed_signature: Mutex::new(None),
                 reported: Mutex::new(HashMap::new()),
@@ -656,7 +667,26 @@ mod tests {
         assert_eq!(events.len(), 1);
         let ev = &events[0];
         assert_eq!(ev.threat_type, ThreatType::PortScan);
-        assert_eq!(ev.severity, ThreatSeverity::High);
+        assert_eq!(ev.severity, ThreatSeverity::Medium);
+        assert_eq!(
+            ev.details.get("evidence").map(String::as_str),
+            Some("syn_only")
+        );
+        // Default action "alert": degraded, so the response engine only alerts.
+        assert_eq!(
+            ev.details
+                .get(crate::response::DEGRADED_DETAIL)
+                .map(String::as_str),
+            Some("true")
+        );
+        let engine = crate::response::ResponseEngine::new(
+            cfg.response.clone(),
+            std::path::PathBuf::from("/tmp/aegis-test"),
+        );
+        assert_eq!(
+            engine.determine_action(ev),
+            crate::response::ResponseAction::Alert
+        );
         assert_eq!(ev.source_ip, Some("198.51.100.7".parse().unwrap()));
         assert_eq!(
             ev.details.get("distinct_ports").map(String::as_str),
@@ -671,6 +701,34 @@ mod tests {
         );
         // Cooldown: same source not re-reported on the next tick.
         assert!(m.scan().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_port_scan_kernel_action_block_uses_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config_with_feeds(tmp.path());
+        cfg.response.preemptive_feed_block = false;
+        cfg.response.port_scan_kernel_action = "block".into();
+        let runner = MockRunner::new(|_, args, _| {
+            Ok(match args.get(5).copied() {
+                Some("probe4") => CmdOutput::ok(probe_json(&[("198.51.100.7", 1..=20)])),
+                _ => CmdOutput::ok(r#"{"nftables":[]}"#),
+            })
+        });
+        let m = KernelGuardModule::from_config(&cfg, runner);
+        let events = m.scan().await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(!events[0]
+            .details
+            .contains_key(crate::response::DEGRADED_DETAIL));
+        let engine = crate::response::ResponseEngine::new(
+            cfg.response.clone(),
+            std::path::PathBuf::from("/tmp/aegis-test"),
+        );
+        assert_eq!(
+            engine.determine_action(&events[0]),
+            crate::response::ResponseAction::Block
+        );
     }
 
     #[test]

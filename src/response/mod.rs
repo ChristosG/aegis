@@ -112,6 +112,13 @@ trait FirewallBackend: Send + Sync {
             sets,
         }
     }
+    /// Networks the backend lets through in the kernel in addition to the
+    /// user whitelist (nftset: `ALWAYS_ALLOW` + host IPv6 LAN). The
+    /// response engine refuses to block these so a "block" is never a
+    /// silent no-op. Valid after `init()`.
+    fn kernel_allow_nets(&self) -> Vec<IpNet> {
+        Vec::new()
+    }
     /// Migrate a legacy iptables `AEGIS_BLOCK` chain into this backend.
     /// Only the nftset backend does anything.
     fn migrate_legacy(
@@ -562,6 +569,10 @@ pub enum BlockOutcome {
     /// reverse + forward DNS (inbound threat types only). Contains the
     /// verified host name.
     VerifiedCrawler(String),
+    /// v4: the IP is in a network the kernel always lets through
+    /// (link-local, CGNAT, ULA, the host's own IPv6 LAN). Blocking it
+    /// would be a silent no-op, so it is refused. Contains the reason.
+    ProtectedNetwork(String),
 }
 
 impl BlockOutcome {
@@ -596,6 +607,12 @@ impl BlockOutcome {
                 format!(
                     "Blocked IP {} PERMANENTLY (zero-tolerance threat: {})",
                     ip, threat_key
+                )
+            }
+            BlockOutcome::ProtectedNetwork(reason) => {
+                format!(
+                    "IP {} is in a protected network ({}), block skipped",
+                    ip, reason
                 )
             }
             BlockOutcome::VerifiedCrawler(host) => {
@@ -679,6 +696,10 @@ pub struct ResponseEngine {
     /// v4: CIDRs never auto-blocked for INBOUND threat types
     /// (`response.inbound_never_block`, Cloudflare edges by default).
     inbound_never_block: Vec<IpNet>,
+    /// v4: networks refused in userspace because the kernel always lets
+    /// them through (`nftset::ALWAYS_ALLOW` for every backend, plus the
+    /// backend's `kernel_allow_nets()`).
+    protected: Vec<IpNet>,
     /// v4: reverse+forward DNS crawler verification with a 24 h cache.
     crawler: crawler::CrawlerVerifier,
     /// Set of threat type config keys that should trigger first-offense
@@ -706,11 +727,12 @@ fn choose_auto_backend(nft_available: bool) -> &'static str {
 }
 
 /// Allow-list for the nftset `allow4`/`allow6` sets: the user whitelist
-/// plus `inbound_never_block`.
+/// only (the backend adds `ALWAYS_ALLOW` and host networks).
+/// `inbound_never_block` is deliberately NOT here: it is a userspace
+/// refusal to auto-block, not a kernel exemption, so feed and manual
+/// blocks still apply to those ranges.
 fn nftset_allow_nets(config: &ResponseConfig) -> Vec<IpNet> {
-    let mut nets = ip::parse_whitelist(&config.whitelist);
-    nets.extend(ip::parse_whitelist(&config.inbound_never_block));
-    nets
+    ip::parse_whitelist(&config.whitelist)
 }
 
 /// Build and initialise the configured firewall backend. With "auto", a
@@ -830,6 +852,11 @@ impl ResponseEngine {
             "Loaded well_known_destinations safety pin CIDR list"
         );
         let inbound_never_block = ip::parse_whitelist(&config.inbound_never_block);
+        let mut protected: Vec<IpNet> = nftset::ALWAYS_ALLOW
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        protected.extend(firewall.kernel_allow_nets());
 
         // Build the zero-tolerance threat type set (v2.6.0 Bucket B).
         let zero_tolerance_threats: HashSet<String> =
@@ -873,6 +900,7 @@ impl ResponseEngine {
             well_known_destinations,
             never_block_extra,
             inbound_never_block,
+            protected,
             crawler,
             zero_tolerance_threats,
             firewall,
@@ -881,6 +909,15 @@ impl ResponseEngine {
             data_dir,
             geoip,
         }
+    }
+
+    /// Why `ip` is in a protected (kernel-allowed) network, if it is.
+    fn protected_reason(&self, ip: &IpAddr) -> Option<String> {
+        let ip = ip::canonicalize(*ip);
+        self.protected
+            .iter()
+            .find(|n| n.contains(&ip))
+            .map(|n| format!("protected network {}", n))
     }
 
     /// Name of the active firewall backend ("nftset", "iptables", ...).
@@ -1006,12 +1043,11 @@ impl ResponseEngine {
         // circuit a `[response.overrides] reverse_shell = "kill"` would still
         // kill the developer's process — defeating the demotion.
         // See incident 20260509004453373-1434.
-        if event
-            .details
-            .get("degraded_by_dev_parent")
-            .map(String::as_str)
-            == Some("true")
-        {
+        //
+        // v4: the generic `DEGRADED_DETAIL` hint does the same for other
+        // low-confidence detectors (kernel_guard SYN-only port scans).
+        let degraded = |k: &str| event.details.get(k).map(String::as_str) == Some("true");
+        if degraded("degraded_by_dev_parent") || degraded(DEGRADED_DETAIL) {
             return match event.severity {
                 crate::core::threat::ThreatSeverity::Info
                 | crate::core::threat::ThreatSeverity::Low => ResponseAction::Log,
@@ -1075,11 +1111,10 @@ impl ResponseEngine {
         // Config key for the current threat type (used for zero-tolerance check).
         let threat_key = threat_type_to_config_key(&event.threat_type);
         // v4: direction decides which safety pin applies.
+        // The crawler cache is filled by the caller (the engine) via
+        // `prefetch_crawler_verification()` before the state lock is taken;
+        // block_ip only reads it.
         let direction = event_direction(event);
-        if matches!(action, ResponseAction::Block | ResponseAction::BlockAndKill) {
-            // Fill the crawler cache before the (sync) block_ip consults it.
-            self.prefetch_crawler_verification(event).await;
-        }
 
         match action {
             ResponseAction::Log => {
@@ -1134,11 +1169,16 @@ impl ResponseEngine {
     }
 
     /// v4: warm the crawler-verification cache for an event that is about
-    /// to be blocked. Cheap no-op unless the event is an inbound threat
-    /// from a public, non-exempt IP that would be blocked. Call this before
-    /// taking the state lock (DNS can take a few seconds; bounded at 4 s).
+    /// to be blocked. Callers run it once per event, before taking the
+    /// state lock. Cheap no-op unless the event is an inbound web event
+    /// whose User-Agent names a known crawler, from a public, non-exempt IP
+    /// that would be blocked. DNS is bounded at 4 s, at most 4 lookups run
+    /// concurrently (excess is skipped) and failures are cached for 1 h.
     pub async fn prefetch_crawler_verification(&self, event: &ThreatEvent) {
         if !self.config.enabled || self.config.dry_run {
+            return;
+        }
+        if !crawler::event_looks_like_crawler(event) {
             return;
         }
         let Some(source_ip) = event.source_ip else {
@@ -1157,6 +1197,7 @@ impl ResponseEngine {
         if ip::is_private(&ip)
             || ip::is_whitelisted(&ip, &self.whitelist)
             || ip::is_whitelisted(&ip, &self.never_block_extra)
+            || ip::is_whitelisted(&ip, &self.protected)
             || ip::is_whitelisted(&ip, &self.inbound_never_block)
         {
             return;
@@ -1247,6 +1288,13 @@ impl ResponseEngine {
                 "SAFETY PIN ACTIVATED: refusing to auto-block excluded destination"
             );
             return Ok(BlockOutcome::SafetyPinInfrastructure(provider));
+        }
+
+        // (3b) Networks the kernel always lets through: refuse instead of
+        // reporting a block that would never drop a packet.
+        if let Some(reason) = self.protected_reason(&validated) {
+            info!(ip = %validated, reason = %reason, "IP is in a protected network, skipping block");
+            return Ok(BlockOutcome::ProtectedNetwork(reason));
         }
 
         // (4) v4 direction-aware safety pin.
@@ -1540,6 +1588,14 @@ impl ResponseEngine {
                 validated
             );
         }
+        if let Some(reason) = self.protected_reason(&validated) {
+            warn!(ip = %validated, reason = %reason, "Refusing manual firewall block: protected network");
+            anyhow::bail!(
+                "IP {} is in a protected network ({}) and cannot be blocked",
+                validated,
+                reason
+            );
+        }
         info!(ip = %validated, "Blocking IP address via firewall");
         self.firewall.block_ip_for(&validated, duration)
     }
@@ -1551,7 +1607,10 @@ impl ResponseEngine {
     pub fn restore_firewall_blocks(&self, active: &HashMap<IpAddr, BlockEntry>) -> usize {
         let entries: Vec<(IpAddr, Option<Duration>)> = active
             .iter()
-            .filter(|(ip, _)| !self.is_whitelisted(&ip::canonicalize(**ip)))
+            .filter(|(ip, _)| {
+                let ip = ip::canonicalize(**ip);
+                !self.is_whitelisted(&ip) && self.protected_reason(&ip).is_none()
+            })
             .map(|(ip, e)| (ip::canonicalize(*ip), remaining_duration(e)))
             .collect();
         self.firewall.restore_blocks(&entries)
@@ -1786,6 +1845,12 @@ impl ResponseEngine {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Event detail that tells `determine_action` to ignore the per-type
+/// override and use severity defaults (Medium → alert). Set by detectors
+/// whose evidence is weak or spoofable (kernel_guard SYN-only port scans
+/// with `port_scan_kernel_action = "alert"`).
+pub const DEGRADED_DETAIL: &str = "response_degraded";
 
 /// Traffic direction a threat describes, for the v4 safety pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3077,25 +3142,151 @@ Anywhere (v6)              DENY IN     2001:db8::1
                 ("2.1.70.34.bc.googleusercontent.com", "34.70.1.2"),
             ],
         ));
-        let engine = ResponseEngine::for_test_with_resolver(ResponseConfig::default(), resolver);
+        let engine =
+            ResponseEngine::for_test_with_resolver(ResponseConfig::default(), resolver.clone());
         let mut state = default_state();
+        let gbot_ua = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
 
         let bot: IpAddr = "66.249.66.1".parse().unwrap();
         let ev = ThreatEvent::new(ThreatType::ScannerProbe, "web", "probe")
             .with_source_ip(bot)
-            .with_severity(ThreatSeverity::High);
+            .with_severity(ThreatSeverity::High)
+            .with_detail("user_agent", gbot_ua);
+        engine.prefetch_crawler_verification(&ev).await;
         let msg = engine.respond(&ev, &mut state).await.unwrap();
         assert!(msg.contains("verified search-engine crawler"), "{msg}");
         assert!(!state.is_ip_blocked(&bot));
 
-        // A GCP customer VM with a googleusercontent PTR gets blocked.
+        // A GCP customer VM claiming to be Googlebot (googleusercontent PTR)
+        // gets blocked.
         let vm: IpAddr = "34.70.1.2".parse().unwrap();
         let ev = ThreatEvent::new(ThreatType::ScannerProbe, "web", "GET /.env")
             .with_source_ip(vm)
-            .with_severity(ThreatSeverity::High);
+            .with_severity(ThreatSeverity::High)
+            .with_detail("user_agent", gbot_ua);
+        engine.prefetch_crawler_verification(&ev).await;
         let msg = engine.respond(&ev, &mut state).await.unwrap();
         assert!(msg.contains("Blocked IP"), "{msg}");
         assert!(state.is_ip_blocked(&vm));
+        assert_eq!(
+            resolver
+                .reverse_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_skips_non_crawler_events_and_respond_never_resolves() {
+        let resolver = Arc::new(crawler::tests::MockResolver::new(
+            &[("66.249.66.1", "crawl-66-249-66-1.googlebot.com")],
+            &[("crawl-66-249-66-1.googlebot.com", "66.249.66.1")],
+        ));
+        let engine =
+            ResponseEngine::for_test_with_resolver(ResponseConfig::default(), resolver.clone());
+        let mut state = default_state();
+        let ip: IpAddr = "66.249.66.1".parse().unwrap();
+        // Non-crawler UA, non-web module, and no UA at all: no DNS.
+        for ev in [
+            ThreatEvent::new(ThreatType::ScannerProbe, "web", "x")
+                .with_source_ip(ip)
+                .with_detail("user_agent", "curl/8.5"),
+            ThreatEvent::new(ThreatType::BruteForce, "auth", "x")
+                .with_source_ip(ip)
+                .with_detail("user_agent", "Googlebot"),
+            ThreatEvent::new(ThreatType::PortScan, "kernel_guard", "x").with_source_ip(ip),
+        ] {
+            engine.prefetch_crawler_verification(&ev).await;
+        }
+        // respond() itself never does DNS (prefetch runs once, in the engine).
+        let ev = ThreatEvent::new(ThreatType::ScannerProbe, "web", "x")
+            .with_source_ip(ip)
+            .with_severity(ThreatSeverity::High)
+            .with_detail("user_agent", "Googlebot/2.1");
+        engine.respond(&ev, &mut state).await.unwrap();
+        assert_eq!(
+            resolver
+                .reverse_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[test]
+    fn test_protected_networks_are_refused_in_userspace() {
+        // Kernel allow sets always pass these; a "block" would be a no-op.
+        let engine = ResponseEngine::for_test(ResponseConfig::default());
+        let mut state = default_state();
+        for ip_s in ["100.64.1.1", "169.254.1.1", "fe80::1234", "fd00::1"] {
+            let ip: IpAddr = ip_s.parse().unwrap();
+            for key in ["scanner_probe", "c2_beacon"] {
+                let out = engine.block_ip(ip, "x", Some(key), &mut state).unwrap();
+                assert!(
+                    matches!(out, BlockOutcome::ProtectedNetwork(_)),
+                    "{ip_s}/{key}: {out:?}"
+                );
+                assert!(!out.did_install_rule());
+            }
+            assert!(engine.block_ip_firewall(&ip).is_err(), "{ip_s} manual");
+        }
+        assert!(state.blocked_ips.is_empty());
+    }
+
+    #[test]
+    fn test_host_ipv6_lan_is_refused_in_userspace() {
+        let m = runner::MockRunner::new(|prog, _, _| {
+            Ok(if prog == "ip" {
+                runner::CmdOutput::ok(
+                    r#"[{"addr_info":[{"local":"2001:db8:1::5","prefixlen":64}]}]"#,
+                )
+            } else {
+                runner::CmdOutput::ok("")
+            })
+        });
+        let fw = NftSetBackend::new(
+            m.clone(),
+            vec![],
+            GuardOptions {
+                preemptive_feed_block: true,
+                port_scan_detect: true,
+            },
+        );
+        fw.init().unwrap();
+        let engine = ResponseEngine::assemble(
+            ResponseConfig::default(),
+            PathBuf::from("/tmp/aegis-test"),
+            &[],
+            Box::new(fw),
+            Arc::new(crawler::NullResolver),
+        );
+        let mut state = default_state();
+        let lan: IpAddr = "2001:db8:1::42".parse().unwrap();
+        let out = engine
+            .block_ip(lan, "x", Some("brute_force"), &mut state)
+            .unwrap();
+        assert!(matches!(out, BlockOutcome::ProtectedNetwork(_)), "{out:?}");
+        assert!(engine.block_ip_firewall(&lan).is_err());
+        // Outside the host /64: blocked normally.
+        let other: IpAddr = "2001:db8:2::42".parse().unwrap();
+        let out = engine
+            .block_ip(other, "x", Some("brute_force"), &mut state)
+            .unwrap();
+        assert_eq!(out, BlockOutcome::Blocked);
+        // No nft call was issued for the refused address.
+        assert!(!m.stdins().iter().any(|s| s.contains("2001:db8:1::42")));
+    }
+
+    #[test]
+    fn test_degraded_detail_routes_to_severity_defaults() {
+        let engine = ResponseEngine::for_test(ResponseConfig::default());
+        let ev = ThreatEvent::new(ThreatType::PortScan, "kernel_guard", "x")
+            .with_source_ip("203.0.113.9".parse().unwrap())
+            .with_severity(ThreatSeverity::Medium);
+        // Override port_scan = "block" applies without the hint...
+        assert_eq!(engine.determine_action(&ev), ResponseAction::Block);
+        // ...and is ignored with it (Medium → alert).
+        let ev = ev.with_detail(DEGRADED_DETAIL, "true");
+        assert_eq!(engine.determine_action(&ev), ResponseAction::Alert);
     }
 
     #[tokio::test]
@@ -3275,11 +3466,12 @@ Anywhere (v6)              DENY IN     2001:db8::1
         let cmds = m.cmdlines();
         assert_eq!(cmds[0], "nft list tables");
         assert!(cmds.contains(&"nft -f -".to_string()));
-        // The allow sets carry the whitelist and Cloudflare edges.
+        // The allow sets carry the whitelist, but NOT inbound_never_block
+        // (Cloudflare is a userspace refusal only).
         let ruleset = &m.stdins()[0];
         assert!(ruleset.contains("192.168.0.0/16"));
-        assert!(ruleset.contains("173.245.48.0/20"));
-        assert!(ruleset.contains("2606:4700::/32"));
+        assert!(!ruleset.contains("173.245.48.0/20"));
+        assert!(!ruleset.contains("2606:4700::/32"));
     }
 
     #[test]
