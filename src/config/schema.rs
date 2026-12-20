@@ -1113,6 +1113,12 @@ pub struct ResponseConfig {
     /// handled. Kills and health problems always notify.
     #[serde(default)]
     pub desktop_notify_blocks: bool,
+    /// v4.2: who gets desktop notifications. Empty (default) = logged-in
+    /// administrators (members of sudo, admin or wheel). Alerts carry IPs,
+    /// process names and errors: other users of a shared machine must not
+    /// see them.
+    #[serde(default)]
+    pub desktop_notify_users: Vec<String>,
     /// v4 (WP-A): CIDRs never auto-blocked for INBOUND threat types. The
     /// default is Cloudflare's published edge ranges, because sites proxied
     /// through Cloudflare see every visitor as a Cloudflare IP. Userspace
@@ -1293,6 +1299,7 @@ impl Default for ResponseConfig {
             reconcile_interval_minutes: default_reconcile_interval_minutes(),
             desktop_notifications: true,
             desktop_notify_blocks: false,
+            desktop_notify_users: Vec::new(),
             inbound_never_block: default_inbound_never_block(),
             nginx_blocklist: NginxBlocklistConfig::default(),
             verified_crawler_domains: default_verified_crawler_domains(),

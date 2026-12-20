@@ -152,6 +152,10 @@ pub enum Commands {
         ip: String,
     },
 
+    /// Ask the running daemon to send a test desktop notification (checks
+    /// that alerts reach your desktop).
+    NotifyTest,
+
     /// Create or update the file integrity baseline.
     ///
     /// Walks all configured watch paths, computes SHA-256 hashes, and stores

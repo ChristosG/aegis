@@ -104,6 +104,14 @@ async fn main() -> Result<()> {
         Commands::Threats => cmd_threats(config).await,
         Commands::Block { ip, duration } => cmd_block(config, &ip, &duration).await,
         Commands::Unblock { ip } => cmd_unblock(config, &ip).await,
+        Commands::NotifyTest => {
+            match via_daemon(&config, aegis::core::control::ControlOp::NotifyTest).await? {
+                Some(ack) => report_ack(&ack),
+                None => {
+                    anyhow::bail!("the Aegis daemon is not running (sudo systemctl start aegis)")
+                }
+            }
+        }
         Commands::Baseline => cmd_baseline(config).await,
         Commands::Report { format, output } => cmd_report(config, &format, output.as_deref()).await,
         Commands::Check => cmd_check(config, config_path.as_deref()),
@@ -405,6 +413,9 @@ async fn cmd_block(
     };
     if let Some(ack) = via_daemon(&config, op).await? {
         report_ack(&ack)?;
+        println!(
+            "     Applied by the running daemon: the firewall, nginx and Cloudflare lists follow."
+        );
         return Ok(());
     }
     let engine = Engine::new(config);
@@ -470,10 +481,7 @@ fn report_ack(ack: &aegis::core::control::ControlAck) -> Result<()> {
     } else {
         colored::Colorize::yellow("WARN")
     };
-    println!(
-        "  {} {} (applied by the running daemon: firewall, nginx and Cloudflare lists follow)",
-        tag, ack.message
-    );
+    println!("  {} {}", tag, ack.message);
     Ok(())
 }
 
@@ -485,6 +493,9 @@ async fn cmd_unblock(config: aegis::config::schema::AegisConfig, ip_str: &str) -
 
     if let Some(ack) = via_daemon(&config, aegis::core::control::ControlOp::Unblock { ip }).await? {
         report_ack(&ack)?;
+        println!(
+            "     Applied by the running daemon: the firewall, nginx and Cloudflare lists follow."
+        );
         return Ok(());
     }
     let engine = Engine::new(config);

@@ -471,6 +471,13 @@ per zone** (`ip.src in $aegis_blocklist`). It never touches other lists, rules o
 
 How the sync behaves:
 
+- **It tells you when it breaks.** If the token expires, is revoked or loses a permission, the next two
+  failing syncs raise an `integration_failure` alert: a desktop notification and a red dashboard banner
+  ("Cloudflare token not working", with the fix). Network or Cloudflare outages alert only after
+  30 minutes. The alert repeats daily until fixed, and a "resolved" notice follows the first good sync.
+  Tokens with an expiry date are checked every 6 hours, with a warning from 7 days before they expire.
+  Blocking on the host itself never depends on Cloudflare.
+
 - **Diff-based.** New IPs are appended and removed ones are deleted by item id. A check with no change
   makes no API call. The list and zone rules are fully re-read every 6 hours to pick up dashboard edits.
   IPs added to the Aegis list by hand are removed.
@@ -713,21 +720,15 @@ sudo grep '"source_ip":"203.0.113.7"' /root/.aegis/threats.jsonl | tail
 
 ### Unblocking an IP
 
-The daemon keeps the block list in memory and feeds the nginx map and Cloudflare from it. Unblock
-through the daemon, or stop it first:
+The daemon keeps the block list in memory and feeds the nginx map and Cloudflare from it. Since 4.2
+both ways below go through the daemon, so every layer changes at once: kernel set, nginx map (within
+10 s) and Cloudflare list (within a minute).
 
-- **Dashboard (aegis-full):** Firewall page → unblock. This takes effect on every layer immediately.
-- **CLI:**
-  ```bash
-  sudo systemctl stop aegis
-  sudo aegis unblock 203.0.113.7
-  sudo systemctl start aegis
-  ```
-  Running `aegis unblock` while the daemon runs removes the kernel element and the on-disk entry. The
-  running daemon still holds the block in memory, though, keeps it in the nginx map and Cloudflare list,
-  and writes it back on its next save. `aegis block` has the mirror-image problem: with the daemon
-  running, the block reaches the kernel but not the nginx map or Cloudflare, and the daemon's next save
-  drops it from disk. Use the dashboard, or stop the service around manual CLI changes.
+- **CLI:** `sudo aegis unblock 203.0.113.7`. With the daemon running, the CLI hands the request to it
+  (a root-only mailbox in the data dir) and prints the daemon's answer. A manual unblock also resets
+  the IP's reputation score, so one more hit does not re-block it at once. With the daemon stopped,
+  the CLI edits the saved block list, which the daemon loads when it starts.
+- **Dashboard (aegis-full):** Firewall page → unblock.
 
 An IP that reached a permanent ban stays marked in the strike history, so its next block is permanent
 again. If it is a genuine false positive, whitelist it as well.
@@ -789,7 +790,9 @@ apply.
 | `well_known_destinations` | built-in list | outbound safety pin (leave unset) |
 | `preemptive_feed_block` / `preemptive_min_weight` | true / 90 | nftset: drop feed CIDRs |
 | `port_scan_kernel_detect` / `port_scan_distinct_ports` / `port_scan_kernel_action` | true / 15 / `alert` | nftset kernel port-scan detection |
-| `desktop_notifications` | true | `notify-send` on kill/block; disable on headless servers |
+| `desktop_notifications` | true | desktop popups to logged-in administrators (sudo/admin/wheel): kills and health problems (expired Cloudflare token, unprotected nginx site), plus their "resolved" notice |
+| `desktop_notify_blocks` | false | also a popup for every automatic block (a public server blocks ~100 IPs a day) |
+| `desktop_notify_users` | `[]` | who gets popups; empty = administrators. Alerts show IPs and process names, so other users never see them |
 | `[response.overrides]` | see [Actions](#actions) | action per threat type |
 | `[response.nginx_blocklist]` | `enabled = false` | [nginx enforcement](#3-enforce-blocks-in-nginx-responsenginx_blocklist) |
 | `[response.geoip]` | `enabled = false` | country blocking (MaxMind GeoLite2 database required) |
@@ -813,7 +816,8 @@ enable, each with its own `min_severity` (default `high`):
 
 | Channel | Config | Notes |
 |---------|--------|-------|
-| Desktop | `[response] desktop_notifications` | on kill/block, via `notify-send`; best-effort |
+| Desktop | `[response] desktop_notifications` | kills and health problems, via `notify-send` into administrators' sessions; best-effort; test with `sudo aegis notify-test` |
+| Dashboard banner | always (aegis-full) | a red banner on every page while an integration is failing, e.g. "Cloudflare token not working" |
 | Email | `[alerting.email]` | SMTP over TLS, HTML body, per-threat-type `cooldown` (5 m). Run `sudo aegis init-mail` to store credentials in `/etc/aegis/mail.env` instead of the config (env `AEGIS_SMTP_PASSWORD` or `SMTP_PASSWORD` also work). |
 | Webhook | `[alerting.webhook] url` | POSTs the threat event as JSON |
 | Slack | `[alerting.slack] webhook_url` | incoming webhook |

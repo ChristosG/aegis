@@ -64,6 +64,7 @@ impl Engine {
         // engine's safety-pin list so the response layer ALSO refuses to
         // install firewall rules against loopback/link-local — defense in
         // depth against any future detector path that forgets to filter.
+        crate::response::notify::set_recipients(config.response.desktop_notify_users.clone());
         let response_engine = ResponseEngine::new_with_extra_safety_pin(
             config.response.clone(),
             data_dir.clone(),
@@ -329,6 +330,35 @@ impl Engine {
                 }
                 Err(e) => (false, false, format!("unblock failed: {e}")),
             },
+            ControlOp::NotifyTest => {
+                let delivered = tokio::task::spawn_blocking(|| {
+                    crate::response::notify::send(
+                        "Aegis: test notification",
+                        "Desktop alerts from the Aegis daemon reach this session.",
+                        "normal",
+                        "aegis.test",
+                    )
+                })
+                .await
+                .unwrap_or(false);
+                if delivered {
+                    (true, true, "test notification sent to your desktop".into())
+                } else if !self.config.response.desktop_notifications {
+                    (
+                        false,
+                        false,
+                        "desktop_notifications is off in [response]".into(),
+                    )
+                } else {
+                    (
+                        false,
+                        false,
+                        "no desktop session received it (none logged in, or notify-send missing: \
+                         apt install libnotify-bin)"
+                            .into(),
+                    )
+                }
+            }
         };
         ControlAck {
             id: req.id,

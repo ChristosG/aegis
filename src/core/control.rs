@@ -42,6 +42,8 @@ pub enum ControlOp {
     Unblock {
         ip: IpAddr,
     },
+    /// Send a test desktop notification from the daemon.
+    NotifyTest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

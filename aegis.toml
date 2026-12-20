@@ -429,13 +429,16 @@ whitelist = [
 # --------------------------------------------------------------------------
 # v2.6.2 — desktop notifications on kill/block
 # --------------------------------------------------------------------------
-# Desktop notifications (notify-send) to every logged-in desktop session:
+# Desktop notifications (notify-send) to logged-in administrators' sessions:
 # process kills, and health problems that need you (a failing integration such
 # as an expired Cloudflare token, an nginx site Aegis cannot protect) plus their
 # "resolved" notice. Best-effort; harmless on headless servers.
 # desktop_notifications = true
 # Also notify on every automatic block (off: ~100 a day on a public server).
 # desktop_notify_blocks = false
+# Who gets them: empty = logged-in administrators (sudo/admin/wheel members).
+# Alerts show attacker IPs and process names, so other users never get them.
+# desktop_notify_users = ["alice"]
 
 # --------------------------------------------------------------------------
 # v4 — direction-aware safety pin

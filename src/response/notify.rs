@@ -124,8 +124,42 @@ fn run_bounded(mut cmd: Command) -> bool {
     }
 }
 
-/// Deliver a notification to every desktop session (as root) or to our own
-/// session (as a normal user). True if at least one was delivered.
+/// Groups whose members count as administrators.
+const ADMIN_GROUPS: [&str; 3] = ["sudo", "admin", "wheel"];
+
+/// Who may receive alerts: the named users, or (none named) administrators.
+pub fn may_receive(
+    user: &str,
+    primary_gid: u32,
+    allowed: &[String],
+    groups: &[(u32, Vec<String>)],
+) -> bool {
+    if !allowed.is_empty() {
+        return allowed.iter().any(|a| a == user);
+    }
+    groups
+        .iter()
+        .any(|(gid, members)| *gid == primary_gid || members.iter().any(|m| m == user))
+}
+
+fn admin_groups() -> Vec<(u32, Vec<String>)> {
+    ADMIN_GROUPS
+        .iter()
+        .filter_map(|g| nix::unistd::Group::from_name(g).ok().flatten())
+        .map(|g| (g.gid.as_raw(), g.mem))
+        .collect()
+}
+
+static RECIPIENTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Set the `desktop_notify_users` list (once, at engine start).
+pub fn set_recipients(users: Vec<String>) {
+    let _ = RECIPIENTS.set(users);
+}
+
+/// Deliver a notification to the administrators' desktop sessions (as
+/// root) or to our own session (as a normal user). True if at least one
+/// was delivered.
 pub fn send(summary: &str, body: &str, urgency: &str, category: &str) -> bool {
     if cfg!(test) {
         return false; // never pop real notifications from `cargo test`
@@ -141,8 +175,18 @@ pub fn send(summary: &str, body: &str, urgency: &str, category: &str) -> bool {
     if !crate::util::privileges::check_root() {
         return run_bounded(notify_command(None, &args));
     }
+    let allowed = RECIPIENTS.get().map(Vec::as_slice).unwrap_or(&[]);
+    let groups = admin_groups();
     let mut any = false;
     for t in session_targets(Path::new(RUN_USER)) {
+        let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(t.uid))
+            .ok()
+            .flatten();
+        let Some(user) = user else { continue };
+        if !may_receive(&user.name, user.gid.as_raw(), allowed, &groups) {
+            tracing::debug!(user = %user.name, "not an alert recipient; skipping");
+            continue;
+        }
         any |= run_bounded(notify_command(Some(&t), &args));
     }
     any
@@ -305,6 +349,23 @@ mod session_tests {
         } else {
             assert!(found.is_empty());
         }
+    }
+
+    #[test]
+    fn only_administrators_or_named_users_receive_alerts() {
+        let groups = vec![(27u32, vec!["chris".to_string()]), (10, vec![])];
+        assert!(may_receive("chris", 1000, &[], &groups), "sudo member");
+        assert!(!may_receive("guest", 1001, &[], &groups), "not an admin");
+        assert!(may_receive("ops", 10, &[], &groups), "primary group wheel");
+        let named = vec!["guest".to_string()];
+        assert!(
+            may_receive("guest", 1001, &named, &groups),
+            "explicitly named"
+        );
+        assert!(
+            !may_receive("chris", 1000, &named, &groups),
+            "the list replaces the default"
+        );
     }
 
     #[test]
