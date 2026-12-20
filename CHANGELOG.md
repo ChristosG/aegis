@@ -1,5 +1,47 @@
 # Changelog
 
+## [4.2.0] - 2026-12-20
+
+### Added
+- **Health alerts: "your Cloudflare token is not working".** A new `integration_failure` event (alert only,
+  never blocks). The Cloudflare sync raises it on the 2nd failing pass when the token is expired, revoked or
+  missing a permission, or after 30 minutes of network/API failures. It repeats daily until fixed, and a
+  "resolved" notice follows the first good sync. Tokens with an expiry date are read every 6 hours
+  (`tokens/verify`), with a warning from 7 days before expiry.
+- **Dashboard health banner:** a red banner on every page while an integration is failing, with the fix.
+  `/api/status` now reports `health`.
+- **`aegis block` / `aegis unblock` go through the running daemon**, so the kernel set, the nginx blocklist
+  and the Cloudflare list all change, and the daemon's next save cannot undo the edit. The CLI hands the
+  request to the daemon through a root-only mailbox in the data dir and prints the daemon's answer. It works
+  in both packages and falls back to the old direct path when the daemon is stopped. A manual unblock also
+  resets the IP's reputation score.
+- `aegis notify-test`: asks the running daemon to send a test desktop notification.
+- **`sudo aegis setup cloudflare`**: guided edge-blocking setup, so other users don't need a script. It
+  explains the token permissions, reads the token without echo into a 0600 root file, adds or updates the
+  `[[cloudflare.accounts]]` entry (comments kept, backup made), runs the read-only check, pushes the list
+  once and restarts Aegis. Any failure restores the config. Re-running with the same answers changes
+  nothing. Supports `--dry-run` and non-interactive flags (`--account-id`, `--name`, `--zones`,
+  `--token-file`).
+- **`sudo aegis setup nginx-blocklist`**: enables `[response.nginx_blocklist]` and writes the initial map.
+  It adds the `http {}` include through `conf.d/`, and adds `if ($aegis_blocked) { return 444; }` to the
+  shared real-IP snippet used by your sites (only one that is included inside `server {}`). Sites not
+  covered are listed with the exact line to add, and vhost files are never edited. Runs `nginx -t`,
+  restoring every file byte for byte on failure, then reloads. Supports `--dry-run`.
+
+### Fixed
+- **Desktop notifications never appeared from the daemon.** As root, `notify-send` has no session bus. Aegis
+  now delivers to logged-in administrators' sessions (`/run/user/<uid>/bus`; members of sudo, admin or
+  wheel, or the users in the new `desktop_notify_users`), switching to the session owner with `setpriv`.
+  Other users of a shared machine never see alerts.
+- The daemon no longer exits when every module has stopped sending events. It keeps expiring blocks, syncing
+  nginx and Cloudflare, and answering the CLI.
+
+### Changed
+- Desktop notifications: kills and health problems (failing integration, nginx site Aegis cannot protect)
+  always notify, as does their "resolved" notice. Blocks notify only with the new
+  `[response] desktop_notify_blocks = true` (off by default: a public server blocks about 100 IPs a day,
+  all already handled).
+
 ## [4.1.1] - 2026-12-20
 
 ### Fixed
