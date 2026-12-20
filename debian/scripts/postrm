@@ -33,12 +33,9 @@ case "$1" in
         fi
 
         # 2. Remove fail2ban filter and jail.
-        if [ -f /etc/fail2ban/filter.d/aegis.conf ]; then
-            rm -f /etc/fail2ban/filter.d/aegis.conf
-        fi
-        if [ -f /etc/fail2ban/jail.d/aegis.conf ]; then
-            rm -f /etc/fail2ban/jail.d/aegis.conf
-        fi
+        # aegis-threat.conf is what `aegis init` installs; aegis.conf is the old name.
+        rm -f /etc/fail2ban/filter.d/aegis.conf /etc/fail2ban/jail.d/aegis.conf \
+              /etc/fail2ban/filter.d/aegis-threat.conf /etc/fail2ban/jail.d/aegis-threat.conf
         if command -v fail2ban-client >/dev/null 2>&1; then
             fail2ban-client reload 2>/dev/null || true
             echo "  Removed fail2ban aegis jail."

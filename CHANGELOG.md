@@ -28,7 +28,18 @@
   alerts when new issues appear, reminds every 24h, and sends one "resolved" event. It never blocks. The
   results are also shown by `aegis check`.
 
+### Fixed
+- The fail2ban jail installed by `aegis init` now gets an `ignoreip` built from `[response] whitelist` and the
+  safety pin. Before, it banned every IP in the threat log for 24h, including whitelisted ones. Jails installed
+  by older versions are left untouched: remove them as the README explains, since Aegis does its own blocking.
+- `apt purge` now removes `aegis-threat.conf` (the jail and filter `aegis init` actually installs), not only
+  the old `aegis.conf` name.
+- The `[reputation]` comment in `aegis.toml` described escalating 1h/24h/7d blocks. Strikes really give a 24h
+  block each time, and the 3rd within 30 days is permanent.
+
 ### Changed
+- README rewritten for 4.x. It now covers the layered model, a Cloudflare and reverse-proxy guide, the full CLI,
+  limits and footprint.
 - The web module exposes its access-log line check (`is_parseable_access_line`) for the audit. Its parsing
   is unchanged.
 

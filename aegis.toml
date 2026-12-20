@@ -604,7 +604,7 @@ min_severity = "high"
 # Every inbound event adds weight x count points to its source IP; scores
 # halve every half_life_minutes. At block_threshold a `reputation_block` goes
 # through the normal response path (whitelist, trusted IPs, safety pin,
-# strikes -> 1h/24h/7d/permanent, AbuseIPDB). Persisted in
+# strikes: 24h blocks, the 3rd within 30 days is permanent, AbuseIPDB). Persisted in
 # <data_dir>/reputation.json. Top scores are on the /defense dashboard.
 [reputation]
 enabled = true

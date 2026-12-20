@@ -20,7 +20,39 @@ ignoreregex =
 /// - Skips entirely if fail2ban is not installed.
 ///
 /// `threats_log_path` should be the resolved absolute path to threats.jsonl.
-pub fn install_fail2ban(threats_log_path: &Path) -> Result<String> {
+/// Jail text. `ignore` (whitelist + safety pin) becomes fail2ban's
+/// `ignoreip`, so the jail never bans what Aegis itself would never block.
+pub fn jail_content(threats_log_path: &Path, ignore: &[String]) -> String {
+    let mut ips = vec!["127.0.0.1/8".to_string(), "::1".to_string()];
+    for i in ignore {
+        let i = i.trim();
+        // Only plain IP/CIDR tokens: the value is space-separated.
+        if !i.is_empty()
+            && i.chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/'))
+            && !ips.iter().any(|x| x == i)
+        {
+            ips.push(i.to_string());
+        }
+    }
+    format!(
+        r#"[aegis-threat]
+enabled = true
+filter = aegis-threat
+logpath = {}
+maxretry = 1
+findtime = 24h
+bantime = 24h
+# Never ban what Aegis never blocks ([response] whitelist + safety pin).
+ignoreip = {}
+action = iptables-allports[name=aegis, chain=INPUT]
+"#,
+        threats_log_path.display(),
+        ips.join(" ")
+    )
+}
+
+pub fn install_fail2ban(threats_log_path: &Path, ignore: &[String]) -> Result<String> {
     println!("\n  {}", "Phase 6: fail2ban Integration".bold());
     println!("  {}", "-".repeat(40).dimmed());
 
@@ -62,18 +94,7 @@ pub fn install_fail2ban(threats_log_path: &Path) -> Result<String> {
             JAIL_PATH
         );
     } else {
-        let jail_content = format!(
-            r#"[aegis-threat]
-enabled = true
-filter = aegis-threat
-logpath = {}
-maxretry = 1
-findtime = 24h
-bantime = 24h
-action = iptables-allports[name=aegis, chain=INPUT]
-"#,
-            threats_log_path.display()
-        );
+        let jail_content = jail_content(threats_log_path, ignore);
 
         if let Some(parent) = jail_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -114,4 +135,29 @@ fn fail2ban_available() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jail_ignores_whitelist_and_safety_pin() {
+        let j = jail_content(
+            Path::new("/root/.aegis/threats.jsonl"),
+            &[
+                "192.168.0.0/24".into(),
+                "104.16.0.0/12".into(),
+                "127.0.0.1/8".into(),
+                "bad entry; rm".into(),
+                "2400:cb00::/32".into(),
+            ],
+        );
+        let line = j.lines().find(|l| l.starts_with("ignoreip = ")).unwrap();
+        assert_eq!(
+            line,
+            "ignoreip = 127.0.0.1/8 ::1 192.168.0.0/24 104.16.0.0/12 2400:cb00::/32"
+        );
+        assert!(j.contains("logpath = /root/.aegis/threats.jsonl"));
+    }
 }

@@ -169,7 +169,10 @@ pub fn run_init(config: &AegisConfig, flags: &InitFlags) -> Result<()> {
         "skipped".to_string()
     } else {
         let threats_log = data_dir.join("threats.jsonl");
-        fail2ban::install_fail2ban(&threats_log)?
+        let mut ignore = config.response.whitelist.clone();
+        ignore.extend(config.response.well_known_destinations.iter().cloned());
+        ignore.extend(config.network.excluded_destinations.iter().cloned());
+        fail2ban::install_fail2ban(&threats_log, &ignore)?
     };
 
     // Phase 7: Systemd service
