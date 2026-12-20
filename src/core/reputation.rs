@@ -32,6 +32,9 @@ const MAX_SIGNAL_COUNT: u32 = 100;
 /// Minimum interval between two automatic saves.
 const SAVE_INTERVAL_SECS: i64 = 60;
 
+/// Signal key for the threat-feed listing bonus (`note_feed_listing`).
+pub const FEED_SIGNAL: &str = "threat_feed";
+
 /// One IP's reputation record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpReputation {
@@ -156,8 +159,21 @@ fn config_key(tt: &ThreatType) -> String {
 /// outbound-destination types (C2, DNS, new destinations, feed matches on
 /// live sockets, ...) never feed the inbound reputation score. A feed match
 /// tagged `direction = "inbound"` (web/auth log IP) does count.
+/// True if the event's source address may be forged: SYN-only kernel
+/// evidence (`evidence=syn_only`) or a SYN flood (whose "top source" comes
+/// from half-open connections). Such events must never add reputation,
+/// otherwise an attacker could get any address (a CDN edge, a resolver)
+/// blocked by spoofing SYNs from it.
+fn is_spoofable(event: &ThreatEvent) -> bool {
+    event.threat_type == ThreatType::SynFlood
+        || event
+            .details
+            .get("evidence")
+            .is_some_and(|e| e == "syn_only")
+}
+
 fn is_inbound(event: &ThreatEvent, key: &str) -> bool {
-    if event.threat_type == ThreatType::ReputationBlock {
+    if event.threat_type == ThreatType::ReputationBlock || is_spoofable(event) {
         return false;
     }
     let base = config_key(&event.threat_type);
@@ -236,6 +252,44 @@ impl ReputationEngine {
         *e.signals.entry(key.to_string()).or_insert(0.0) += points;
         self.dirty = true;
         e.score
+    }
+
+    /// One-off bonus for an IP that is listed in a threat feed, applied when
+    /// it shows up in a scoring inbound event. Points are
+    /// `weight("threat_feed") x feed_weight / 100`. Applied at most once
+    /// until the previous bonus has decayed below 1 point, so repeated
+    /// events do not stack it. Call before `evaluate` for the same event.
+    /// Returns the points added (0 if none).
+    pub fn note_feed_listing(
+        &mut self,
+        event: &ThreatEvent,
+        feed_weight: u32,
+        now: DateTime<Utc>,
+    ) -> f64 {
+        if !self.config.enabled || feed_weight == 0 {
+            return 0.0;
+        }
+        let Some(ip) = event.source_ip else {
+            return 0.0;
+        };
+        let key = reputation_key(event);
+        if !is_inbound(event, &key) || self.config.weight(&key) <= 0.0 {
+            return 0.0;
+        }
+        let per = self.config.weight(FEED_SIGNAL);
+        if per <= 0.0 {
+            return 0.0;
+        }
+        let hl = self.config.half_life_minutes;
+        if let Some(e) = self.entries.get_mut(&ip) {
+            e.decay_to(now, hl);
+            if e.signals.get(FEED_SIGNAL).is_some_and(|v| *v >= 1.0) {
+                return 0.0;
+            }
+        }
+        let points = per * f64::from(feed_weight.min(100)) / 100.0;
+        self.add(ip, FEED_SIGNAL, points, now);
+        points
     }
 
     /// Feed one event. Returns a synthesized `ReputationBlock` event when the
@@ -738,6 +792,51 @@ mod tests {
         r.add(ip("203.0.113.31"), "scanner_probe", 70.0, t0());
         r.persist(t0()); // no path: no-op, no panic
         assert_eq!(r.len(), 1);
+    }
+
+    #[test]
+    fn feed_listing_bonus_applies_once_and_only_to_scoring_events() {
+        let mut rep = ReputationEngine::new(ReputationConfig::default());
+        let ip: IpAddr = "203.0.113.60".parse().unwrap();
+        let now = Utc::now();
+        let probe = ThreatEvent::new(ThreatType::ScannerProbe, "web", "GET /wp-login.php")
+            .with_source_ip(ip);
+        // firehol-style weight 90 -> 40 * 0.9 = 36 points, once.
+        assert_eq!(rep.note_feed_listing(&probe, 90, now), 36.0);
+        assert_eq!(rep.note_feed_listing(&probe, 90, now), 0.0);
+        // 36 + 35 (one probe) < 100; a second probe crosses (36 + 70 = 106).
+        assert!(rep.evaluate(&probe, now, false, false).is_none());
+        assert!(rep.evaluate(&probe, now, false, false).is_some());
+        // Spoofable or outbound events get no bonus.
+        let other: IpAddr = "203.0.113.61".parse().unwrap();
+        let syn = ThreatEvent::new(ThreatType::PortScan, "kernel_guard", "x")
+            .with_source_ip(other)
+            .with_detail("evidence", "syn_only");
+        assert_eq!(rep.note_feed_listing(&syn, 90, now), 0.0);
+        let c2 = ThreatEvent::new(ThreatType::C2Beacon, "network", "x").with_source_ip(other);
+        assert_eq!(rep.note_feed_listing(&c2, 90, now), 0.0);
+        // After the bonus decays (5 half-lives -> ~1.1 pts, 6 -> ~0.6) it can apply again.
+        let later = now + Duration::minutes(60 * 6);
+        assert!(rep.note_feed_listing(&probe, 90, later) > 0.0);
+    }
+
+    #[test]
+    fn spoofable_events_never_score() {
+        let mut rep = ReputationEngine::new(ReputationConfig::default());
+        let ip: IpAddr = "203.0.113.50".parse().unwrap();
+        let now = Utc::now();
+        let kernel_scan = ThreatEvent::new(ThreatType::PortScan, "kernel_guard", "x")
+            .with_source_ip(ip)
+            .with_detail("evidence", "syn_only");
+        let flood = ThreatEvent::new(ThreatType::SynFlood, "network", "x").with_source_ip(ip);
+        for _ in 0..5 {
+            assert!(rep.evaluate(&kernel_scan, now, false, false).is_none());
+            assert!(rep.evaluate(&flood, now, false, false).is_none());
+        }
+        assert!(rep.entries.get(&ip).is_none_or(|e| e.score == 0.0));
+        // A handshake-verified port scan still scores.
+        let real = ThreatEvent::new(ThreatType::PortScan, "network", "x").with_source_ip(ip);
+        assert!(rep.evaluate(&real, now, false, false).is_some());
     }
 
     #[test]

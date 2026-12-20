@@ -368,6 +368,13 @@ impl NetworkModule {
             if !is_inbound {
                 continue;
             }
+            // v4: half-open (SYN_RECV) entries can be created by forged SYNs
+            // from any address, so they are not evidence against the source.
+            // Only connections that completed the handshake count; SYN-only
+            // scans are covered (alert-only) by the kernel_guard module.
+            if conn.state == tcp_state::SYN_RECV {
+                continue;
+            }
             remote_ip_ports
                 .entry(conn.remote_ip)
                 .or_default()
