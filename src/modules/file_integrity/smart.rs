@@ -265,7 +265,14 @@ struct ScanState {
     baseline: Option<Baseline>,
     loaded: bool,
     last_scan: Option<SystemTime>,
+    /// When scans started waiting for a dpkg run.
+    deferred_since: Option<std::time::Instant>,
 }
+
+/// How long scans may wait for dpkg. A long upgrade (kernel modules,
+/// dkms) takes minutes; past this we scan anyway, softened as a package
+/// run, so nothing can keep the scanner paused for good.
+const MAX_DEFER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 pub struct SmartScanner {
     root: PathBuf,
@@ -277,6 +284,7 @@ pub struct SmartScanner {
     state: Mutex<ScanState>,
     /// Source of installed snap revisions (`snap list --all`; tests inject).
     snap_list: SnapList,
+    max_defer: std::time::Duration,
     snap_cache: Mutex<Option<(std::time::Instant, Option<SnapRevisions>)>>,
 }
 
@@ -304,10 +312,18 @@ impl SmartScanner {
                 baseline: None,
                 loaded: false,
                 last_scan: None,
+                deferred_since: None,
             }),
             snap_list: Box::new(installed_snaps),
+            max_defer: MAX_DEFER,
             snap_cache: Mutex::new(None),
         }
+    }
+
+    /// Change how long scans may wait for dpkg (tests).
+    pub fn with_max_defer(mut self, d: std::time::Duration) -> Self {
+        self.max_defer = d;
+        self
     }
 
     /// Replace the `snap list` source (tests).
@@ -568,8 +584,21 @@ impl SmartScanner {
                 .map(SystemTime::from);
         }
         if self.dpkg.available() && self.dpkg.dpkg_running() {
-            debug!("dpkg is running; integrity scan deferred to the next cycle");
-            return Vec::new();
+            let since = *st
+                .deferred_since
+                .get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() < self.max_defer {
+                debug!("dpkg is running; integrity scan deferred to the next cycle");
+                return Vec::new();
+            }
+            if since.elapsed() < self.max_defer + std::time::Duration::from_secs(61) {
+                warn!(
+                    "dpkg has been running for over {} min; scanning anyway",
+                    self.max_defer.as_secs() / 60
+                );
+            }
+        } else {
+            st.deferred_since = None;
         }
         let now = SystemTime::now();
         let accounts = self.read_accounts();

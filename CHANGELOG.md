@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.3.3] - 2026-12-21
+
+### Security
+- File integrity: scans pause while dpkg runs. Until now that check looked only at the process name, so
+  any local user could start a program called `dpkg` and pause the scans for as long as it ran. A process
+  now counts as dpkg only if root owns it and it executes `/usr/bin/dpkg`. Scans also wait at most
+  10 minutes; past that they run anyway, softened as a package run.
+
 ## [4.3.2] - 2026-12-21
 
 ### Security

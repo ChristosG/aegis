@@ -48,6 +48,10 @@ impl Fx {
             diversions: dir.path().join("diversions"),
             log: dir.path().join("dpkg.log"),
             proc_dir: dir.path().join("proc"),
+            proc_owner: {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata(dir.path()).unwrap().uid()
+            },
         };
         std::fs::create_dir_all(&dpkg.info_dir).unwrap();
         std::fs::create_dir_all(&dpkg.proc_dir).unwrap();
@@ -93,6 +97,14 @@ impl Fx {
         let mut t = std::fs::read_to_string(&self.dpkg.log).unwrap();
         t.push_str("2026-01-02 upgrade x\n");
         std::fs::write(&self.dpkg.log, t).unwrap();
+    }
+
+    /// A process in the fake /proc, named dpkg, executing `exe`.
+    fn fake_proc(&self, pid: &str, exe: &str) {
+        let d = self.dpkg.proc_dir.join(pid);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("comm"), "dpkg\n").unwrap();
+        std::os::unix::fs::symlink(exe, d.join("exe")).unwrap();
     }
 
     fn scanner(&self) -> SmartScanner {
@@ -670,11 +682,33 @@ fn scan_waits_while_dpkg_runs() {
     s.scan();
     tick();
     std::fs::write(fx.p("usr/bin/ls"), b"half-written").unwrap();
-    std::fs::create_dir_all(fx.dpkg.proc_dir.join("4242")).unwrap();
-    std::fs::write(fx.dpkg.proc_dir.join("4242/comm"), "dpkg\n").unwrap();
+    fx.fake_proc("4242", "/usr/bin/dpkg");
     assert!(s.scan().is_empty(), "deferred");
     std::fs::remove_dir_all(fx.dpkg.proc_dir.join("4242")).unwrap();
     assert_eq!(s.scan().len(), 1, "judged once dpkg is gone");
+}
+
+#[test]
+fn a_program_merely_named_dpkg_does_not_pause_scans() {
+    let fx = Fx::new();
+    let s = fx.scanner();
+    s.scan();
+    tick();
+    std::fs::write(fx.p("usr/bin/ls"), b"trojan").unwrap();
+    fx.fake_proc("4243", "/tmp/dpkg");
+    assert_eq!(s.scan().len(), 1);
+}
+
+#[test]
+fn deferral_is_capped() {
+    let fx = Fx::new();
+    let s = fx.scanner().with_max_defer(std::time::Duration::ZERO);
+    s.scan();
+    tick();
+    std::fs::write(fx.p("usr/bin/ls"), b"trojan").unwrap();
+    fx.fake_proc("4244", "/usr/bin/dpkg");
+    // dpkg "runs" past the cap: scan anyway.
+    assert_eq!(s.scan().len(), 1);
 }
 
 #[test]
