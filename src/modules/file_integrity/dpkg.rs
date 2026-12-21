@@ -27,7 +27,12 @@ pub struct DpkgPaths {
     pub diversions: PathBuf,
     pub log: PathBuf,
     pub proc_dir: PathBuf,
+    /// Who a real dpkg process runs as (root; tests use their own uid).
+    pub proc_owner: u32,
 }
+
+/// Where dpkg's binary lives (merged /usr: /bin/dpkg resolves here).
+const DPKG_EXE: &str = "/usr/bin/dpkg";
 
 impl Default for DpkgPaths {
     fn default() -> Self {
@@ -38,6 +43,7 @@ impl Default for DpkgPaths {
             diversions: PathBuf::from("/var/lib/dpkg/diversions"),
             log: PathBuf::from("/var/log/dpkg.log"),
             proc_dir: PathBuf::from("/proc"),
+            proc_owner: 0,
         }
     }
 }
@@ -50,16 +56,29 @@ impl DpkgPaths {
 
     /// True while a dpkg process runs: files are mid-update, so a scan
     /// would see half an upgrade. The caller skips that cycle.
+    ///
+    /// The process name alone proves nothing: any user can start a program
+    /// called `dpkg` to pause the scans. A process counts only if root owns
+    /// it and it really executes /usr/bin/dpkg (or a copy of it that an
+    /// upgrade of dpkg itself has just replaced).
     pub fn dpkg_running(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
         let Ok(rd) = std::fs::read_dir(&self.proc_dir) else {
             return false;
         };
         rd.flatten().any(|e| {
+            let pid = e.path();
             e.file_name()
                 .to_str()
                 .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
-                && std::fs::read_to_string(e.path().join("comm"))
+                // Cheap filter first; the checks below decide.
+                && std::fs::read_to_string(pid.join("comm"))
                     .is_ok_and(|c| c.trim_end() == "dpkg")
+                && std::fs::symlink_metadata(&pid).is_ok_and(|m| m.uid() == self.proc_owner)
+                && std::fs::read_link(pid.join("exe")).is_ok_and(|t| {
+                    let t = t.to_string_lossy();
+                    t == DPKG_EXE || t == format!("{DPKG_EXE} (deleted)")
+                })
         })
     }
 
@@ -263,6 +282,10 @@ mod tests {
             diversions: dir.join("diversions"),
             log: dir.join("dpkg.log"),
             proc_dir: dir.join("proc"),
+            proc_owner: {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata(dir).unwrap().uid()
+            },
         };
         std::fs::create_dir_all(&p.info_dir).unwrap();
         std::fs::create_dir_all(p.root.join("usr/bin")).unwrap();
@@ -356,16 +379,26 @@ mod tests {
     }
 
     #[test]
-    fn dpkg_running_reads_proc_comm() {
+    fn dpkg_running_needs_the_real_binary_and_owner() {
         let d = tempfile::tempdir().unwrap();
-        let p = fake_dpkg(d.path());
-        std::fs::create_dir_all(p.proc_dir.join("123")).unwrap();
-        std::fs::write(p.proc_dir.join("123/comm"), "bash\n").unwrap();
-        std::fs::create_dir_all(p.proc_dir.join("self")).unwrap();
-        std::fs::write(p.proc_dir.join("self/comm"), "dpkg\n").unwrap();
+        let mut p = fake_dpkg(d.path());
+        let proc = |pid: &str, comm: &str, exe: &str| {
+            let dir = p.proc_dir.join(pid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("comm"), comm).unwrap();
+            std::os::unix::fs::symlink(exe, dir.join("exe")).unwrap();
+        };
+        proc("123", "bash\n", "/usr/bin/bash");
+        proc("self", "dpkg\n", DPKG_EXE);
         assert!(!p.dpkg_running(), "only numeric pid dirs count");
-        std::fs::create_dir_all(p.proc_dir.join("456")).unwrap();
-        std::fs::write(p.proc_dir.join("456/comm"), "dpkg\n").unwrap();
-        assert!(p.dpkg_running());
+        // A user's own program named dpkg (comm spoofed) must not pause scans.
+        proc("456", "dpkg\n", "/home/u/dpkg");
+        proc("457", "dpkg\n", "/usr/bin/dpkg-fake");
+        assert!(!p.dpkg_running());
+        proc("789", "dpkg\n", "/usr/bin/dpkg (deleted)");
+        assert!(p.dpkg_running(), "dpkg mid self-upgrade still counts");
+        // Same binary, wrong owner (a user running /usr/bin/dpkg themselves).
+        p.proc_owner = p.proc_owner.wrapping_add(1);
+        assert!(!p.dpkg_running());
     }
 }
