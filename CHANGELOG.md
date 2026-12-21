@@ -1,5 +1,15 @@
 # Changelog
 
+## [4.3.2] - 2026-12-21
+
+### Security
+- File integrity, snapd unit recognition is tightened further:
+  - `Exec*` lines must be exactly `/usr/bin/snap run [--timer=...|--command=stop|reload|post-stop]
+    <snap>.<app>`, for the unit's own app, with no systemd `-@+!:` prefixes;
+  - mount options must come from snapd's read-only set (no `rw`, `dev`, `suid`, `exec`);
+  - a key that systemd would let a later line override (`Options`, `What`, `Type`, ...) may appear only
+    once.
+
 ## [4.3.1] - 2026-12-21
 
 ### Security

@@ -11,7 +11,7 @@
 <h3 align="center">Linux host intrusion detection and automated response</h3>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-4.3.1-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-4.3.2-blue">
   <img alt="Language" src="https://img.shields.io/badge/language-Rust-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux-green">
