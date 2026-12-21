@@ -275,7 +275,14 @@ pub struct SmartScanner {
     excludes: Vec<PathBuf>,
     baseline_path: PathBuf,
     state: Mutex<ScanState>,
+    /// Source of installed snap revisions (`snap list --all`; tests inject).
+    snap_list: SnapList,
+    snap_cache: Mutex<Option<(std::time::Instant, Option<SnapRevisions>)>>,
 }
+
+/// Installed snaps as (name, revision).
+pub type SnapRevisions = HashSet<(String, String)>;
+pub type SnapList = Box<dyn Fn() -> Option<SnapRevisions> + Send + Sync>;
 
 impl SmartScanner {
     pub fn new(
@@ -298,6 +305,37 @@ impl SmartScanner {
                 loaded: false,
                 last_scan: None,
             }),
+            snap_list: Box::new(installed_snaps),
+            snap_cache: Mutex::new(None),
+        }
+    }
+
+    /// Replace the `snap list` source (tests).
+    pub fn with_snap_list(mut self, f: SnapList) -> Self {
+        self.snap_list = f;
+        self
+    }
+
+    /// Does snapd know this snap revision? Asked at most once a minute.
+    fn snap_known(&self, name: &str, rev: &str) -> bool {
+        let mut c = self.snap_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = c
+            .as_ref()
+            .is_some_and(|(t, _)| t.elapsed() < std::time::Duration::from_secs(60));
+        if !fresh {
+            *c = Some((std::time::Instant::now(), (self.snap_list)()));
+        }
+        c.as_ref()
+            .and_then(|(_, set)| set.as_ref())
+            .is_some_and(|s| s.contains(&(name.to_string(), rev.to_string())))
+    }
+
+    /// A unit snapd provably generated: silent.
+    fn snapd_trusted(&self, unit: &SnapUnit) -> bool {
+        match unit {
+            SnapUnit::Service => true,
+            SnapUnit::Image(name, rev) => self.snap_known(name, rev),
+            _ => false,
         }
     }
 
@@ -851,11 +889,29 @@ impl SmartScanner {
                 package: Some(pkg),
             }),
             Verdict::EditedConffile(_) | Verdict::Unowned => {
-                if cur.cat == Category::Services && is_snapd_unit(p) {
+                let snap = if cur.cat == Category::Services {
+                    snapd_unit(p)
+                } else {
+                    SnapUnit::No
+                };
+                if self.snapd_trusted(&snap) {
                     return None;
                 }
-                let (mut sev, detail) = match cur.cat {
-                    Category::AuthorizedKeys => {
+                let (mut sev, detail) = match (&snap, cur.cat) {
+                    (SnapUnit::MountControl, _) => (
+                        ThreatSeverity::Low,
+                        "a snapd mount-control bind into /var/snap (fine if a snap you \
+                         installed asked for it)"
+                            .to_string(),
+                    ),
+                    (SnapUnit::Image(name, rev), _) => (
+                        ThreatSeverity::Low,
+                        format!(
+                            "a snap image mount for {name} revision {rev}, but `snap list --all` \
+                             does not show that revision"
+                        ),
+                    ),
+                    (_, Category::AuthorizedKeys) => {
                         let before: BTreeSet<&String> = old
                             .and_then(|o| o.keys.as_ref())
                             .map(|k| k.iter().collect())
@@ -878,15 +934,15 @@ impl SmartScanner {
                             )
                         }
                     }
-                    Category::LocalBinaries => {
+                    (_, Category::LocalBinaries) => {
                         let (sev, detail, _) = self.local_binary(p);
                         (sev, detail)
                     }
-                    Category::Binaries | Category::PamModules => (
+                    (_, Category::Binaries | Category::PamModules) => (
                         cur.cat.severity(),
                         "not installed by any package".to_string(),
                     ),
-                    c => (c.severity(), c.label().to_string()),
+                    (_, c) => (c.severity(), c.label().to_string()),
                 };
                 let note = soften(&mut sev, cur.cat, ctx);
                 Some(Finding {
@@ -992,7 +1048,7 @@ impl SmartScanner {
             if current.contains_key(&t) || idx.owner(&t).is_some() {
                 return None;
             }
-            if cur.cat == Category::Services && is_snapd_unit(&t) {
+            if cur.cat == Category::Services && self.snapd_trusted(&snapd_unit(&t)) {
                 return None;
             }
         }
@@ -1117,8 +1173,15 @@ fn judge_gone(p: &Path, old: &Entry, idx: &PackageIndex) -> Option<Finding> {
             ),
             // Removed by apt (no package lists it any more) or by the user.
             Category::Binaries | Category::LocalBinaries => return None,
-            // snapd removes the old revision's units on every refresh.
-            Category::Services if snap_unit_name(p) => return None,
+            // snapd removes the old revision's mounts (and their .wants
+            // links) on every refresh. Removing a mount adds no access;
+            // other snap-named units still report.
+            Category::Services
+                if snap_unit_name(p)
+                    && (old.link || p.extension().is_some_and(|e| e == "mount")) =>
+            {
+                return None
+            }
             Category::Extra => (
                 ThreatType::FileDeleted,
                 ThreatSeverity::Medium,
@@ -1195,63 +1258,258 @@ fn snap_unit_name(p: &Path) -> bool {
     name.starts_with("snap-") || name.starts_with("snap.") || name.starts_with("var-snap-")
 }
 
+/// What a unit named like snapd's really is, judged by its content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SnapUnit {
+    /// Not snapd's (or not provably): judged like any other unit.
+    No,
+    /// Read-only mount of /var/lib/snapd/snaps/<name>_<rev>.snap at
+    /// /snap/<name>/<rev>. Trusted only if `snap list --all` knows the
+    /// revision; otherwise reported at Low.
+    Image(String, String),
+    /// A service/timer/socket that only runs `/usr/bin/snap run ...`
+    /// (which can only start an installed snap).
+    Service,
+    /// A mount-control bind into /var/snap: reported at Low, since the
+    /// unit's own claim to come from snapd cannot be verified.
+    MountControl,
+}
+
+/// Real snapd units are a few hundred bytes. A bigger file could hide
+/// lines past what we read, so it never counts as snapd's.
+const MAX_SNAP_UNIT_BYTES: u64 = 64 * 1024;
+
+/// The keys snapd writes into service, timer and socket units. Any other
+/// key (RootDirectory, BindPaths, Environment, ExecStartPre, ...) means
+/// the unit is not provably snapd's.
+const SNAP_SERVICE_KEYS: &[&str] = &[
+    "Description",
+    "Requires",
+    "Wants",
+    "After",
+    "Before",
+    "PartOf",
+    "Conflicts",
+    "X-Snappy",
+    "Type",
+    "ExecStart",
+    "ExecStop",
+    "ExecStopPost",
+    "ExecReload",
+    "SyslogIdentifier",
+    "Restart",
+    "RestartSec",
+    "WorkingDirectory",
+    "TimeoutStopSec",
+    "TimeoutStartSec",
+    "KillMode",
+    "KillSignal",
+    "Slice",
+    "Delegate",
+    "OOMScoreAdjust",
+    "EnvironmentFile",
+    "RemainAfterExit",
+    "WantedBy",
+    "Sockets",
+    "NotifyAccess",
+    "BusName",
+    "StartLimitInterval",
+    "StartLimitIntervalSec",
+    "StartLimitBurst",
+    "SuccessExitStatus",
+    "Unit",
+    "OnCalendar",
+    "Persistent",
+    "RandomizedDelaySec",
+    "OnActiveSec",
+    "OnBootSec",
+    "OnUnitActiveSec",
+    "OnUnitInactiveSec",
+    "ListenStream",
+    "ListenDatagram",
+    "ListenSequentialPacket",
+    "SocketMode",
+    "SocketUser",
+    "SocketGroup",
+    "Service",
+    "FileDescriptorName",
+];
+
+/// The keys snapd writes into mount units.
+const SNAP_MOUNT_KEYS: &[&str] = &[
+    "Description",
+    "After",
+    "Before",
+    "Requires",
+    "Wants",
+    "Conflicts",
+    "DefaultDependencies",
+    "What",
+    "Where",
+    "Type",
+    "Options",
+    "LazyUnmount",
+    "WantedBy",
+    "X-SnapdOrigin",
+];
+
 /// snapd writes its own units into /etc/systemd/system on every snap
 /// refresh. A marker in the file proves nothing (anyone can write
-/// `X-Snappy=yes`), so the content must be what snapd generates: mounts of
-/// /var/lib/snapd/snaps images under /snap, or services that only run
-/// `/usr/bin/snap run ...`, with no environment of their own.
-fn is_snapd_unit(p: &Path) -> bool {
+/// `X-Snappy=yes`), so the content must be exactly what snapd generates:
+/// only snapd's keys, no line continuations, no `..`, Exec lines of the
+/// form `/usr/bin/snap run ...`, and mounts that are read-only images
+/// whose What and Where agree.
+fn snapd_unit(p: &Path) -> SnapUnit {
     if !snap_unit_name(p) {
-        return false;
+        return SnapUnit::No;
+    }
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_file() && m.len() <= MAX_SNAP_UNIT_BYTES => {}
+        _ => return SnapUnit::No,
     }
     let Some(text) = read_text(p) else {
-        return false;
+        return SnapUnit::No;
     };
     let mount = p.extension().is_some_and(|e| e == "mount");
-    // Mounts run no code; what matters is that they only mount inside
-    // snap's own trees: a snap image, or a host directory bound in by
-    // snapd's mount-control interface.
-    let (mut marker, mut what, mut target, mut mount_control) = (false, false, false, false);
-    for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+    let allowed = if mount {
+        SNAP_MOUNT_KEYS
+    } else {
+        SNAP_SERVICE_KEYS
+    };
+    let (mut marker, mut mount_control) = (false, false);
+    let (mut what, mut where_, mut fs_type, mut options) = (None, None, None, None);
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        // systemd joins a line ending in a backslash with the next one:
+        // a payload could hide on a line that has no key of its own.
+        if line.ends_with('\\') {
+            return SnapUnit::No;
+        }
+        if line.starts_with('[') {
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
-            continue;
+            return SnapUnit::No;
         };
         let (k, v) = (k.trim(), v.trim());
-        if k.starts_with("Exec") {
-            let cmd = v.trim_start_matches(['-', '@', '+', '!', ':']);
-            let snapd = cmd == "/usr/bin/snap"
-                || cmd.starts_with("/usr/bin/snap ")
-                || cmd.starts_with("/usr/lib/snapd/");
-            if mount || !snapd {
-                return false;
+        if !allowed.contains(&k) || v.contains("..") {
+            return SnapUnit::No;
+        }
+        match k {
+            _ if k.starts_with("Exec") => {
+                let cmd = v.trim_start_matches(['-', '@', '+', '!', ':']);
+                let toks: Vec<&str> = cmd.split_whitespace().collect();
+                if toks.len() < 3
+                    || toks[0] != "/usr/bin/snap"
+                    || toks[1] != "run"
+                    || toks.iter().any(|t| t.contains(';'))
+                {
+                    return SnapUnit::No;
+                }
             }
-        } else if k == "What" {
-            what = v.starts_with("/var/lib/snapd/");
-        } else if k == "Where" {
-            if !(v.starts_with("/snap/") || v.starts_with("/var/snap/")) || v.contains("..") {
-                return false;
+            "WorkingDirectory" if !(v.starts_with("/var/snap/") || v.starts_with("/snap/")) => {
+                return SnapUnit::No;
             }
-            target = true;
-        } else if k == "X-SnapdOrigin" {
-            mount_control = v == "mount-control";
-        } else if k == "EnvironmentFile" {
-            if v.trim_start_matches('-') != "/etc/environment" {
-                return false;
+            "Unit" | "Service" if !v.starts_with("snap.") => return SnapUnit::No,
+            "EnvironmentFile" if v.trim_start_matches('-') != "/etc/environment" => {
+                return SnapUnit::No;
             }
-        } else if k.starts_with("Environment") || k.contains("LD_") || k == "BindPaths" {
-            return false;
-        } else if k == "X-Snappy" {
-            marker = v == "yes";
+            "What" => what = Some(v),
+            "Where" => where_ = Some(v),
+            "Type" if mount => fs_type = Some(v),
+            "Options" => options = Some(v),
+            "X-SnapdOrigin" => mount_control = v == "mount-control",
+            "X-Snappy" => marker = v == "yes",
+            _ => {}
         }
     }
-    if mount {
-        target && (what || mount_control)
-    } else {
-        marker
+    if !mount {
+        return if marker {
+            SnapUnit::Service
+        } else {
+            SnapUnit::No
+        };
     }
+    let (Some(what), Some(where_)) = (what, where_) else {
+        return SnapUnit::No;
+    };
+    let opts: Vec<&str> = options.unwrap_or("").split(',').map(str::trim).collect();
+    if !opts.contains(&"ro") {
+        return SnapUnit::No;
+    }
+    if mount_control {
+        return if where_.starts_with("/var/snap/") {
+            SnapUnit::MountControl
+        } else {
+            SnapUnit::No
+        };
+    }
+    if !opts.contains(&"nodev") || !matches!(fs_type, Some("squashfs" | "fuse.squashfuse")) {
+        return SnapUnit::No;
+    }
+    // /var/lib/snapd/snaps/<name>_<rev>.snap -> /snap/<name>/<rev>
+    let image = what
+        .strip_prefix("/var/lib/snapd/snaps/")
+        .and_then(|f| f.strip_suffix(".snap"))
+        .filter(|stem| !stem.contains('/'))
+        .and_then(|stem| stem.rsplit_once('_'));
+    match image {
+        Some((name, rev)) if where_ == format!("/snap/{name}/{rev}") => {
+            SnapUnit::Image(name.to_string(), rev.to_string())
+        }
+        _ => SnapUnit::No,
+    }
+}
+
+/// Installed snap revisions, from `snap list --all` (name, revision).
+/// None when snap is missing or does not answer within 5 s.
+pub fn installed_snaps() -> Option<HashSet<(String, String)>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/usr/bin/snap")
+        .args(["list", "--all", "--color=never", "--unicode=never"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut out = String::new();
+    let mut stdout = child.stdout.take()?;
+    // The output is a few KiB: read it, then reap with a deadline.
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout.read_to_string(&mut s);
+        s
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+        }
+    }
+    out.push_str(&reader.join().ok()?);
+    Some(parse_snap_list(&out))
+}
+
+fn parse_snap_list(out: &str) -> HashSet<(String, String)> {
+    out.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let c: Vec<&str> = l.split_whitespace().collect();
+            (c.len() >= 3).then(|| (c[0].to_string(), c[2].to_string()))
+        })
+        .collect()
 }
 
 /// authorized_keys lines reduced to "type comment [fingerprint]".

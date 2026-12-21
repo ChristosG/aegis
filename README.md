@@ -11,7 +11,7 @@
 <h3 align="center">Linux host intrusion detection and automated response</h3>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-4.3.0-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-4.3.1-blue">
   <img alt="Language" src="https://img.shields.io/badge/language-Rust-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux-green">
@@ -690,8 +690,12 @@ turn it off. Smart mode watches less, and asks the package manager before raisin
 unowned files in `/usr/bin`/`/usr/sbin`/PAM directories, an `ld.so.preload`, extra uid-0 accounts.
 `sudo aegis integrity` runs the same check at any time and changes nothing.
 
-High and Critical findings also pop up on the desktop. snapd's own units (`X-Snappy=yes`), masked units
-(`-> /dev/null`) and links to package units are ignored. Without dpkg (non-Debian systems), binaries are
+High and Critical findings also pop up on the desktop. Masked units (`-> /dev/null`), links to package
+units and snapd's own units are ignored. A unit counts as snapd's only by its content, never by a marker
+in it. It may use only the keys snapd writes, and every command must be `/usr/bin/snap run ...`.
+An image mount must be a read-only `/var/lib/snapd/snaps/<name>_<rev>.snap` at `/snap/<name>/<rev>`,
+for a revision that `snap list --all` shows. Anything else is judged like any other unit. A snapd
+mount-control bind into `/var/snap`, or a revision snapd does not list, is reported at Low. Without dpkg (non-Debian systems), binaries are
 not watched; the persistence files still are. `mode = "classic"` restores the old behaviour.
 
 **Limits:** a root attacker who rewrites a file *and* its md5sums *and* touches dpkg.log during a package

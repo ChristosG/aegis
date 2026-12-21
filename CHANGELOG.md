@@ -1,5 +1,22 @@
 # Changelog
 
+## [4.3.1] - 2026-12-21
+
+### Security
+- File integrity: snapd units are recognised by strict content only:
+  - only the keys snapd writes (anything like `RootDirectory`, `Bind*`, `Environment`, `ExecStartPre` is
+    rejected);
+  - no line continuations and no `..`;
+  - every `Exec*` line must be exactly `/usr/bin/snap run ...`, with no `;`;
+  - an image mount must be read-only and `nodev` squashfs, with `What`/`Where` that agree
+    (`/var/lib/snapd/snaps/<name>_<rev>.snap` at `/snap/<name>/<rev>`);
+  - the revision must also appear in `snap list --all`. An unknown revision is reported at Low;
+  - files over 64 KiB are not snapd's.
+
+  A self-declared mount-control bind is reported at Low. Deletions are silenced only for snap-named mounts
+  and links. 4.3.0 accepted `/usr/lib/snapd/../` paths, trusted `X-SnapdOrigin`, and checked lines one at
+  a time.
+
 ## [4.3.0] - 2026-12-21
 
 ### Added
