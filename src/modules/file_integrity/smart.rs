@@ -1378,6 +1378,13 @@ fn snapd_unit(p: &Path) -> SnapUnit {
     };
     let (mut marker, mut mount_control) = (false, false);
     let (mut what, mut where_, mut fs_type, mut options) = (None, None, None, None);
+    // The app a service unit must run: snap.<snap>.<app>.service -> <snap>.<app>.
+    let unit_app = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("snap."))
+        .map(str::to_string);
+    let mut seen: HashSet<&str> = HashSet::new();
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -1398,14 +1405,55 @@ fn snapd_unit(p: &Path) -> SnapUnit {
         if !allowed.contains(&k) || v.contains("..") {
             return SnapUnit::No;
         }
+        // systemd lets a later line override an earlier one: a second
+        // Options= or What= must not slip past the first one we checked.
+        // List-valued keys add up instead (a timer has one OnCalendar per run).
+        let list = matches!(
+            k,
+            "WantedBy"
+                | "After"
+                | "Before"
+                | "Requires"
+                | "Wants"
+                | "Conflicts"
+                | "PartOf"
+                | "OnCalendar"
+                | "OnActiveSec"
+                | "OnBootSec"
+                | "OnUnitActiveSec"
+                | "OnUnitInactiveSec"
+                | "ListenStream"
+                | "ListenDatagram"
+                | "ListenSequentialPacket"
+        );
+        if !list && !seen.insert(k) {
+            return SnapUnit::No;
+        }
         match k {
             _ if k.starts_with("Exec") => {
-                let cmd = v.trim_start_matches(['-', '@', '+', '!', ':']);
-                let toks: Vec<&str> = cmd.split_whitespace().collect();
-                if toks.len() < 3
-                    || toks[0] != "/usr/bin/snap"
-                    || toks[1] != "run"
-                    || toks.iter().any(|t| t.contains(';'))
+                // Exactly what snapd writes: no `-@+!:` prefixes, and
+                // `/usr/bin/snap run [--timer=..|--command=stop|reload|post-stop] <snap>.<app>`
+                // for this unit's own app.
+                let toks: Vec<&str> = v.split_whitespace().collect();
+                let [exe, run, rest @ ..] = toks.as_slice() else {
+                    return SnapUnit::No;
+                };
+                let Some((app, opts)) = rest.split_last() else {
+                    return SnapUnit::No;
+                };
+                let opts_ok = opts.iter().all(|o| {
+                    o.starts_with("--timer=")
+                        || matches!(
+                            *o,
+                            "--command=stop" | "--command=reload" | "--command=post-stop"
+                        )
+                });
+                let app_ok = !mount && unit_app.as_deref() == Some(*app);
+                if *exe != "/usr/bin/snap"
+                    || *run != "run"
+                    || !opts_ok
+                    || !app_ok
+                    || v.contains(';')
                 {
                     return SnapUnit::No;
                 }
@@ -1437,7 +1485,18 @@ fn snapd_unit(p: &Path) -> SnapUnit {
         return SnapUnit::No;
     };
     let opts: Vec<&str> = options.unwrap_or("").split(',').map(str::trim).collect();
-    if !opts.contains(&"ro") {
+    // Only read-only, no-device options snapd uses; never rw/dev/suid/exec.
+    const MOUNT_OPTS: [&str; 8] = [
+        "ro",
+        "nodev",
+        "nosuid",
+        "noexec",
+        "bind",
+        "noatime",
+        "x-gdu.hide",
+        "x-gvfs-hide",
+    ];
+    if !opts.contains(&"ro") || opts.iter().any(|o| !MOUNT_OPTS.contains(o)) {
         return SnapUnit::No;
     }
     if mount_control {

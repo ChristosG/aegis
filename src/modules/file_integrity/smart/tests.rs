@@ -490,8 +490,59 @@ fn snap_unit_lookalikes_are_judged_like_any_unit() {
         w("snap-c-3.mount", &format!("{img}ExecMount=/tmp/x\n")),
         SnapUnit::No
     );
-    let svc = "[Unit]\nX-Snappy=yes\n[Service]\nExecStart=/usr/bin/snap run a.b\n";
+    let svc = "[Unit]\nX-Snappy=yes\n[Service]\nExecStart=/usr/bin/snap run a.b\n\
+               ExecStop=/usr/bin/snap run --command=stop a.b\n";
     assert_eq!(w("snap.a.b.service", svc), SnapUnit::Service);
+    // Prefixes, other snap run options, another app, duplicate keys.
+    for (name, body) in [
+        (
+            "snap.a.b.service",
+            svc.replace("ExecStart=/usr/bin", "ExecStart=@/usr/bin"),
+        ),
+        (
+            "snap.a.b.service",
+            svc.replace("ExecStart=/usr/bin", "ExecStart=+/usr/bin"),
+        ),
+        (
+            "snap.a.b.service",
+            svc.replace("snap run a.b\n", "snap run --shell a.b\n"),
+        ),
+        (
+            "snap.a.b.service",
+            svc.replace("snap run a.b\n", "snap run --strace=-o a.b\n"),
+        ),
+        (
+            "snap.a.b.service",
+            svc.replace("snap run a.b\n", "snap run other.app\n"),
+        ),
+        ("snap.x.y.service", svc.to_string()),
+        (
+            "snap.a.b.service",
+            svc.replace("[Service]\n", "[Service]\nType=simple\nType=forking\n"),
+        ),
+    ] {
+        assert_eq!(w(name, &body), SnapUnit::No, "{body}");
+    }
+    // A real snapd timer: two OnCalendar lines are fine.
+    assert_eq!(
+        w(
+            "snap.certbot.renew.timer",
+            "[Unit]\n# Auto-generated, DO NOT EDIT\nDescription=Timer renew for snap application certbot.renew\n\
+             Requires=snap-certbot-6014.mount\nAfter=snap-certbot-6014.mount\nX-Snappy=yes\n\n\
+             [Timer]\nUnit=snap.certbot.renew.service\nOnCalendar=*-*-* 09:48\nOnCalendar=*-*-* 18:34\n\n\
+             [Install]\nWantedBy=timers.target\n"
+        ),
+        SnapUnit::Service
+    );
+    // Options: snapd's set only, and no second Options line.
+    assert_eq!(
+        w("snap-c-4.mount", &img.replace("nodev,ro", "nodev,ro,suid")),
+        SnapUnit::No
+    );
+    assert_eq!(
+        w("snap-c-5.mount", &format!("{img}Options=rw\n")),
+        SnapUnit::No
+    );
     for extra in [
         "ExecStartPre=/usr/bin/snap run a.b\n",
         "RootDirectory=/tmp/root\n",
