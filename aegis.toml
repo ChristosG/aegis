@@ -12,7 +12,7 @@ data_dir = "~/.aegis"
 dedup_ttl = "1h"
 # Config schema version, maintained by `aegis config-upgrade` (run by the .deb
 # on upgrade). Do not edit: a missing key marks a pre-v4 config.
-config_version = 4
+config_version = 5
 
 # Daemon scan interval in seconds for modules without a native watch mode
 # (minimum 1). auth and web only read log bytes appended since the previous

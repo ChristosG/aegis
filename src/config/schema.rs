@@ -77,7 +77,7 @@ pub struct GeneralConfig {
 }
 
 /// Config schema version written by this release's `config-upgrade`.
-pub const CURRENT_CONFIG_VERSION: u32 = 4;
+pub const CURRENT_CONFIG_VERSION: u32 = 5;
 
 fn legacy_config_version() -> u32 {
     0
