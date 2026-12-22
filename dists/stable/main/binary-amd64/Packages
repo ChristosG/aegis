@@ -1,8 +1,8 @@
 Package: aegis
-Version: 4.3.3-1
+Version: 4.3.4-1
 Architecture: amd64
 Maintainer: ChristosG
-Installed-Size: 14882
+Installed-Size: 14807
 Depends: iptables | nftables, systemd
 Recommends: fail2ban
 Conflicts: aegis-full
@@ -10,21 +10,21 @@ Replaces: aegis-full
 Provides: aegis
 Priority: optional
 Section: admin
-Filename: pool/main/a/aegis/aegis_4.3.3-1_amd64.deb
-Size: 4736664
-SHA256: b4464e60ed10251331b94368f29e7e743863e7a8c8673433466686332022579c
-SHA1: 3f06fbe10adf277b35543ebd1e01ca06afe4d234
-MD5sum: 2b338a7bf98500700c87b4b343c8059e
+Filename: pool/main/a/aegis/aegis_4.3.4-1_amd64.deb
+Size: 4729072
+SHA256: b3783f4a19c51a477456bc57a557c96ffa3d79f884d8260040410eb5b542b127
+SHA1: d947397a95d883817131357a4a6d9588706b756d
+MD5sum: e8caf5becc677c279f2478b8d6b5d950
 Description: Linux Security Monitoring & Response Tool
  Aegis monitors your Linux server for network attacks, malware, brute-force
  attempts, file tampering, web exploits, and known-malicious IPs, then
  automatically blocks them. Single static binary.
 
 Package: aegis-full
-Version: 4.3.3-1
+Version: 4.3.4-1
 Architecture: amd64
 Maintainer: ChristosG
-Installed-Size: 17334
+Installed-Size: 17262
 Depends: iptables | nftables, systemd
 Recommends: fail2ban
 Conflicts: aegis
@@ -32,11 +32,11 @@ Replaces: aegis
 Provides: aegis
 Priority: optional
 Section: admin
-Filename: pool/main/a/aegis-full/aegis-full_4.3.3-1_amd64.deb
-Size: 5335224
-SHA256: de1a27081921a899cd54a333348bb5502f5766471ee33a1f991868bfe753e986
-SHA1: 33a1ae2127c0cbffb3f72e1cc807aadb521d0946
-MD5sum: f7acf78a540c0d593e2542ebf32f77a7
+Filename: pool/main/a/aegis-full/aegis-full_4.3.4-1_amd64.deb
+Size: 5331388
+SHA256: 8b689c954393ab5a815f3f40a7d95cdbc56265d0c62541de176c2294aaca145a
+SHA1: cf45167a41a78f38df2e9abc54f861faa75617e5
+MD5sum: 54f7a65a6a557094d7e53c9538d99957
 Description: Linux Security Monitoring & Response Tool
  Aegis with web dashboard. Monitors your Linux server for network attacks,
  malware, brute-force attempts, file tampering, web exploits, and
