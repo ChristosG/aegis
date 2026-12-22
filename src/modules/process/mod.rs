@@ -652,9 +652,14 @@ fn is_verified_build_tool(node: &ProcNode, uid: u32, home: Option<&str>) -> bool
     exe.owner_uid == uid
         && !exe.path.ends_with(" (deleted)")
         && !exe.path.split('/').any(|c| c == "..")
-        && HOME_TOOLCHAIN_DIRS
+        && (HOME_TOOLCHAIN_DIRS
             .iter()
             .any(|d| exe.path.starts_with(&format!("{}/{}", home, d)))
+            // The official Go tarball unpacked anywhere in the home dir
+            // (~/.local/go-install/go, ~/opt/go, ...): GOROOT/bin/go.
+            || (node.comm == "go"
+                && exe.path.starts_with(&format!("{home}/"))
+                && exe.path.ends_with("/go/bin/go")))
 }
 
 /// Walk the ancestor chain of `pid` (excluding `pid`), calling `visit` on
@@ -777,7 +782,10 @@ fn read_exe_info(pid: u32) -> Option<ExeInfo> {
 /// `/proc/<pid>/stat` (ppid, comm) and, for session and build-tool
 /// candidates only, `/proc/<pid>/exe`.
 fn read_proc_node(pid: u32) -> Option<ProcNode> {
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    // comm is raw bytes chosen by the process; a lossy copy only ever
+    // matches a trusted name if the exe check below backs it up.
+    let stat =
+        String::from_utf8_lossy(&std::fs::read(format!("/proc/{}/stat", pid)).ok()?).into_owned();
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
     let comm = stat.get(open + 1..close)?.to_string();
@@ -793,6 +801,33 @@ fn read_proc_node(pid: u32) -> Option<ProcNode> {
         None
     };
     Some(ProcNode { ppid, comm, exe })
+}
+
+/// The ancestry node of a process as the scan's process list saw it. The
+/// node of the flagged process itself only needs its parent: the walk never
+/// judges the starting process.
+fn snapshot_node(p: &ProcInfo) -> ProcNode {
+    ProcNode {
+        ppid: p.ppid,
+        comm: p.name.clone(),
+        exe: None,
+    }
+}
+
+/// The interactive session `p` descends from. Its parent comes from the
+/// process list, so the answer holds even if `p` exited in the meantime;
+/// the ancestors (long-lived: shells, terminals) are read live.
+fn session_ancestor_of<F>(p: &ProcInfo, live: F) -> Option<String>
+where
+    F: Fn(u32) -> Option<ProcNode>,
+{
+    find_session_ancestor(p.pid, |q| {
+        if q == p.pid {
+            Some(snapshot_node(p))
+        } else {
+            live(q)
+        }
+    })
 }
 
 /// Process-table access used by the suspicious-binary detector, injectable
@@ -816,8 +851,11 @@ impl ProcView for LiveProc {
 
     fn exe_owners(&self, pid: u32, exe_path: &str) -> Option<(u32, u32)> {
         use std::os::unix::fs::MetadataExt;
-        let file = std::fs::metadata(format!("/proc/{}/exe", pid)).ok()?;
         let clean = exe_path.strip_suffix(" (deleted)").unwrap_or(exe_path);
+        // The running image; once the process has exited, the file itself.
+        let file = std::fs::metadata(format!("/proc/{}/exe", pid))
+            .or_else(|_| std::fs::symlink_metadata(clean))
+            .ok()?;
         let dir = std::fs::metadata(std::path::Path::new(clean).parent()?).ok()?;
         Some((file.uid(), dir.uid()))
     }
@@ -1029,7 +1067,15 @@ impl ProcessModule {
             return None;
         }
         let home = view.home_dir(proc.uid);
-        find_build_tool_ancestor(proc.pid, proc.uid, home.as_deref(), |p| view.node(p))
+        // The artefact itself may have exited already (test binaries are
+        // short-lived): its parent comes from the process list.
+        find_build_tool_ancestor(proc.pid, proc.uid, home.as_deref(), |p| {
+            if p == proc.pid {
+                Some(snapshot_node(proc))
+            } else {
+                view.node(p)
+            }
+        })
     }
 
     /// v4 WP-D: demote a kill-bound event when its process belongs to a
@@ -1717,35 +1763,60 @@ impl ScanModule for ProcessModule {
         threats.extend(self.detect_suspicious_binaries(&processes));
 
         // v4 WP-D: never kill a login user's interactive-session work.
+        // The process list as read at the start of this scan. A flagged
+        // process may exit before it is judged (a `go test` binary lives for
+        // milliseconds): its own entries in /proc are gone by then, so its
+        // parent and start time come from here.
+        let snapshot: std::collections::HashMap<u32, &ProcInfo> =
+            processes.iter().map(|p| (p.pid, p)).collect();
+
         if self.config.protect_user_sessions {
-            let uids: std::collections::HashMap<u32, u32> =
-                processes.iter().map(|p| (p.pid, p.uid)).collect();
             threats = threats
                 .into_iter()
                 .map(|t| {
                     let pid = t.details.get("pid").and_then(|p| p.parse::<u32>().ok());
-                    match pid.and_then(|pid| uids.get(&pid).map(|uid| (pid, *uid))) {
-                        Some((pid, uid))
+                    match pid.and_then(|pid| snapshot.get(&pid).copied()) {
+                        Some(p)
                             if is_session_protectable(&t)
                                 && t.severity > ThreatSeverity::Medium
-                                && self.is_login_uid(uid) =>
+                                && self.is_login_uid(p.uid) =>
                         {
                             // A process whose audit session (inherited,
                             // unforgeable by non-root) belongs to a REMOTE
                             // logind session never gets session protection,
                             // even if it was daemonized out of its sshd chain
                             // (e.g. `tmux` started over SSH and detached).
-                            let session = if pid_in_remote_logind_session(pid) {
+                            // The parent shares it: it still answers when the
+                            // process itself has already exited.
+                            let remote = pid_in_remote_logind_session(p.pid)
+                                || pid_in_remote_logind_session(p.ppid);
+                            let session = if remote {
                                 None
                             } else {
-                                find_session_ancestor(pid, read_proc_node)
+                                session_ancestor_of(p, read_proc_node)
                             };
-                            self.maybe_protect_user_session(t, uid, session)
+                            self.maybe_protect_user_session(t, p.uid, session)
                         }
                         _ => t,
                     }
                 })
                 .collect();
+        }
+
+        // Pin each event to the exact process it names, so a kill can never
+        // land on an unrelated process that was given the same pid later.
+        for threat in &mut threats {
+            let pid = threat
+                .details
+                .get("pid")
+                .and_then(|p| p.parse::<u32>().ok());
+            if let Some(p) = pid.and_then(|pid| snapshot.get(&pid)) {
+                if p.start_time != 0 {
+                    threat
+                        .details
+                        .insert("start_time".to_string(), p.start_time.to_string());
+                }
+            }
         }
 
         // Enrich threats with container info if applicable
@@ -2046,6 +2117,8 @@ mod tests {
                 "pooling",
             ]),
             uid: 1000,
+            ppid: 0,
+            start_time: 0,
         };
         let renamed = ProcInfo {
             pid: u32::MAX - 2,
@@ -2053,6 +2126,8 @@ mod tests {
             exe: Some("/dev/shm/kworkerd".into()),
             cmdline: argv(&["/dev/shm/kworkerd", "-o", "stratum+tcp://203.0.113.50:3333"]),
             uid: 33,
+            ppid: 0,
+            start_time: 0,
         };
         let threats = module.detect_crypto_miners(&[vllm, renamed]);
         assert_eq!(threats.len(), 1);
@@ -2090,6 +2165,79 @@ mod tests {
     fn fake_table(entries: Vec<(u32, ProcNode)>) -> impl Fn(u32) -> Option<ProcNode> {
         let map: std::collections::HashMap<u32, ProcNode> = entries.into_iter().collect();
         move |pid| map.get(&pid).cloned()
+    }
+
+    #[test]
+    fn session_found_for_a_process_that_already_exited() {
+        // gnome-terminal-(2000) -> bash(2001) -> claude(2002) -> backend.test
+        // (2003), which exited before it was judged: no /proc entry left.
+        let live = fake_table(vec![
+            (1, pn(0, "systemd", None)),
+            (
+                2000,
+                pn(
+                    1,
+                    "gnome-terminal-",
+                    sys_exe("/usr/libexec/gnome-terminal-server"),
+                ),
+            ),
+            (2001, pn(2000, "bash", None)),
+            (2002, pn(2001, "claude", None)),
+        ]);
+        let gone = ProcInfo {
+            pid: 2003,
+            name: "backend.test".into(),
+            exe: Some("/tmp/go-build1/b141/backend.test".into()),
+            cmdline: vec![],
+            uid: 1000,
+            ppid: 2002,
+            start_time: 99,
+        };
+        assert_eq!(find_session_ancestor(2003, &live), None, "live view alone");
+        assert_eq!(
+            session_ancestor_of(&gone, &live).as_deref(),
+            Some("gnome-terminal-")
+        );
+        // An exited process under sshd still gets no protection.
+        let ssh = fake_table(vec![
+            (1, pn(0, "systemd", None)),
+            (500, pn(1, "sshd", sys_exe("/usr/sbin/sshd"))),
+            (2000, pn(500, "bash", None)),
+        ]);
+        let gone_ssh = ProcInfo { ppid: 2000, ..gone };
+        assert_eq!(session_ancestor_of(&gone_ssh, &ssh), None);
+    }
+
+    #[test]
+    fn go_from_an_unpacked_tarball_in_home_is_a_build_tool() {
+        let home = Some("/home/chris");
+        let go = |path: &str, uid| pn(1, "go", user_exe(path, uid));
+        assert!(is_verified_build_tool(
+            &go("/home/chris/.local/go-install/go/bin/go", 1000),
+            1000,
+            home
+        ));
+        // Another user's binary, a renamed file, or outside home: no.
+        assert!(!is_verified_build_tool(
+            &go("/home/chris/.local/go-install/go/bin/go", 1001),
+            1000,
+            home
+        ));
+        assert!(!is_verified_build_tool(
+            &go("/home/chris/Downloads/go/bin/gogo", 1000),
+            1000,
+            home
+        ));
+        assert!(!is_verified_build_tool(
+            &go("/tmp/x/go/bin/go", 1000),
+            1000,
+            home
+        ));
+        assert!(!is_verified_build_tool(
+            &go("/home/chris/a/../go/bin/go", 1000),
+            1000,
+            home
+        ));
     }
 
     #[test]
@@ -2392,6 +2540,8 @@ mod tests {
             exe: Some(exe.to_string()),
             cmdline: vec![exe.to_string()],
             uid,
+            ppid: 7, // FakeView's parent node
+            start_time: 0,
         }
     }
 
@@ -2811,6 +2961,8 @@ mod tests {
             exe: Some("/tmp/.mount_viber.jKGeGh/usr/bin/Viber".to_string()),
             cmdline: vec!["/tmp/.mount_viber.jKGeGh/usr/bin/Viber".to_string()],
             uid: 1000,
+            ppid: 0,
+            start_time: 0,
         };
 
         let threats = module.detect_suspicious_binaries(&[appimage_proc]);
@@ -2834,6 +2986,8 @@ mod tests {
             exe: Some("/tmp/payload".to_string()),
             cmdline: vec!["/tmp/payload".to_string()],
             uid: 1000,
+            ppid: 0,
+            start_time: 0,
         };
 
         let threats = module.detect_suspicious_binaries(&[malicious_proc]);
