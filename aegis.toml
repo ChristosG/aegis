@@ -170,6 +170,7 @@ benign_exec_patterns = [
   '^/tmp/bazel',
   '^/tmp/\.org\.chromium\.',
   '^/tmp/tmp\w+/target/(debug|release)/',
+  '^/tmp/.+/target/(debug|release)/',
 ]
 
 # Never auto-kill a login user's suspicious-binary process

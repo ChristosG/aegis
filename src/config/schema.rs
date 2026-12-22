@@ -616,6 +616,9 @@ pub fn default_benign_exec_patterns() -> Vec<String> {
         r"^/tmp/bazel",
         r"^/tmp/\.org\.chromium\.",
         r"^/tmp/tmp\w+/target/(debug|release)/",
+        // Any cargo target dir under /tmp (scratch checkouts, agent
+        // sandboxes): still needs ownership and a verified cargo ancestor.
+        r"^/tmp/.+/target/(debug|release)/",
     ]
     .iter()
     .map(|s| s.to_string())

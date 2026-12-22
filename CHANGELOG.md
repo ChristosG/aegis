@@ -1,5 +1,21 @@
 # Changelog
 
+## [4.3.4] - 2026-12-22
+
+### Fixed
+- Process kills are pinned to the exact process that was flagged. A kill used the bare pid, and waited
+  2 s before SIGKILL; if the process had exited and the kernel reused its pid, an unrelated process could
+  be signalled. Each process event now records the process start time, and nothing is signalled unless
+  the pid still has it. Pids 0, 1 and negative values (`kill(-1)` means every process) are refused.
+- Short-lived build and test binaries (`go test`, cargo build scripts) that exited before Aegis
+  finished judging them lost their session protection and were judged at High/kill, because their
+  ancestry was read from /proc after they had gone. The parent now comes from the scan's own process
+  list, so they get the same protection (or build-artefact recognition) as long-running ones.
+- Go installed from the official tarball anywhere under the home directory (for example
+  `~/.local/go-install/go/bin/go`) is recognised as a build tool.
+- New default build-artefact pattern `^/tmp/.+/target/(debug|release)/` for cargo target dirs under
+  /tmp. It still requires ownership and a verified cargo ancestor.
+
 ## [4.3.3] - 2026-12-21
 
 ### Security

@@ -1794,7 +1794,35 @@ impl ResponseEngine {
             .parse()
             .with_context(|| format!("Invalid PID value: '{}'", pid_str))?;
 
+        // kill(2) reads 0 as "my process group" and -1 as "every process":
+        // only a real pid other than init is ever signalled.
+        if raw_pid <= 1 {
+            let msg = format!("Kill action refused: invalid PID {raw_pid}");
+            warn!("{}", msg);
+            return Ok(msg);
+        }
         let pid = nix::unistd::Pid::from_raw(raw_pid);
+
+        // A pid names a process only until it exits; the kernel then hands
+        // the number to a new one. The detector records the start time of
+        // the process it flagged: signal only if the pid still belongs to
+        // that process. Without a recorded one, pin what runs now, so at
+        // least the SIGKILL 2 s later can't hit a successor.
+        let expected = event
+            .details
+            .get("start_time")
+            .and_then(|s| s.parse::<u64>().ok());
+        let Some(start) = crate::util::proc_parse::read_start_time(raw_pid.unsigned_abs()) else {
+            return Ok(format!("Process {} already exited", raw_pid));
+        };
+        if expected.is_some_and(|e| e != start) {
+            return Ok(format!(
+                "Process {raw_pid} already exited; its pid now belongs to another process, \
+                 which was not signalled"
+            ));
+        }
+        let same_process =
+            || crate::util::proc_parse::read_start_time(raw_pid.unsigned_abs()) == Some(start);
 
         // Send SIGTERM.
         info!(pid = raw_pid, "Sending SIGTERM to process");
@@ -1813,6 +1841,9 @@ impl ResponseEngine {
 
         // Check if process is still alive by sending signal 0.
         match nix::sys::signal::kill(pid, None) {
+            Ok(()) if !same_process() => Ok(format!(
+                "Process {raw_pid} terminated via SIGTERM (its pid was reused; not signalled again)"
+            )),
             Ok(()) => {
                 // Process still alive -- escalate to SIGKILL.
                 info!(
@@ -3590,6 +3621,62 @@ Anywhere (v6)              DENY IN     2001:db8::1
     #[test]
     fn test_default_backend_is_auto() {
         assert_eq!(ResponseConfig::default().firewall_backend, "auto");
+    }
+
+    fn kill_event(pid: &str, start_time: Option<u64>) -> ThreatEvent {
+        let mut e = ThreatEvent::new(ThreatType::SuspiciousBinary, "process", "test")
+            .with_detail("pid", pid);
+        if let Some(t) = start_time {
+            e = e.with_detail("start_time", t.to_string());
+        }
+        e
+    }
+
+    #[test]
+    fn kill_refuses_pid_zero_and_negative() {
+        let engine = ResponseEngine::new(ResponseConfig::default(), PathBuf::from("/tmp/x"));
+        for pid in ["0", "-1", "1", "-4242"] {
+            let msg = engine.kill_process(&kill_event(pid, None)).unwrap();
+            assert!(msg.contains("refused"), "{pid}: {msg}");
+        }
+    }
+
+    #[test]
+    fn kill_only_hits_the_process_that_was_flagged() {
+        let engine = ResponseEngine::new(ResponseConfig::default(), PathBuf::from("/tmp/x"));
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = crate::util::proc_parse::read_start_time(pid).unwrap();
+        // Same pid, different start time: a successor. Not signalled.
+        let msg = engine
+            .kill_process(&kill_event(&pid.to_string(), Some(start + 1)))
+            .unwrap();
+        assert!(msg.contains("not signalled"), "{msg}");
+        assert!(child.try_wait().unwrap().is_none(), "still running");
+        // The flagged process itself is killed.
+        let msg = engine
+            .kill_process(&kill_event(&pid.to_string(), Some(start)))
+            .unwrap();
+        // (Our unreaped child lingers as a zombie, so this may report the
+        // SIGKILL escalation too.)
+        assert!(
+            msg.contains("terminated") || msg.contains("Killed"),
+            "{msg}"
+        );
+        use std::os::unix::process::ExitStatusExt;
+        assert!(child.wait().unwrap().signal().is_some(), "died by signal");
+    }
+
+    #[test]
+    fn stat_fields_survive_odd_comm() {
+        let stat = "4242 (a) b (c) S 77 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 123456 0 0";
+        assert_eq!(
+            crate::util::proc_parse::parse_stat_ppid_start(stat),
+            Some((77, 123456))
+        );
     }
 
     #[test]

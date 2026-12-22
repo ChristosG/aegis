@@ -11,6 +11,28 @@ pub struct ProcInfo {
     pub exe: Option<String>,
     pub cmdline: Vec<String>,
     pub uid: u32,
+    /// Parent pid when the process list was read.
+    pub ppid: u32,
+    /// Start time in clock ticks since boot (`/proc/<pid>/stat` field 22).
+    /// Together with the pid it names one process for good: a recycled pid
+    /// gets a new start time.
+    pub start_time: u64,
+}
+
+/// `(ppid, start_time)` from the text of `/proc/<pid>/stat`. comm (field 2)
+/// may contain spaces and parentheses, so fields are counted from the last
+/// `)`.
+pub fn parse_stat_ppid_start(stat: &str) -> Option<(u32, u64)> {
+    let rest = stat.get(stat.rfind(')')? + 2..)?;
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // rest[0] is field 3 (state): ppid is field 4, starttime field 22.
+    Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
+}
+
+/// Start time of `pid` now, or None if no such process.
+pub fn read_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat_ppid_start(&stat).map(|(_, t)| t)
 }
 
 /// Read the contents of a procfs file (or any text file) as a string.
@@ -111,12 +133,19 @@ pub fn read_proc_info(pid: u32) -> Result<ProcInfo> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
 
+    let (ppid, start_time) = std::fs::read_to_string(proc_dir.join("stat")) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+        .ok()
+        .and_then(|s| parse_stat_ppid_start(&s))
+        .unwrap_or((0, 0));
+
     Ok(ProcInfo {
         pid,
         name: comm,
         exe,
         cmdline,
         uid,
+        ppid,
+        start_time,
     })
 }
 
