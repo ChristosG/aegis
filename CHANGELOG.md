@@ -2,11 +2,18 @@
 
 ## [4.3.4] - 2026-12-22
 
+### Security
+- maxminddb 0.27 → 0.34 (RUSTSEC-2026-0712: excessive data expansion when decoding a crafted GeoIP
+  database). GeoIP is off by default, and the database is a local root-owned file.
+
 ### Fixed
 - Process kills are pinned to the exact process that was flagged. A kill used the bare pid, and waited
   2 s before SIGKILL; if the process had exited and the kernel reused its pid, an unrelated process could
   be signalled. Each process event now records the process start time, and nothing is signalled unless
   the pid still has it. Pids 0, 1 and negative values (`kill(-1)` means every process) are refused.
+  Only "no such process" counts as exited: a process that makes its stat line unreadable (for example a
+  non-UTF-8 name set with prctl) is still signalled. /proc reads of comm, stat, status and cmdline
+  are byte-safe.
 - Short-lived build and test binaries (`go test`, cargo build scripts) that exited before Aegis
   finished judging them lost their session protection and were judged at High/kill, because their
   ancestry was read from /proc after they had gone. The parent now comes from the scan's own process

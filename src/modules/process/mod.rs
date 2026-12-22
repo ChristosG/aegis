@@ -782,7 +782,10 @@ fn read_exe_info(pid: u32) -> Option<ExeInfo> {
 /// `/proc/<pid>/stat` (ppid, comm) and, for session and build-tool
 /// candidates only, `/proc/<pid>/exe`.
 fn read_proc_node(pid: u32) -> Option<ProcNode> {
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    // comm is raw bytes chosen by the process; a lossy copy only ever
+    // matches a trusted name if the exe check below backs it up.
+    let stat =
+        String::from_utf8_lossy(&std::fs::read(format!("/proc/{}/stat", pid)).ok()?).into_owned();
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
     let comm = stat.get(open + 1..close)?.to_string();

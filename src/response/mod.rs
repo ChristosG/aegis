@@ -1808,21 +1808,37 @@ impl ResponseEngine {
         // the process it flagged: signal only if the pid still belongs to
         // that process. Without a recorded one, pin what runs now, so at
         // least the SIGKILL 2 s later can't hit a successor.
+        // Only "no such process" counts as exited. Anything else unreadable
+        // (the process controls its own name, and could try to make the
+        // stat line unparsable) is still signalled, as before the check
+        // existed: evasion must not be cheaper than being killed.
+        use crate::util::proc_parse::{read_start_time, StartTime};
         let expected = event
             .details
             .get("start_time")
             .and_then(|s| s.parse::<u64>().ok());
-        let Some(start) = crate::util::proc_parse::read_start_time(raw_pid.unsigned_abs()) else {
-            return Ok(format!("Process {} already exited", raw_pid));
+        let start = match read_start_time(raw_pid.unsigned_abs()) {
+            StartTime::Gone => return Ok(format!("Process {} already exited", raw_pid)),
+            StartTime::At(t) if expected.is_some_and(|e| e != t) => {
+                return Ok(format!(
+                    "Process {raw_pid} already exited; its pid now belongs to another process, \
+                     which was not signalled"
+                ));
+            }
+            StartTime::At(t) => Some(t),
+            StartTime::Unknown => {
+                warn!(
+                    pid = raw_pid,
+                    "Start time unreadable; signalling by pid alone"
+                );
+                None
+            }
         };
-        if expected.is_some_and(|e| e != start) {
-            return Ok(format!(
-                "Process {raw_pid} already exited; its pid now belongs to another process, \
-                 which was not signalled"
-            ));
-        }
-        let same_process =
-            || crate::util::proc_parse::read_start_time(raw_pid.unsigned_abs()) == Some(start);
+        let same_process = || match (start, read_start_time(raw_pid.unsigned_abs())) {
+            (Some(s), StartTime::At(now)) => s == now,
+            (_, StartTime::Gone) => false,
+            _ => true,
+        };
 
         // Send SIGTERM.
         info!(pid = raw_pid, "Sending SIGTERM to process");
@@ -3649,7 +3665,11 @@ Anywhere (v6)              DENY IN     2001:db8::1
             .spawn()
             .unwrap();
         let pid = child.id();
-        let start = crate::util::proc_parse::read_start_time(pid).unwrap();
+        let crate::util::proc_parse::StartTime::At(start) =
+            crate::util::proc_parse::read_start_time(pid)
+        else {
+            panic!("child start time");
+        };
         // Same pid, different start time: a successor. Not signalled.
         let msg = engine
             .kill_process(&kill_event(&pid.to_string(), Some(start + 1)))
@@ -3672,10 +3692,22 @@ Anywhere (v6)              DENY IN     2001:db8::1
 
     #[test]
     fn stat_fields_survive_odd_comm() {
-        let stat = "4242 (a) b (c) S 77 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 123456 0 0";
+        let stat =
+            b"4242 (a) b (c) S 77 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 123456 0 0";
         assert_eq!(
             crate::util::proc_parse::parse_stat_ppid_start(stat),
             Some((77, 123456))
+        );
+        // A comm that is not UTF-8 (prctl PR_SET_NAME takes raw bytes).
+        let mut odd = b"4242 (\xff\xfe) ".to_vec();
+        odd.extend_from_slice(b"S 77 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 123456 0 0");
+        assert_eq!(
+            crate::util::proc_parse::parse_stat_ppid_start(&odd),
+            Some((77, 123456))
+        );
+        assert_eq!(
+            crate::util::proc_parse::read_start_time(u32::MAX - 7),
+            crate::util::proc_parse::StartTime::Gone
         );
     }
 

@@ -19,20 +19,41 @@ pub struct ProcInfo {
     pub start_time: u64,
 }
 
-/// `(ppid, start_time)` from the text of `/proc/<pid>/stat`. comm (field 2)
-/// may contain spaces and parentheses, so fields are counted from the last
-/// `)`.
-pub fn parse_stat_ppid_start(stat: &str) -> Option<(u32, u64)> {
-    let rest = stat.get(stat.rfind(')')? + 2..)?;
+/// `(ppid, start_time)` from the raw bytes of `/proc/<pid>/stat`. comm
+/// (field 2) is chosen by the process: it may hold spaces, parentheses and
+/// bytes that are not UTF-8, so the line is parsed as bytes and fields are
+/// counted from the last `)`.
+pub fn parse_stat_ppid_start(stat: &[u8]) -> Option<(u32, u64)> {
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let rest = std::str::from_utf8(stat.get(close + 2..)?).ok()?;
     let f: Vec<&str> = rest.split_whitespace().collect();
     // rest[0] is field 3 (state): ppid is field 4, starttime field 22.
     Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
 }
 
-/// Start time of `pid` now, or None if no such process.
-pub fn read_start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    parse_stat_ppid_start(&stat).map(|(_, t)| t)
+/// What `/proc/<pid>/stat` says about a pid right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartTime {
+    /// The process exists and started at this tick.
+    At(u64),
+    /// No such process.
+    Gone,
+    /// It exists (or may), but its start time could not be read.
+    Unknown,
+}
+
+/// Start time of `pid` now.
+pub fn read_start_time(pid: u32) -> StartTime {
+    match std::fs::read(format!("/proc/{pid}/stat")) {
+        Ok(b) => parse_stat_ppid_start(&b).map_or(StartTime::Unknown, |(_, t)| StartTime::At(t)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            StartTime::Gone
+        }
+        Err(_) => StartTime::Unknown,
+    }
 }
 
 /// Read the contents of a procfs file (or any text file) as a string.
@@ -109,23 +130,27 @@ pub fn parse_hex_port(hex: &str) -> Result<u16> {
 pub fn read_proc_info(pid: u32) -> Result<ProcInfo> {
     let proc_dir = Path::new("/proc").join(pid.to_string()); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
 
-    let comm = std::fs::read_to_string(proc_dir.join("comm")) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    // comm is whatever the process set (prctl): not necessarily UTF-8.
+    let comm = std::fs::read(proc_dir.join("comm")) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .unwrap_or_default();
 
     let exe = std::fs::read_link(proc_dir.join("exe")) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
         .ok()
         .map(|p| p.to_string_lossy().to_string());
 
-    let cmdline_raw = std::fs::read_to_string(proc_dir.join("cmdline")).unwrap_or_default(); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+    let cmdline_raw = std::fs::read(proc_dir.join("cmdline")) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     let cmdline: Vec<String> = cmdline_raw
         .split('\0')
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .collect();
 
-    let status = std::fs::read_to_string(proc_dir.join("status")).unwrap_or_default(); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+    let status = std::fs::read(proc_dir.join("status")) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     let uid = status
         .lines()
         .find(|l| l.starts_with("Uid:"))
@@ -133,7 +158,7 @@ pub fn read_proc_info(pid: u32) -> Result<ProcInfo> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
 
-    let (ppid, start_time) = std::fs::read_to_string(proc_dir.join("stat")) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+    let (ppid, start_time) = std::fs::read(proc_dir.join("stat")) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
         .ok()
         .and_then(|s| parse_stat_ppid_start(&s))
         .unwrap_or((0, 0));
