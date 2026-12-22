@@ -1,5 +1,15 @@
 # Changelog
 
+## [4.3.5] - 2026-12-22
+
+### Fixed
+- New default entries in a list now reach existing installs. `config-upgrade` (run by the package on
+  every upgrade) added only missing options and treated a list you already had as yours, so a new entry
+  such as 4.3.4's cargo pattern reached fresh installs only. A release can now add entries to an
+  existing list, once, on the schema bump that introduced them: anything you delete afterwards stays
+  deleted, nothing is removed or reordered, and the change is listed with a backup as before. Config
+  schema 4 → 5 adds `^/tmp/.+/target/(debug|release)/` to `[process] benign_exec_patterns`.
+
 ## [4.3.4] - 2026-12-22
 
 ### Security

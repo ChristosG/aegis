@@ -11,7 +11,7 @@
 <h3 align="center">Linux host intrusion detection and automated response</h3>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-4.3.4-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-4.3.5-blue">
   <img alt="Language" src="https://img.shields.io/badge/language-Rust-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux-green">
@@ -275,8 +275,9 @@ sudo apt update && sudo apt install --only-upgrade aegis-full   # or aegis
 
 - **Your config is never overwritten.** Since 4.0.1 it is not a dpkg conffile, so apt never asks "keep or
   replace?". On upgrade the package runs `aegis config-upgrade`. That command adds the options new in the
-  release (comments included), migrates only values that still equal a known-bad old default, writes a
-  timestamped backup next to the file and prints every change. Run it yourself at any time:
+  release (comments included), adds new default entries to lists you already have (once: an entry you
+  delete afterwards stays deleted), migrates only values that still equal a known-bad old default, writes
+  a timestamped backup next to the file and prints every change. Run it yourself at any time:
   `sudo aegis config-upgrade --dry-run`.
 - **The service state survives.** If Aegis was enabled and running before the upgrade, it is restarted
   on the new version. If it was stopped, it stays stopped. Blocked IPs persist across restarts.

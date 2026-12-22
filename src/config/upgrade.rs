@@ -12,6 +12,8 @@
 //! 2. **Versioned migrations.** `[general] config_version` (absent = legacy,
 //!    i.e. 0) selects migrations. A migration rewrites a value only when it
 //!    still equals the legacy default, so a deliberate user choice is kept.
+//!    [`LIST_ADDITIONS`] adds new default entries to an existing list once,
+//!    on the schema bump that introduced them.
 //!
 //! The upgraded text must deserialize into [`AegisConfig`] before anything
 //! is written. A write first copies the original to a timestamped backup
@@ -47,6 +49,24 @@ struct Migration {
     new: &'static str,
     reason: &'static str,
 }
+
+/// New default entries for a list the user already has. The merge treats
+/// arrays as leaves, so without this a new entry would reach fresh installs
+/// only. Applied once, while `config_version` is below `since`: an entry the
+/// admin deletes afterwards stays deleted, and nothing is ever removed.
+struct ListAddition {
+    since: u32,
+    path: &'static [&'static str],
+    entries: &'static [&'static str],
+    reason: &'static str,
+}
+
+const LIST_ADDITIONS: &[ListAddition] = &[ListAddition {
+    since: 5,
+    path: &["process", "benign_exec_patterns"],
+    entries: &[r"^/tmp/.+/target/(debug|release)/"],
+    reason: "cargo builds anywhere under /tmp; still needs a verified cargo ancestor",
+}];
 
 /// Legacy (absent / < 4) -> 4. Applied only while the value still equals
 /// the legacy default.
@@ -234,6 +254,7 @@ pub fn upgrade_str(user: &str, default: &str) -> Result<UpgradeOutcome> {
     if from_version < 4 {
         migrate_to_v4(&mut doc, &default_doc, &mut changes);
     }
+    add_list_entries(&mut doc, from_version, &mut changes);
     if from_version < CURRENT_CONFIG_VERSION {
         set_version(&mut doc, &default_doc, from_version, &mut changes);
     }
@@ -604,6 +625,44 @@ fn append_new_modules(doc: &mut DocumentMut, default_doc: &DocumentMut, changes:
     }
 }
 
+fn add_list_entries(doc: &mut DocumentMut, from: u32, changes: &mut Vec<Change>) {
+    for a in LIST_ADDITIONS.iter().filter(|a| from < a.since) {
+        // Absent list: the merge already wrote the shipped one, or serde's
+        // default (which has the entries) applies.
+        let Some(arr) = get_mut(doc, a.path).and_then(Item::as_array_mut) else {
+            continue;
+        };
+        let before = arr.len();
+        let mut added = Vec::new();
+        for e in a.entries {
+            if arr.iter().any(|v| v.as_str() == Some(e)) {
+                continue;
+            }
+            // Same line layout as the last entry, without copying a comment.
+            let prefix = match arr.iter().last().and_then(|v| v.decor().prefix()?.as_str()) {
+                Some(p) if p.contains('\n') => {
+                    format!("\n{}", p.rsplit('\n').next().unwrap_or(""))
+                }
+                Some(_) => " ".to_string(),
+                None => String::new(),
+            };
+            let mut v = Value::from(*e);
+            v.decor_mut().set_prefix(prefix);
+            arr.push_formatted(v);
+            added.push(*e);
+        }
+        if !added.is_empty() {
+            changes.push(Change {
+                kind: ChangeKind::Migrated,
+                key: a.path.join("."),
+                old: Some(format!("{before} entries")),
+                new: format!("{} entries, added {}", arr.len(), added.join(", ")),
+                reason: a.reason.into(),
+            });
+        }
+    }
+}
+
 fn set_version(
     doc: &mut DocumentMut,
     default_doc: &DocumentMut,
@@ -782,6 +841,106 @@ mod tests {
         assert!(bare.nginx_audit.enabled);
     }
 
+    const CARGO_TMP: &str = r"^/tmp/.+/target/(debug|release)/";
+
+    fn patterns(text: &str) -> Vec<String> {
+        let cfg: AegisConfig = toml::from_str(text).unwrap();
+        cfg.process.benign_exec_patterns
+    }
+
+    #[test]
+    fn v4_list_gains_new_default_entry_once() {
+        // A 4.3.x file: multi-line, single-quoted, a comment above the last
+        // entry and one custom pattern.
+        let user = "[general]\nconfig_version = 4\n\n[process]\nbenign_exec_patterns = [\n  \
+                    '^/tmp/go-build\\d+/',\n  # my builds\n  '^/srv/ci/',\n]\n";
+        let o = upgrade(user);
+        let c = change(&o, "process.benign_exec_patterns").expect("reported");
+        assert_eq!(c.kind, ChangeKind::Migrated);
+        assert_eq!(c.old.as_deref(), Some("2 entries"));
+        assert!(
+            c.new.starts_with("3 entries, added ^/tmp/.+/target/"),
+            "{}",
+            c.new
+        );
+        assert_eq!(
+            patterns(&o.text),
+            vec![r"^/tmp/go-build\d+/", "^/srv/ci/", CARGO_TMP]
+        );
+        // Layout kept: own line, same indent, the comment not duplicated.
+        assert!(
+            o.text
+                .contains("  '^/srv/ci/',\n  \"^/tmp/.+/target/(debug|release)/\",\n]"),
+            "{}",
+            o.text
+        );
+        assert_eq!(o.text.matches("# my builds").count(), 1);
+        let cfg: AegisConfig = toml::from_str(&o.text).unwrap();
+        assert_eq!(cfg.general.config_version, CURRENT_CONFIG_VERSION);
+        assert!(crate::config::validate::validate_config(&cfg)
+            .errors
+            .is_empty());
+        // Second run: nothing.
+        let again = upgrade(&o.text);
+        assert!(again.changes.is_empty(), "{:?}", again.changes);
+        assert_eq!(again.text, o.text);
+    }
+
+    #[test]
+    fn list_addition_on_one_line_list() {
+        let o =
+            upgrade("[general]\nconfig_version = 4\n[process]\nbenign_exec_patterns = ['^/a/']\n");
+        assert!(
+            o.text
+                .contains("benign_exec_patterns = ['^/a/', \"^/tmp/.+/target/(debug|release)/\"]"),
+            "{}",
+            o.text
+        );
+        assert_eq!(patterns(&o.text), vec!["^/a/", CARGO_TMP]);
+    }
+
+    #[test]
+    fn list_addition_skips_present_and_deleted_entries() {
+        // Already there (e.g. added by hand): only the version moves.
+        let has = format!(
+            "[general]\nconfig_version = 4\n[process]\nbenign_exec_patterns = ['^/a/', '{CARGO_TMP}']\n"
+        );
+        let o = upgrade(&has);
+        assert!(change(&o, "process.benign_exec_patterns").is_none());
+        assert_eq!(patterns(&o.text), vec!["^/a/", CARGO_TMP]);
+
+        // Removed by the admin after the bump: never comes back.
+        let removed = format!(
+            "[general]\nconfig_version = {CURRENT_CONFIG_VERSION}\n\
+             [process]\nbenign_exec_patterns = ['^/a/']\n"
+        );
+        let o = upgrade(&removed);
+        assert!(change(&o, "process.benign_exec_patterns").is_none());
+        assert_eq!(patterns(&o.text), vec!["^/a/"]);
+
+        // An empty list is a choice too, but it predates the entry: add it.
+        let o = upgrade("[general]\nconfig_version = 4\n[process]\nbenign_exec_patterns = []\n");
+        assert_eq!(patterns(&o.text), vec![CARGO_TMP]);
+    }
+
+    #[test]
+    fn list_additions_are_shipped_defaults() {
+        // Every entry a migration adds must be in the shipped default, or a
+        // fresh install and an upgraded one would differ.
+        let shipped = patterns(&generate_default_toml());
+        assert_eq!(
+            shipped,
+            crate::config::schema::default_benign_exec_patterns()
+        );
+        for a in LIST_ADDITIONS {
+            assert!(a.since <= CURRENT_CONFIG_VERSION);
+            assert_eq!(a.path, ["process", "benign_exec_patterns"]);
+            for e in a.entries {
+                assert!(shipped.iter().any(|s| s == e), "{e} not shipped");
+            }
+        }
+    }
+
     #[test]
     fn legacy_upgrade_is_idempotent() {
         let first = upgrade(LEGACY);
@@ -864,11 +1023,13 @@ mod tests {
 
     #[test]
     fn current_version_values_are_left_alone() {
-        // A v4 file where the admin deliberately chose "block" again.
-        let text = "[general]\nconfig_version = 4\n\
-                    [response]\nfirewall_backend = \"iptables\"\n\
-                    [response.overrides]\nscanner_probe = \"block\"\n";
-        let o = upgrade(text);
+        // A current file where the admin deliberately chose "block" again.
+        let text = format!(
+            "[general]\nconfig_version = {CURRENT_CONFIG_VERSION}\n\
+             [response]\nfirewall_backend = \"iptables\"\n\
+             [response.overrides]\nscanner_probe = \"block\"\n"
+        );
+        let o = upgrade(&text);
         assert!(o.changes.iter().all(|c| c.kind == ChangeKind::Added));
         let cfg: AegisConfig = toml::from_str(&o.text).unwrap();
         assert_eq!(cfg.response.firewall_backend, "iptables");
@@ -940,7 +1101,9 @@ mod tests {
         assert_eq!(mode, 0o600);
         assert!(r.validation_errors.is_empty(), "{:?}", r.validation_errors);
         let s = r.summary();
-        assert!(s.starts_with("Config upgrade summary: config_version 0 -> 4"));
+        assert!(s.starts_with(&format!(
+            "Config upgrade summary: config_version 0 -> {CURRENT_CONFIG_VERSION}"
+        )));
         assert!(s.contains("c2_beacon alert"), "{s}");
         assert!(s.contains("syn_flood alert"), "{s}");
         assert!(s.contains("firewall_backend auto"), "{s}");
