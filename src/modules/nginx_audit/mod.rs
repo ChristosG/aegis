@@ -830,12 +830,19 @@ impl ScanModule for NginxAuditModule {
                 "nginx audit complete"
             );
             let snapshot = Snapshot::take(&report.watched);
-            if let Some(event) = policy.observe(&report, chrono::Utc::now()) {
+            let now = chrono::Utc::now();
+            if let Some(event) = policy.observe(&report, now) {
                 if tx.send(event).await.is_err() {
                     return Ok(());
                 }
             }
-            let next_full = tokio::time::Instant::now() + interval;
+            // Pending issues are confirmed (or dropped) by an earlier audit.
+            let until_confirm = policy
+                .confirm_at()
+                .and_then(|t| (t - now).to_std().ok())
+                .map(|d| d + Duration::from_secs(1));
+            let next_full =
+                tokio::time::Instant::now() + until_confirm.map_or(interval, |d| d.min(interval));
             loop {
                 let left = next_full.saturating_duration_since(tokio::time::Instant::now());
                 if sleep_or_cancel(left.min(CHANGE_POLL), &cancel).await {

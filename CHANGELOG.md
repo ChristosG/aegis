@@ -1,5 +1,55 @@
 # Changelog
 
+## [4.3.6] - 2026-12-24
+
+### Changed
+- C2 beacon severity now follows the evidence. Every beacon was Critical, so 4 regularly spaced
+  connections from an API client (`claude -p` agents and their MCP servers, `gh`, node, the Semgrep plugin)
+  raised a Critical popup: every beacon alert in two months of real logs was one of these, all at the
+  4-sample minimum. Now a short burst is Medium (dashboard, no popup), 8 samples over 10 min is High and
+  12 samples over 30 min is Critical.
+- Beacon window 5 min → 1 hour (`c2_beacon_window`, migrated by `config-upgrade` while it still has the
+  old default; schema 5 → 6), and 40 samples are kept per connection (was 20). With 5 minutes and 4
+  samples needed, nothing slower than one connection every 75 s could be detected, which missed most
+  real implants (1–15 min check-ins) while catching chatty developer tools.
+- New `[network] c2_beacon_protect_user_sessions` (default on): beacons from programs running in your own
+  local terminal or desktop session are capped at Medium and routed to alert (never block, GeoIP
+  included). The process must carry the audit session of your local desktop (cron jobs and SSH logins get
+  their own, which a program cannot change), descend from an exe-verified terminal or desktop shell that
+  is not tmux/screen, and not run from or point its arguments/working directory into /tmp, /var/tmp or
+  /dev/shm (paths resolved through the process's own view of the filesystem, symlinks and `..`
+  included; Aegis's own /tmp is private). Interpreters running inline code (`-c`, `-e`, `--eval`, ...) or
+  without a visible script (stdin, a REPL, a process title rewritten over its arguments), arguments
+  pointing into /proc or /dev/fd, and argument lists too long to examine are never capped. Root, deleted executables and anything detached from the session (cron, systemd units,
+  autostart, daemonized backdoors) are never capped. The cap is off while you have an SSH session (even
+  one that is closing with processes left behind), since that login could start programs inside the
+  desktop. Every socket of a connection must qualify, and one sample from outside a session lifts the
+  cap until it leaves the window. Session origin and series start are saved in `beacon_tracks.json`, so
+  a restart keeps them; a series restarts after a pause longer than `c2_beacon_max_interval_secs`.
+  Known limit: a program already running as you (cron, a user timer) can ask the desktop to open a
+  terminal running a payload; that payload is capped (a terminal window appears, and the event is still
+  recorded as Medium).
+
+### Security
+- `protect_user_sessions` (4.3.4) checked for an SSH origin by opening `/run/systemd/sessions/<audit
+  session id>`. logind does not always number sessions by audit id (on a GNOME desktop they differ), so
+  the check never matched and a payload started over SSH through a detached tmux could keep its
+  protection. Remote sessions are now matched through the process's `session-<id>.scope` cgroup (which
+  it cannot leave, and which outlives the session leader) and through the audit session of each
+  session's leader.
+- The engine's duplicate filter keyed C2 beacons on type, IP and port only, so a beacon's escalation to
+  High or Critical within the hour was dropped, and a capped beacon from one program could hide another
+  program's beacon to the same endpoint. The key now includes the program and the severity.
+
+### Fixed
+- A beacon was logged as a warning and re-sent every scan (every 15 s) while it lasted: 341 log lines for
+  13 alerts in one night. It is now reported once, and again only if its severity rises.
+- nginx audit: a new issue is reported only if it is still there 2 minutes after it appeared. `certbot
+  renew` adds a temporary server block for its HTTP challenge, which raised "sites Aegis cannot fully
+  protect" followed a minute later by "all previously reported issues are resolved". Transient issues
+  now produce neither, and a "resolved" that falls while a new issue is pending is sent once that one
+  settles instead of being lost.
+
 ## [4.3.5] - 2026-12-22
 
 ### Fixed

@@ -49,6 +49,13 @@ pub struct NetworkModule {
     /// that feeds into beacon_history. Without this, we'd mistake
     /// persistent connections for periodic beacons.
     last_seen_keys: Mutex<HashSet<BeaconKey>>,
+    /// 4.3.6: per-key series state (start time, session origin of its
+    /// samples). Dropped with the key when it leaves the history.
+    beacon_tracks: Mutex<HashMap<BeaconKey, BeaconTrack>>,
+    /// 4.3.6: severity last reported per beacon key. A key is reported when
+    /// it first qualifies and again only if its severity rises, not on every
+    /// scan tick.
+    beacon_reported: Mutex<HashMap<BeaconKey, ThreatSeverity>>,
     /// v2.6.1: parsed `excluded_destinations` CIDRs. Connections to a
     /// destination matching any of these ranges are skipped by every
     /// network detector (suspicious-outbound, C2 beacon, etc.) BEFORE
@@ -161,6 +168,358 @@ fn port_to_service(port: u16) -> Option<&'static str> {
     }
 }
 
+/// A beacon is High once it is sustained (this many samples over at least
+/// this long) and Critical once it is long-running. A short burst of
+/// regular connections is common for API clients and stays Medium.
+const BEACON_HIGH_SAMPLES: usize = 8;
+const BEACON_HIGH_SPAN_SECS: f64 = 600.0;
+const BEACON_CRITICAL_SAMPLES: usize = 12;
+const BEACON_CRITICAL_SPAN_SECS: f64 = 1800.0;
+
+/// Severity from the strength of the timing evidence alone: how many
+/// samples, over how long the series has been running.
+fn beacon_severity(sample_count: usize, span_secs: f64) -> ThreatSeverity {
+    if sample_count >= BEACON_CRITICAL_SAMPLES && span_secs >= BEACON_CRITICAL_SPAN_SECS {
+        ThreatSeverity::Critical
+    } else if sample_count >= BEACON_HIGH_SAMPLES && span_secs >= BEACON_HIGH_SPAN_SECS {
+        ThreatSeverity::High
+    } else {
+        ThreatSeverity::Medium
+    }
+}
+
+/// Executables that never get session protection, wherever they run:
+/// world-writable drop directories, deleted images, unresolved exes.
+fn exe_never_protected(exe: &str) -> bool {
+    const DROP_DIRS: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/"];
+    exe.starts_with("unknown:")
+        || exe.ends_with(" (deleted)")
+        || exe.split('/').any(|c| c == "..")
+        || DROP_DIRS.iter().any(|d| exe.starts_with(d))
+}
+
+/// Per-key state that outlives the sample cap. Saved next to the history so
+/// a restart neither forgets the session origin of samples nor how long a
+/// series has been running.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct BeaconTrack {
+    /// First sample of the current series: no gap longer than the maximum
+    /// beacon interval since. The sample deque is capped, so its own span
+    /// understates long-running fast beacons.
+    since: chrono::DateTime<chrono::Utc>,
+    /// Latest sample.
+    last_sample: chrono::DateTime<chrono::Utc>,
+    /// Session of the latest sample that came from a local session.
+    session: Option<String>,
+    /// Latest sample NOT from a local session (or of unknown origin).
+    last_nonlocal: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl BeaconTrack {
+    fn new(now: chrono::DateTime<chrono::Utc>) -> Self {
+        Self {
+            since: now,
+            last_sample: now,
+            session: None,
+            last_nonlocal: None,
+        }
+    }
+
+    /// A track for samples of unknown origin (loaded from an older history
+    /// file): the series is the last run of samples without a gap longer
+    /// than `max_gap_secs`, and none of them is vouched for.
+    fn from_samples(
+        samples: &std::collections::VecDeque<chrono::DateTime<chrono::Utc>>,
+        max_gap_secs: f64,
+    ) -> Option<Self> {
+        let last = *samples.back()?;
+        let mut since = last;
+        for pair in samples.iter().rev().collect::<Vec<_>>().windows(2) {
+            let gap = (*pair[0] - *pair[1]).num_milliseconds() as f64 / 1000.0;
+            if gap > max_gap_secs {
+                break;
+            }
+            since = *pair[1];
+        }
+        Some(Self {
+            since,
+            last_sample: last,
+            session: None,
+            last_nonlocal: Some(last),
+        })
+    }
+
+    fn record(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+        session: Option<String>,
+        max_gap_secs: f64,
+    ) {
+        let gap = (now - self.last_sample).num_milliseconds() as f64 / 1000.0;
+        if gap > max_gap_secs {
+            self.since = now; // a pause longer than any beacon: new series
+        }
+        self.last_sample = now;
+        match session {
+            Some(s) => self.session = Some(s),
+            None => self.last_nonlocal = Some(now),
+        }
+    }
+
+    /// The session vouching for every sample still in the window, if any.
+    fn protected_by(&self, now: chrono::DateTime<chrono::Utc>, window_secs: u64) -> Option<&str> {
+        let cutoff = now - chrono::Duration::seconds(window_secs.min(i64::MAX as u64) as i64);
+        match self.last_nonlocal {
+            Some(t) if t >= cutoff => None,
+            _ => self.session.as_deref(),
+        }
+    }
+}
+
+fn tracks_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("beacon_tracks.json")
+}
+
+fn load_tracks(path: &Path) -> HashMap<BeaconKey, BeaconTrack> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<(BeaconKey, BeaconTrack)>>(&s).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Best-effort atomic save (temp file + rename), like the history.
+fn save_tracks(path: &Path, tracks: &HashMap<BeaconKey, BeaconTrack>) {
+    let v: Vec<(&BeaconKey, &BeaconTrack)> = tracks.iter().collect();
+    let Ok(json) = serde_json::to_string(&v) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+    if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+const DROP_DIRS: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/"];
+
+fn in_drop_dir(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    DROP_DIRS
+        .iter()
+        .any(|d| s.starts_with(d) || s == d.trim_end_matches('/'))
+}
+
+/// Resolve `path` (absolute) the way the process sees it: `.` and `..`
+/// applied as walked, and each existing symlink followed via `read_link`
+/// (which maps a logical path to the link target, or None). The target need
+/// not exist. Never expands `/proc/<pid>/root` itself: the daemon runs with
+/// PrivateTmp, so its own `/tmp` is not the process's.
+fn resolve_like_process<L>(path: &Path, read_link: L) -> PathBuf
+where
+    L: Fn(&Path) -> Option<PathBuf>,
+{
+    use std::path::Component;
+    let mut todo: Vec<std::ffi::OsString> = path
+        .components()
+        .rev()
+        .filter_map(|c| match c {
+            Component::Normal(x) => Some(x.to_os_string()),
+            Component::ParentDir => Some("..".into()),
+            _ => None,
+        })
+        .collect();
+    let mut out = PathBuf::from("/");
+    let mut hops = 0;
+    while let Some(c) = todo.pop() {
+        if c == ".." {
+            out.pop();
+            continue;
+        }
+        let candidate = out.join(&c);
+        match read_link(&candidate) {
+            Some(target) if hops < 40 => {
+                hops += 1;
+                if target.is_absolute() {
+                    out = PathBuf::from("/");
+                }
+                for t in target.components().rev() {
+                    match t {
+                        Component::Normal(x) => todo.push(x.to_os_string()),
+                        Component::ParentDir => todo.push("..".into()),
+                        _ => {}
+                    }
+                }
+            }
+            _ => out = candidate,
+        }
+    }
+    out
+}
+
+/// Interpreters whose inline code (`-c`, `-e`, `--eval`) cannot be checked.
+fn is_interpreter(exe: &str) -> bool {
+    let base = exe.rsplit('/').next().unwrap_or(exe).to_lowercase();
+    [
+        "python", "node", "deno", "bun", "perl", "ruby", "php", "lua", "pwsh",
+    ]
+    .iter()
+    .any(|p| base.starts_with(p))
+        || matches!(
+            base.as_str(),
+            "sh" | "bash" | "dash" | "zsh" | "fish" | "ksh" | "nodejs"
+        )
+}
+
+/// Paths that cannot be judged from outside the process: file descriptors
+/// and other procfs links (`/proc/self` would even resolve to the daemon).
+fn unjudgeable(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s == "/proc" || s.starts_with("/proc/") || s.starts_with("/dev/fd") || s.starts_with("/dev/std")
+}
+
+/// Most argument tokens examined; more than this is not judged (fail closed).
+const MAX_ARG_TOKENS: usize = 512;
+
+/// Inline-code options of interpreters, in any spelling we can name.
+fn is_inline_code_option(a: &str) -> bool {
+    let l = a.to_lowercase();
+    let long = l.split_once('=').map_or(l.as_str(), |(k, _)| k);
+    matches!(
+        long,
+        "--eval" | "--print" | "--command" | "-command" | "--exec" | "-encodedcommand"
+    ) || (!l.starts_with("--")
+        && l.len() > 1
+        && l[1..].chars().any(|c| matches!(c, 'c' | 'e' | 'p' | 'r')))
+}
+
+/// True if the process's payload is untrusted: its working directory, or any
+/// path in its arguments, resolves into a world-writable drop directory
+/// (`python3 /tmp/x.py`, `../../tmp/x.py`, a symlink into /tmp, `sh -c 'cd
+/// //tmp && ./x'`, `-I/dev/shm/m`) or into procfs / fd links; an interpreter
+/// runs inline code or has no script operand (stdin, `-`); or the arguments
+/// are too many to examine. argv[0] is the exe check's job.
+fn payload_untrusted<L>(exe: &str, cmdline: &[String], cwd: Option<&str>, read_link: L) -> bool
+where
+    L: Fn(&Path) -> Option<PathBuf>,
+{
+    let cwd_path = cwd.map(|c| resolve_like_process(Path::new(c), &read_link));
+    if cwd_path
+        .as_deref()
+        .is_some_and(|c| in_drop_dir(c) || unjudgeable(c))
+    {
+        return true;
+    }
+    let args = cmdline.get(1..).unwrap_or_default();
+
+    if is_interpreter(exe) || cmdline.first().is_some_and(|a0| is_interpreter(a0)) {
+        // Options before the operand; `-m module` / `-x value` pairs are
+        // skipped as best we can, and anything inline is untrusted.
+        let mut operand = None;
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            if a == "--" {
+                operand = it.next();
+                break;
+            }
+            if !a.starts_with('-') || a == "-" {
+                operand = Some(a);
+                break;
+            }
+            if is_inline_code_option(a) {
+                return true;
+            }
+            if a == "-m" {
+                operand = it.next();
+                break;
+            }
+        }
+        match operand {
+            None => return true,                // REPL or script on stdin
+            Some(o) if o == "-" => return true, // explicit stdin
+            Some(_) => {}
+        }
+        if args
+            .iter()
+            .any(|a| is_inline_code_option(a) && a.starts_with("--"))
+        {
+            return true;
+        }
+    }
+
+    let path_char = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '~' | '+' | '@');
+    let sep = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '=' | ':' | ';' | '&' | '|' | '(' | ')' | ',' | '`' | '<' | '>'
+            )
+    };
+    let mut candidates: Vec<&str> = Vec::new();
+    for a in args {
+        candidates.push(a);
+        if let Some((_, v)) = a.split_once('=') {
+            candidates.push(v);
+        }
+        for t in a.split(sep).filter(|t| !t.is_empty()) {
+            candidates.push(t);
+            // Attached option values: -I/tmp/x, -o./out.
+            if t.starts_with('-') {
+                if let Some(i) = t.find(['/', '.']) {
+                    candidates.push(&t[i..]);
+                }
+            }
+        }
+        // Every '/' that starts a path inside the text ("x//tmp/y" excluded,
+        // "x=//tmp/y", "a;/tmp/y", "-I/tmp/y" included).
+        for (i, _) in a.match_indices('/') {
+            let prev = a[..i].chars().next_back();
+            if prev.is_none_or(|c| !path_char(c) && c != '/') {
+                let rest = &a[i..];
+                let end = rest.find(sep).unwrap_or(rest.len());
+                candidates.push(&rest[..end]);
+            }
+        }
+        if candidates.len() > MAX_ARG_TOKENS {
+            return true;
+        }
+    }
+    candidates.iter().any(|t| {
+        let path = match (&cwd_path, t.starts_with('/')) {
+            (_, true) => PathBuf::from(t),
+            (Some(c), false) if !t.starts_with('-') => c.join(t),
+            _ => return false,
+        };
+        let r = resolve_like_process(&path, &read_link);
+        in_drop_dir(&r) || unjudgeable(&r)
+    })
+}
+
+/// Session the process `pid` (running `exe`) vouches with, or None.
+fn sample_session(pid: u32, exe: &str) -> Option<String> {
+    if exe_never_protected(exe) {
+        return None;
+    }
+    let cmdline: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()?
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    // Links are read through the process's root, kept as a path prefix so
+    // the kernel walks the process's mount namespace for every lookup.
+    let root = PathBuf::from(format!("/proc/{pid}/root"));
+    let read_link = |p: &Path| std::fs::read_link(root.join(p.strip_prefix("/").unwrap_or(p))).ok();
+    if payload_untrusted(exe, &cmdline, cwd.as_deref(), read_link) {
+        return None;
+    }
+    crate::modules::process::local_session_of(pid)
+}
+
 impl NetworkModule {
     pub fn new(config: NetworkConfig) -> Self {
         // Default to ~/.aegis if no explicit data_dir given at construction
@@ -187,11 +546,33 @@ impl NetworkModule {
             count = excluded_destinations.len(),
             "Loaded network excluded_destinations CIDRs (loopback/link-local skip list)"
         );
+        // Tracks saved with the history; keys without one (older file,
+        // crash between saves) count as not from a session until their
+        // samples leave the window.
+        let mut saved = load_tracks(&tracks_file_path(&data_dir));
+        let max_gap = config.c2_beacon_max_interval_secs;
+        let tracks: HashMap<BeaconKey, BeaconTrack> = beacon_history
+            .entries
+            .iter()
+            .filter_map(|(k, d)| {
+                // A saved track counts only if it saw the newest sample;
+                // otherwise (crash between the two saves) the samples are of
+                // unknown origin.
+                let newest = *d.back()?;
+                let t = saved
+                    .remove(k)
+                    .filter(|t| (newest - t.last_sample).num_seconds().abs() <= 2)
+                    .or_else(|| BeaconTrack::from_samples(d, max_gap))?;
+                Some((k.clone(), t))
+            })
+            .collect();
         Self {
             config,
             data_dir,
             beacon_history: Mutex::new(beacon_history),
             last_seen_keys: Mutex::new(HashSet::new()),
+            beacon_tracks: Mutex::new(tracks),
+            beacon_reported: Mutex::new(HashMap::new()),
             excluded_destinations,
         }
     }
@@ -576,6 +957,9 @@ impl NetworkModule {
             local_ip: IpAddr,
             local_port: u16,
             inode: u64,
+            /// Every socket of this key, so each process behind it is
+            /// session-checked, not just the first one listed.
+            inodes: Vec<u64>,
         }
         let mut current: HashMap<BeaconKey, KeyMeta> = HashMap::new();
 
@@ -612,11 +996,16 @@ impl NetworkModule {
                 remote_ip: conn.remote_ip,
                 remote_port: conn.remote_port,
             };
-            current.entry(key).or_insert(KeyMeta {
-                local_ip: conn.local_ip,
-                local_port: conn.local_port,
-                inode: conn.inode,
-            });
+            current
+                .entry(key)
+                .or_insert(KeyMeta {
+                    local_ip: conn.local_ip,
+                    local_port: conn.local_port,
+                    inode: conn.inode,
+                    inodes: Vec::new(),
+                })
+                .inodes
+                .push(conn.inode);
         }
 
         // -------------------------------------------------------------------
@@ -642,21 +1031,67 @@ impl NetworkModule {
             }
             history.prune_stale();
         }
+        {
+            let now = chrono::Utc::now();
+            let mut tracks = self.beacon_tracks.lock().unwrap();
+            for key in &new_keys {
+                // Local only if EVERY socket of the key resolves to a process
+                // that is in a local session.
+                let session = if self.config.c2_beacon_protect_user_sessions {
+                    current.get(key).and_then(|m| {
+                        let mut found: Option<String> = None;
+                        for inode in &m.inodes {
+                            let (pid, _) = inode_map.get(inode)?;
+                            let s = sample_session(*pid, &key.local_exe)?;
+                            found.get_or_insert(s);
+                        }
+                        found
+                    })
+                } else {
+                    None
+                };
+                tracks
+                    .entry(key.clone())
+                    .or_insert_with(|| BeaconTrack::new(now))
+                    .record(now, session, self.config.c2_beacon_max_interval_secs);
+            }
+        }
+        {
+            // Forget per-key state for keys that left the history window.
+            let history = self.beacon_history.lock().unwrap();
+            let live: HashSet<&BeaconKey> = history.keys().collect();
+            self.beacon_tracks
+                .lock()
+                .unwrap()
+                .retain(|k, _| live.contains(k));
+            self.beacon_reported
+                .lock()
+                .unwrap()
+                .retain(|k, _| live.contains(k));
+        }
 
         // -------------------------------------------------------------------
         // Step 5: analyze every key in history and emit beacon events.
         // Iterate with a clone of the keys to release the lock before
         // building events (which may allocate and is slower).
         // -------------------------------------------------------------------
-        let candidates: Vec<(BeaconKey, beacon_history::BeaconStats)> = {
+        type Candidate = (
+            BeaconKey,
+            beacon_history::BeaconStats,
+            chrono::DateTime<chrono::Utc>,
+        );
+        let candidates: Vec<Candidate> = {
             let history = self.beacon_history.lock().unwrap();
             history
                 .keys()
-                .filter_map(|k| history.analyze(k).map(|s| (k.clone(), s)))
+                .filter_map(|k| {
+                    let last = *history.entries.get(k)?.back()?;
+                    history.analyze(k).map(|s| (k.clone(), s, last))
+                })
                 .collect()
         };
 
-        for (key, stats) in candidates {
+        for (key, stats, last_sample) in candidates {
             if !stats.is_beacon(
                 self.config.c2_beacon_cov_threshold,
                 self.config.c2_beacon_min_samples,
@@ -666,9 +1101,43 @@ impl NetworkModule {
                 continue;
             }
 
+            let (since, session) = {
+                let tracks = self.beacon_tracks.lock().unwrap();
+                let t = tracks.get(&key);
+                let session = t
+                    .filter(|_| self.config.c2_beacon_protect_user_sessions)
+                    .and_then(|t| t.protected_by(chrono::Utc::now(), self.config.c2_beacon_window))
+                    .map(str::to_string);
+                (t.map(|t| t.since), session)
+            };
+            let span_secs = since
+                .map(|s| (last_sample - s).num_milliseconds() as f64 / 1000.0)
+                .unwrap_or(0.0)
+                .max(stats.window_secs);
+            let evidence = beacon_severity(stats.sample_count, span_secs);
+            let severity = if session.is_some() {
+                evidence.min(ThreatSeverity::Medium)
+            } else {
+                evidence
+            };
+            {
+                let mut reported = self.beacon_reported.lock().unwrap();
+                if reported.get(&key).is_some_and(|s| *s >= severity) {
+                    continue; // already reported at this level
+                }
+                reported.insert(key.clone(), severity);
+            }
+            let pattern = match evidence {
+                ThreatSeverity::Critical => "long-running",
+                ThreatSeverity::High => "sustained",
+                _ => "short burst",
+            };
+
             let description = format!(
-                "C2 beacon (time-series): {} sample(s) to {}:{} from '{}' with CoV {:.3} \
-                 (mean {:.1}s, stddev {:.1}s)",
+                "C2 beacon (time-series, {} over {:.0} min): {} sample(s) to {}:{} from '{}' \
+                 with CoV {:.3} (mean {:.1}s, stddev {:.1}s)",
+                pattern,
+                span_secs / 60.0,
                 stats.sample_count,
                 key.remote_ip,
                 key.remote_port,
@@ -700,7 +1169,25 @@ impl NetworkModule {
                 .with_detail(
                     "cov_threshold",
                     format!("{:.2}", self.config.c2_beacon_cov_threshold),
-                );
+                )
+                .with_detail("evidence", pattern)
+                .with_detail("series_secs", format!("{span_secs:.0}"))
+                .with_severity(severity);
+            if let Some(session) = &session {
+                if evidence > severity {
+                    event = event.with_detail("severity_pre_demotion", evidence.to_string());
+                }
+                // Routed by severity (Medium -> alert), never by a per-type
+                // block override.
+                event = event
+                    .with_detail("protected_user_session", session.clone())
+                    .with_detail("degraded_by_dev_parent", "true")
+                    .with_detail("response_hint", "alert")
+                    .with_detail(
+                        "demotion_reason",
+                        format!("process runs in your local '{session}' session"),
+                    );
+            }
 
             // If the key is currently active, add the current local endpoint
             // + process info from the inode_map.
@@ -732,6 +1219,8 @@ impl NetworkModule {
                 cov = stats.cov,
                 mean_interval_secs = stats.mean_interval_secs,
                 sample_count = stats.sample_count,
+                severity = %severity,
+                session = session.as_deref().unwrap_or("-"),
                 "C2 beacon detected (time-series CoV analysis)"
             );
 
@@ -749,6 +1238,10 @@ impl NetworkModule {
             let history = self.beacon_history.lock().unwrap();
             history.save(&history_file_path(&self.data_dir));
         }
+        save_tracks(
+            &tracks_file_path(&self.data_dir),
+            &self.beacon_tracks.lock().unwrap(),
+        );
 
         threats
     }
@@ -1395,5 +1888,445 @@ mod excluded_destinations_tests {
             "python renamed to chrome must not be ignored"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4.3.6: beacon severity tiers, local-session cap, report once per level.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod beacon_tier_tests {
+    use super::*;
+    use chrono::{Duration as CDur, Utc};
+    use std::collections::VecDeque;
+    use std::net::Ipv4Addr;
+
+    fn dir(tag: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("aegis-beacon-tier-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn module(tag: &str) -> NetworkModule {
+        NetworkModule::new_with_data_dir(NetworkConfig::default(), dir(tag))
+    }
+
+    fn key(exe: &str) -> BeaconKey {
+        BeaconKey {
+            local_exe: exe.into(),
+            remote_ip: IpAddr::V4(Ipv4Addr::new(66, 33, 60, 35)),
+            remote_port: 443,
+        }
+    }
+
+    /// `n` samples `every` seconds apart, the last one now; the track says
+    /// the series started with the first of them (unless `since` is given).
+    fn put(m: &NetworkModule, k: &BeaconKey, n: i64, every: i64, session: Option<&str>) {
+        let now = Utc::now();
+        let samples: VecDeque<_> = (0..n)
+            .rev()
+            .map(|i| now - CDur::seconds(i * every))
+            .collect();
+        let first = samples[0];
+        m.beacon_history
+            .lock()
+            .unwrap()
+            .entries
+            .insert(k.clone(), samples);
+        let mut tracks = m.beacon_tracks.lock().unwrap();
+        let t = tracks
+            .entry(k.clone())
+            .or_insert_with(|| BeaconTrack::new(first));
+        t.last_sample = now - CDur::seconds(every);
+        t.record(now, session.map(str::to_string), 900.0);
+    }
+
+    fn scan(m: &NetworkModule) -> Vec<ThreatEvent> {
+        m.detect_c2_beacon(&[], &HashMap::new())
+    }
+
+    #[test]
+    fn severity_follows_the_evidence() {
+        use ThreatSeverity::*;
+        assert_eq!(beacon_severity(4, 105.0), Medium);
+        assert_eq!(beacon_severity(20, 599.0), Medium);
+        assert_eq!(beacon_severity(7, 3000.0), Medium);
+        assert_eq!(beacon_severity(8, 600.0), High);
+        assert_eq!(beacon_severity(11, 3000.0), High);
+        assert_eq!(beacon_severity(12, 1799.0), High);
+        assert_eq!(beacon_severity(12, 1800.0), Critical);
+    }
+
+    #[test]
+    fn burst_is_medium_reported_once_then_escalates() {
+        let m = module("esc");
+        let k = key("/opt/agent/beacon");
+        put(&m, &k, 4, 35, None);
+        let e = scan(&m);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].severity, ThreatSeverity::Medium);
+        assert_eq!(e[0].details["evidence"], "short burst");
+        assert!(!e[0].details.contains_key("protected_user_session"));
+        assert!(scan(&m).is_empty(), "same level: not re-sent every tick");
+
+        put(&m, &k, 10, 100, None);
+        let e = scan(&m);
+        assert_eq!((e.len(), e[0].severity), (1, ThreatSeverity::High));
+        assert!(scan(&m).is_empty());
+
+        put(&m, &k, 30, 90, None);
+        let e = scan(&m);
+        assert_eq!((e.len(), e[0].severity), (1, ThreatSeverity::Critical));
+        assert_eq!(e[0].details["evidence"], "long-running");
+    }
+
+    #[test]
+    fn fast_beacon_reaches_critical_despite_the_sample_cap() {
+        // 30 s beacon: 40 stored samples span only ~20 min, but the series
+        // has been running for 45 min.
+        let m = module("fast");
+        let k = key("/opt/agent/beacon");
+        let now = Utc::now();
+        let mut t = BeaconTrack::new(now - CDur::minutes(45));
+        t.last_sample = now - CDur::seconds(30);
+        m.beacon_tracks.lock().unwrap().insert(k.clone(), t);
+        put(&m, &k, 40, 30, None);
+        let e = scan(&m);
+        assert_eq!(e[0].severity, ThreatSeverity::Critical);
+        assert!(e[0].details["series_secs"].parse::<f64>().unwrap() >= 2700.0);
+    }
+
+    #[test]
+    fn slow_beacons_are_now_visible() {
+        let m = module("slow");
+        assert_eq!(m.config.c2_beacon_window, 3600);
+        let k = key("/home/u/.config/updater/svc");
+        put(&m, &k, 12, 300, None);
+        assert_eq!(scan(&m)[0].severity, ThreatSeverity::Critical);
+    }
+
+    #[test]
+    fn local_session_caps_at_medium_and_routes_to_alert() {
+        let m = module("cap");
+        let k = key("/home/u/.local/share/claude/versions/2.1.356");
+        put(&m, &k, 30, 90, Some("gnome-terminal-"));
+        let e = scan(&m);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].severity, ThreatSeverity::Medium);
+        assert_eq!(e[0].details["severity_pre_demotion"], "critical");
+        assert_eq!(e[0].details["protected_user_session"], "gnome-terminal-");
+        assert_eq!(e[0].details["degraded_by_dev_parent"], "true");
+        assert_eq!(e[0].details["response_hint"], "alert");
+        put(&m, &k, 40, 80, Some("gnome-terminal-"));
+        assert!(scan(&m).is_empty(), "capped: no re-report");
+
+        // One sample from outside a session lifts the cap ...
+        put(&m, &k, 40, 80, None);
+        let e = scan(&m);
+        assert_eq!(e[0].severity, ThreatSeverity::Critical);
+        assert!(!e[0].details.contains_key("protected_user_session"));
+    }
+
+    #[test]
+    fn cap_returns_only_after_the_window() {
+        let now = Utc::now();
+        let mut t = BeaconTrack::new(now - CDur::hours(3));
+        t.record(now - CDur::hours(2), None, 900.0);
+        t.record(now, Some("kitty".into()), 900.0);
+        // Non-session sample 2 h ago, window 1 h: it has left the window.
+        assert_eq!(t.protected_by(now, 3600), Some("kitty"));
+        // Window 3 h: still inside, no cap.
+        assert_eq!(t.protected_by(now, 3 * 3600), None);
+        t.record(now, None, 900.0);
+        assert_eq!(t.protected_by(now, 3600), None);
+        assert_eq!(BeaconTrack::new(now).protected_by(now, 3600), None);
+    }
+
+    #[test]
+    fn restart_does_not_restore_the_cap() {
+        // History on disk from before a restart: origin unknown.
+        let d = dir("restart");
+        let k = key("/home/u/bin/agent");
+        let mut h = BeaconHistory::new(100, 40, 3600);
+        let now = Utc::now();
+        h.entries.insert(
+            k.clone(),
+            (0..30).rev().map(|i| now - CDur::seconds(i * 90)).collect(),
+        );
+        std::fs::create_dir_all(&d).unwrap();
+        h.save(&beacon_history::history_file_path(&d));
+
+        let m = NetworkModule::new_with_data_dir(NetworkConfig::default(), d);
+        // A new sample from a session does not vouch for the old ones.
+        m.beacon_tracks
+            .lock()
+            .unwrap()
+            .get_mut(&k)
+            .expect("seeded from disk")
+            .record(Utc::now(), Some("gnome-terminal-".into()), 900.0);
+        let e = scan(&m);
+        assert_eq!(e[0].severity, ThreatSeverity::Critical);
+    }
+
+    #[test]
+    fn a_pause_starts_a_new_series() {
+        // Irregular hourly use for hours, then a 23 min burst: the series is
+        // the burst, not the whole day.
+        let now = Utc::now();
+        let mut t = BeaconTrack::new(now - CDur::hours(5));
+        for h in (1..5).rev() {
+            t.record(now - CDur::hours(h), None, 900.0);
+        }
+        assert_eq!(t.since, now - CDur::hours(1));
+        t.record(now - CDur::minutes(23), None, 900.0);
+        assert_eq!(t.since, now - CDur::minutes(23));
+        // Polling every 35 s from then on: one series.
+        for i in (0..=39).rev() {
+            t.record(now - CDur::seconds(i * 35), None, 900.0);
+        }
+        assert_eq!(
+            t.since,
+            now - CDur::minutes(23),
+            "23 min gap: series continues"
+        );
+
+        // Same rule when seeding from an old history file.
+        let d: VecDeque<_> = vec![
+            now - CDur::hours(2),
+            now - CDur::minutes(30),
+            now - CDur::minutes(20),
+            now - CDur::minutes(10),
+            now,
+        ]
+        .into();
+        let t = BeaconTrack::from_samples(&d, 900.0).unwrap();
+        assert_eq!(t.since, now - CDur::minutes(30));
+        assert_eq!(t.last_nonlocal, Some(now));
+    }
+
+    #[test]
+    fn saved_tracks_keep_the_cap_across_a_restart() {
+        let d = dir("persist");
+        let k = key("/home/u/.local/share/claude/versions/2.1.356");
+        {
+            let m = NetworkModule::new_with_data_dir(NetworkConfig::default(), d.clone());
+            put(&m, &k, 30, 90, Some("gnome-terminal-"));
+            assert_eq!(scan(&m)[0].severity, ThreatSeverity::Medium); // saves both files
+        }
+        let m = NetworkModule::new_with_data_dir(NetworkConfig::default(), d);
+        let t = m
+            .beacon_tracks
+            .lock()
+            .unwrap()
+            .get(&k)
+            .cloned()
+            .expect("loaded");
+        assert_eq!(t.session.as_deref(), Some("gnome-terminal-"));
+        let e = scan(&m);
+        assert_eq!(
+            e[0].severity,
+            ThreatSeverity::Medium,
+            "still capped after restart"
+        );
+        assert_eq!(e[0].details["protected_user_session"], "gnome-terminal-");
+    }
+
+    #[test]
+    fn a_stale_saved_track_is_not_trusted() {
+        // Tracks saved, then a newer sample saved to the history only (crash
+        // between the two writes): the old track must not vouch for it.
+        let d = dir("stale");
+        let k = key("/home/u/bin/agent");
+        {
+            let m = NetworkModule::new_with_data_dir(NetworkConfig::default(), d.clone());
+            put(&m, &k, 30, 90, Some("gnome-terminal-"));
+            scan(&m);
+        }
+        let hp = beacon_history::history_file_path(&d);
+        let mut h = BeaconHistory::load_or_default(&hp, 100, 40, 3600);
+        h.entries
+            .get_mut(&k)
+            .unwrap()
+            .push_back(Utc::now() + CDur::seconds(60));
+        h.save(&hp);
+        let m = NetworkModule::new_with_data_dir(NetworkConfig::default(), d);
+        let t = m.beacon_tracks.lock().unwrap().get(&k).cloned().unwrap();
+        assert!(t.session.is_none() && t.last_nonlocal.is_some(), "{t:?}");
+    }
+
+    #[test]
+    fn cap_can_be_turned_off() {
+        let mut cfg = NetworkConfig::default();
+        cfg.c2_beacon_protect_user_sessions = false;
+        let m = NetworkModule::new_with_data_dir(cfg, dir("off"));
+        let k = key("/home/u/bin/tool");
+        put(&m, &k, 30, 90, Some("gnome-terminal-"));
+        assert_eq!(scan(&m)[0].severity, ThreatSeverity::Critical);
+    }
+
+    #[test]
+    fn never_protected_exes_and_drop_dir_scripts() {
+        for exe in [
+            "/tmp/x/beacon",
+            "/var/tmp/.a",
+            "/dev/shm/b",
+            "/run/shm/c",
+            "/home/u/.cache/svc (deleted)",
+            "/home/u/../../tmp/x",
+            "unknown:inode-42",
+        ] {
+            assert!(exe_never_protected(exe), "{exe}");
+        }
+        for exe in [
+            "/home/u/.local/share/claude/versions/2.1.356",
+            "/opt/google/chrome/chrome",
+            "/usr/bin/gh",
+            "/home/u/tmp/build/tool",
+        ] {
+            assert!(!exe_never_protected(exe), "{exe}");
+        }
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let none = |_: &Path| None;
+        let bad = |a: &[&str], cwd: Option<&str>| payload_untrusted(a[0], &v(a), cwd, none);
+        assert!(bad(&["python3", "/tmp/x.py"], None));
+        assert!(bad(&["node", "--require=/dev/shm/a.js", "app.js"], None));
+        assert!(bad(&["python3", "x.py"], Some("/var/tmp/w")));
+        assert!(bad(&["sh"], Some("/tmp")));
+        assert!(bad(&["tool", "cd //tmp && ./x"], Some("/home/u")));
+        assert!(bad(&["tool", "/./tmp/./x"], None));
+        assert!(bad(&["python3", "../../tmp/x.py"], Some("/home/u")));
+        assert!(bad(&["python3", "./x/../../../var/tmp/y"], Some("/home/u")));
+        assert!(bad(&["gcc", "-I/dev/shm/m", "a.c"], Some("/home/u")));
+        assert!(bad(&["tool", "--x='/tmp/y'"], None));
+        // Inline code in an interpreter: nothing to check.
+        assert!(bad(&["python3", "-c", "import socket"], Some("/home/u")));
+        assert!(bad(&["node", "-e", "fetch('x')"], Some("/home/u")));
+        assert!(bad(&["bash", "-lc", "curl x"], Some("/home/u")));
+        assert!(bad(&["perl", "-E", "1"], Some("/home/u")));
+        assert!(bad(&["node", "--eval=fetch('x')"], Some("/home/u")));
+        assert!(bad(&["pwsh", "-Command", "iwr x"], Some("/home/u")));
+        assert!(bad(&["python3"], Some("/home/u")), "REPL / stdin script");
+        assert!(bad(&["python3", "-"], Some("/home/u")));
+        assert!(bad(&["python3", "-u", "-"], Some("/home/u")));
+        assert!(bad(&["node", "x.js", "--eval", "1"], Some("/home/u")));
+        // procfs and fd paths cannot be judged from outside.
+        assert!(bad(&["python3", "/proc/self/fd/3"], Some("/home/u")));
+        assert!(bad(&["python3", "/dev/fd/3"], Some("/home/u")));
+        assert!(bad(&["tool", "x=//tmp/y"], None));
+        assert!(bad(&["tool", "a;/tmp/y"], None));
+        // Too many tokens to examine: fail closed.
+        let mut many = vec!["tool".to_string()];
+        many.extend((0..600).map(|i| format!("a{i}")));
+        assert!(payload_untrusted("tool", &many, Some("/home/u"), none));
+        assert!(bad(&["node", "--eval", "1"], Some("/home/u")));
+        // Symlinks, resolved as the process sees them (the target need not
+        // exist for the daemon).
+        let links = |p: &Path| match p.to_str()? {
+            "/home/u/run.py" => Some(PathBuf::from("/tmp/real.py")),
+            "/home/u/l" => Some(PathBuf::from("../../var/tmp")),
+            "/home/u/proj" => Some(PathBuf::from("/srv/proj")),
+            _ => None,
+        };
+        assert!(payload_untrusted(
+            "python3",
+            &v(&["python3", "run.py"]),
+            Some("/home/u"),
+            links
+        ));
+        assert!(payload_untrusted(
+            "python3",
+            &v(&["python3", "l/x.py"]),
+            Some("/home/u"),
+            links
+        ));
+        assert!(payload_untrusted("x", &v(&["x"]), Some("/home/u/l"), links));
+        assert!(!payload_untrusted(
+            "python3",
+            &v(&["python3", "proj/x.py"]),
+            Some("/home/u"),
+            links
+        ));
+        // Legitimate.
+        assert!(
+            !bad(&["/tmp/bin/x"], Some("/home/u")),
+            "argv0 is the exe check's job"
+        );
+        assert!(!bad(
+            &["claude", "-p", "--model", "claude-sonnet-5-5"],
+            Some("/home/u/proj")
+        ));
+        assert!(!bad(&["node", "/home/u/tmp/x.js"], None));
+        assert!(!bad(&["python3", "tmp/x.py"], Some("/home/u")));
+        assert!(!bad(&["tool", "--out=/home/u/tmpdir/x"], None));
+        assert!(!bad(&["python3", "-u", "server.py"], Some("/home/u/mcp")));
+        assert!(!bad(
+            &["python3", "-m", "mcp_server", "--port", "0"],
+            Some("/home/u/mcp")
+        ));
+        assert!(!bad(
+            &["node", "/home/u/proj/dist/server.js"],
+            Some("/home/u")
+        ));
+        assert!(!bad(&["tool", "https://example.com/a/b"], Some("/home/u")));
+        assert!(!bad(
+            &[
+                "node",
+                "/home/u/.npm/_npx/a/node_modules/.bin/mcp",
+                "--port",
+                "0"
+            ],
+            Some("/home/u")
+        ));
+        assert!(!payload_untrusted(
+            "/home/u/.nvm/versions/node/v26/bin/node",
+            &v(&["npm", "exec", "@playwright/mcp@latest"]),
+            Some("/home/u"),
+            none
+        ));
+        // A process that rewrote its title into argv[0] (npm does) hides its
+        // real arguments: an interpreter without a visible operand.
+        assert!(payload_untrusted(
+            "/home/u/.nvm/versions/node/v26/bin/node",
+            &v(&["npm exec @playwright/mcp@latest"]),
+            Some("/home/u"),
+            none
+        ));
+        // The servers it starts have honest command lines.
+        assert!(!payload_untrusted(
+            "/home/u/.nvm/versions/node/v26/bin/node",
+            &v(&[
+                "node",
+                "/home/u/.npm/_npx/9833c18b/node_modules/.bin/playwright-mcp"
+            ]),
+            Some("/mnt/data/proj"),
+            none
+        ));
+        // Resolution itself.
+        assert_eq!(
+            resolve_like_process(Path::new("/a/../../b/./c"), none),
+            PathBuf::from("/b/c")
+        );
+        let loop_ = |p: &Path| (p == Path::new("/x")).then(|| PathBuf::from("/x"));
+        let _ = resolve_like_process(Path::new("/x/y"), loop_); // terminates
+    }
+
+    #[test]
+    fn state_is_dropped_with_the_history() {
+        let m = module("prune");
+        let k = key("/opt/agent/beacon");
+        put(&m, &k, 4, 35, None);
+        assert_eq!(scan(&m).len(), 1);
+        let old = Utc::now() - CDur::hours(3);
+        m.beacon_history
+            .lock()
+            .unwrap()
+            .entries
+            .insert(k.clone(), VecDeque::from(vec![old]));
+        assert!(scan(&m).is_empty());
+        assert!(m.beacon_tracks.lock().unwrap().is_empty());
+        assert!(m.beacon_reported.lock().unwrap().is_empty());
+        put(&m, &k, 4, 35, None);
+        assert_eq!(scan(&m).len(), 1, "a new series is reported again");
     }
 }

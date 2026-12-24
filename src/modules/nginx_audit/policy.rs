@@ -1,9 +1,13 @@
 //! When the daemon turns an audit into an event: quiet while nothing
-//! changes, loud when a new issue appears, a reminder every
-//! `remind_after_hours` while issues stay unresolved, and one Info event
-//! when everything is fixed.
+//! changes, loud when a new issue appears and is still there [`SETTLE`]
+//! later, a reminder every `remind_after_hours` while issues stay
+//! unresolved, and one Info event when everything reported is fixed.
+//!
+//! The settle time exists because tools rewrite nginx config for a moment:
+//! `certbot renew` adds a temporary server block for its HTTP challenge and
+//! removes it a few seconds later. Such an issue never reaches an event.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 
@@ -13,14 +17,22 @@ use crate::core::threat::{ThreatEvent, ThreatSeverity, ThreatType};
 /// At most this many issues are itemized in an event's details.
 const MAX_DETAIL_ISSUES: usize = 50;
 
+/// How long a new issue must persist before it is reported.
+pub const SETTLE: chrono::Duration = chrono::Duration::seconds(120);
+
 /// Emission state carried across audits by the watch loop.
 #[derive(Debug, Clone)]
 pub struct EmitPolicy {
     remind_after: Option<chrono::Duration>,
-    /// Keys of the issues present at the last audit.
+    /// Keys of reported issues that were still present at the last audit.
     known: BTreeSet<String>,
+    /// New issues not reported yet, with the time each was first seen.
+    pending: BTreeMap<String, DateTime<Utc>>,
     /// When the last issue event (new or reminder) was sent.
     last_emit: Option<DateTime<Utc>>,
+    /// Every reported issue is fixed but the "resolved" event waits until
+    /// pending issues settle.
+    resolved_owed: bool,
 }
 
 impl EmitPolicy {
@@ -30,35 +42,67 @@ impl EmitPolicy {
             remind_after: (remind_after_hours > 0)
                 .then(|| chrono::Duration::hours(remind_after_hours.min(1 << 20) as i64)),
             known: BTreeSet::new(),
+            pending: BTreeMap::new(),
             last_emit: None,
+            resolved_owed: false,
         }
+    }
+
+    /// When the watch loop should audit again to confirm pending issues.
+    pub fn confirm_at(&self) -> Option<DateTime<Utc>> {
+        self.pending.values().min().map(|first| *first + SETTLE)
     }
 
     /// Feed one audit result; returns the event to send, if any.
     pub fn observe(&mut self, report: &AuditReport, now: DateTime<Utc>) -> Option<ThreatEvent> {
         let keys: BTreeSet<String> = report.issues.iter().map(|i| i.key()).collect();
-        if keys.is_empty() {
-            if self.known.is_empty() {
-                return None;
+
+        // Pending issues that went away were transient: forget them.
+        self.pending.retain(|k, _| keys.contains(k));
+        for k in &keys {
+            if !self.known.contains(k) {
+                self.pending.entry(k.clone()).or_insert(now);
             }
-            self.known.clear();
-            self.last_emit = None;
-            return Some(resolved_event(report, now));
         }
-        let new_count = keys.difference(&self.known).count();
-        self.known = keys;
+        let confirmed: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, first)| now - **first >= SETTLE)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &confirmed {
+            self.pending.remove(k);
+        }
+
+        let had_known = !self.known.is_empty();
+        self.known.retain(|k| keys.contains(k));
+        self.known.extend(confirmed.iter().cloned());
+
+        if self.known.is_empty() {
+            self.last_emit = None;
+            // Only a reported issue earns a "resolved" event; it waits while
+            // a new issue is pending, and is not lost if that one vanishes.
+            self.resolved_owed |= had_known;
+            if self.resolved_owed && self.pending.is_empty() {
+                self.resolved_owed = false;
+                return Some(resolved_event(report, now));
+            }
+            return None;
+        }
+        // A newly confirmed issue supersedes an owed "resolved".
+        self.resolved_owed = false;
         let remind_due = match (self.remind_after, self.last_emit) {
             (Some(every), Some(last)) => now - last >= every,
             _ => false,
         };
-        if new_count > 0 {
+        if !confirmed.is_empty() {
             self.last_emit = Some(now);
-            summary_event(report, new_count, "new", now)
+            summary_event(report, confirmed.len(), "new", now)
         } else if remind_due {
             self.last_emit = Some(now);
             summary_event(report, 0, "reminder", now)
         } else {
-            // Unchanged, or only some issues fixed: stay quiet.
+            // Unchanged, only pending changes, or some issues fixed: quiet.
             None
         }
     }

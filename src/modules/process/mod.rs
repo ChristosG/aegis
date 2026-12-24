@@ -701,21 +701,82 @@ fn logind_session_file_is_remote(content: &str) -> bool {
     content.lines().any(|l| l.trim() == "REMOTE=1")
 }
 
-/// True if `pid`'s audit session id maps to a logind session flagged remote.
-/// The audit session id is inherited and cannot be changed by non-root
-/// processes, so daemonizing does not shed it. Unknown/unset → false (the
-/// ancestor-chain check still applies).
+/// Audit session id of `pid` (inherited, and not changeable by an
+/// unprivileged process). None if unset or unreadable.
+fn audit_sid(pid: u32) -> Option<u32> {
+    let sid = std::fs::read_to_string(format!("/proc/{pid}/sessionid")).ok()?;
+    let sid = sid.trim();
+    if sid == AUDIT_SID_UNSET {
+        return None;
+    }
+    sid.parse().ok()
+}
+
+/// Contents of every logind session record (`/run/systemd/sessions/<id>`).
+fn logind_session_records() -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir("/run/systemd/sessions") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter(|e| !e.file_name().to_string_lossy().contains('.'))
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect()
+}
+
+/// Audit session id of a logind session's leader process. logind's own
+/// session ids need not equal audit session ids (they differ when logind
+/// numbers sessions itself), so sessions are matched through the leader.
+fn leader_audit_sid(record: &str) -> Option<u32> {
+    audit_sid(logind_field(record, "LEADER")?.parse().ok()?)
+}
+
+/// True if `pid` belongs to a remote (ssh) logind session: its audit
+/// session id is that of a remote session's leader. The audit session id
+/// is inherited and cannot be changed by non-root processes, so
+/// daemonizing does not shed it. Unknown/unset → false (the ancestor-chain
+/// check still applies).
 fn pid_in_remote_logind_session(pid: u32) -> bool {
-    let Ok(sid) = std::fs::read_to_string(format!("/proc/{}/sessionid", pid)) else {
+    // 1. cgroup: a process of a logind session lives in its
+    //    `session-<id>.scope` and cannot move itself out of it. This works
+    //    after the session's leader has exited.
+    if let Some(id) = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()
+        .as_deref()
+        .and_then(session_scope_id)
+    {
+        if std::fs::read_to_string(format!("/run/systemd/sessions/{id}"))
+            .is_ok_and(|c| logind_session_file_is_remote(&c))
+        {
+            return true;
+        }
+    }
+    let Some(sid) = audit_sid(pid) else {
         return false;
     };
-    let sid = sid.trim();
-    if sid.is_empty() || sid == AUDIT_SID_UNSET || !sid.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+    // 2. Systems where logind ids are audit ids: the direct record. On a
+    //    system where they differ this can over-match (fail closed: a
+    //    process loses protection, never gains it).
+    if std::fs::read_to_string(format!("/run/systemd/sessions/{sid}"))
+        .is_ok_and(|c| logind_session_file_is_remote(&c))
+    {
+        return true;
     }
-    std::fs::read_to_string(format!("/run/systemd/sessions/{}", sid))
-        .map(|c| logind_session_file_is_remote(&c))
-        .unwrap_or(false)
+    // 3. Any remote session whose leader carries this audit session.
+    logind_session_records()
+        .iter()
+        .filter(|r| logind_session_file_is_remote(r))
+        .any(|r| leader_audit_sid(r) == Some(sid))
+}
+
+/// The logind session id in a `/proc/<pid>/cgroup` text
+/// (`.../user-1000.slice/session-61.scope`), if any.
+fn session_scope_id(cgroup: &str) -> Option<&str> {
+    cgroup.lines().find_map(|l| {
+        l.rsplit('/').find_map(|seg| {
+            let id = seg.strip_prefix("session-")?.strip_suffix(".scope")?;
+            (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(id)
+        })
+    })
 }
 
 /// The nearest exe-verified interactive-session ancestor of `pid`, provided
@@ -741,6 +802,95 @@ where
         return None;
     }
     session
+}
+
+/// Value of `KEY=` in a logind session file.
+fn logind_field<'a>(content: &'a str, key: &str) -> Option<&'a str> {
+    content
+        .lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+}
+
+/// A logind session record that is the user's own seated, local, live
+/// desktop session (not ssh, not cron, not a background or greeter session).
+fn is_local_seat_session(content: &str, uid: u32) -> bool {
+    logind_field(content, "UID") == Some(uid.to_string().as_str())
+        && logind_field(content, "REMOTE") != Some("1")
+        && logind_field(content, "SEAT").is_some_and(|s| !s.is_empty())
+        && logind_field(content, "CLASS") == Some("user")
+        && matches!(logind_field(content, "STATE"), Some("active" | "online"))
+}
+
+/// A logind session record of `uid` that is remote (ssh), in any state: a
+/// closing session can still have running processes (nohup after logout).
+fn is_live_remote_session(content: &str, uid: u32) -> bool {
+    logind_field(content, "UID") == Some(uid.to_string().as_str())
+        && logind_field(content, "REMOTE") == Some("1")
+}
+
+/// Session ancestors a beacon cap never accepts: a detached multiplexer
+/// can be told to start programs from anywhere (`tmux -S sock new-window`
+/// over ssh, `tmux new -d` from cron), invisibly.
+fn is_multiplexer(session: &str) -> bool {
+    let s = session.to_lowercase();
+    s.starts_with("tmux") || s == "screen"
+}
+
+/// Audit session id of `uid`'s systemd user manager, which starts the
+/// desktop shell and terminal servers on systemd desktops (GNOME, KDE), so
+/// their processes carry its audit session rather than the seat's.
+fn user_manager_audit_sid(uid: u32) -> Option<u32> {
+    let procs = std::fs::read_to_string(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/init.scope/cgroup.procs"
+    ))
+    .ok()?;
+    let pid: u32 = procs.lines().next()?.trim().parse().ok()?;
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::metadata(format!("/proc/{pid}")).ok()?.uid() != uid {
+        return None;
+    }
+    audit_sid(pid)
+}
+
+/// Whether audit session `sid` of a `uid` process is part of that user's
+/// local desktop, given all logind records: the user is logged in at a
+/// local seat, has no live ssh session (which could drive the desktop over
+/// D-Bus), and `sid` is a local seat session's or the user manager's.
+fn sid_is_local_desktop(sid: u32, uid: u32, records: &[String], manager_sid: Option<u32>) -> bool {
+    if records.iter().any(|r| is_live_remote_session(r, uid)) {
+        return false;
+    }
+    let seats: Vec<&String> = records
+        .iter()
+        .filter(|r| is_local_seat_session(r, uid))
+        .collect();
+    !seats.is_empty()
+        && (manager_sid == Some(sid) || seats.iter().any(|r| leader_audit_sid(r) == Some(sid)))
+}
+
+/// The local interactive session (terminal, desktop shell) a live process
+/// runs under, for the network beacon detector's cap. Stricter than
+/// `protect_user_sessions`, because a beacon is long-lived and can be
+/// started remotely into the desktop:
+/// - login-user uid (root and system users never qualify);
+/// - its audit session belongs to the user's local desktop (cron and ssh
+///   logins get audit sessions of their own, which a process cannot
+///   change), and the user has no live ssh session right now;
+/// - an exe-verified session ancestor that is not tmux/screen, with no
+///   remote origin in the chain.
+pub(crate) fn local_session_of(pid: u32) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
+    let (min, max) = login_uid_range();
+    if !(min..=max).contains(&uid) {
+        return None;
+    }
+    let sid = audit_sid(pid)?;
+    let records = logind_session_records();
+    if !sid_is_local_desktop(sid, uid, &records, user_manager_audit_sid(uid)) {
+        return None;
+    }
+    find_session_ancestor(pid, read_proc_node).filter(|s| !is_multiplexer(s))
 }
 
 /// The nearest verified build-tool ancestor of `pid` (see
@@ -3006,5 +3156,114 @@ mod tests {
         assert!(!logind_session_file_is_remote(""));
         // Our own process: never panics, returns a bool.
         let _ = pid_in_remote_logind_session(std::process::id());
+    }
+}
+
+#[cfg(test)]
+mod beacon_session_tests {
+    use super::*;
+
+    const SEAT: &str = "UID=1000\nUSER=chris\nACTIVE=1\nSTATE=active\nREMOTE=0\nTYPE=x11\nCLASS=user\nSEAT=seat0\nSERVICE=gdm-password\n";
+
+    #[test]
+    fn only_the_users_own_seated_local_session_counts() {
+        assert!(is_local_seat_session(SEAT, 1000));
+        assert!(!is_local_seat_session(SEAT, 1001), "another user's seat");
+        let ssh = "UID=1000\nSTATE=active\nREMOTE=1\nREMOTE_HOST=127.0.0.1\nTYPE=tty\nCLASS=user\nSERVICE=sshd\n";
+        assert!(!is_local_seat_session(ssh, 1000));
+        assert!(!is_local_seat_session(
+            &SEAT.replace("SEAT=seat0", "SEAT="),
+            1000
+        ));
+        assert!(!is_local_seat_session(
+            &SEAT.replace("CLASS=user", "CLASS=greeter"),
+            1000
+        ));
+        assert!(!is_local_seat_session(
+            &SEAT.replace("CLASS=user", "CLASS=background"),
+            1000
+        ));
+        assert!(!is_local_seat_session(
+            &SEAT.replace("STATE=active", "STATE=closing"),
+            1000
+        ));
+        assert!(is_local_seat_session(
+            &SEAT.replace("STATE=active", "STATE=online"),
+            1000
+        ));
+        // A field name that merely starts with the key does not match.
+        assert!(!is_local_seat_session(
+            &SEAT.replace("UID=1000", "UIDX=1000"),
+            1000
+        ));
+    }
+
+    #[test]
+    fn live_ssh_sessions_are_recognised() {
+        let ssh = "UID=1000\nSTATE=active\nREMOTE=1\nSERVICE=sshd\n";
+        assert!(is_live_remote_session(ssh, 1000));
+        assert!(is_live_remote_session(
+            &ssh.replace("active", "online"),
+            1000
+        ));
+        // Logged out but processes left behind (nohup): still remote.
+        assert!(is_live_remote_session(
+            &ssh.replace("active", "closing"),
+            1000
+        ));
+        assert!(!is_live_remote_session(ssh, 1001));
+        assert!(!is_live_remote_session(SEAT, 1000));
+    }
+
+    #[test]
+    fn desktop_membership_by_audit_session() {
+        let seat = SEAT.to_string();
+        let ssh = "UID=1000\nSTATE=active\nREMOTE=1\nSERVICE=sshd\n".to_string();
+        // Desktop process carrying the user manager's audit session.
+        assert!(sid_is_local_desktop(1, 1000, &[seat.clone()], Some(1)));
+        // Some other audit session (cron, ssh, another login): no.
+        assert!(!sid_is_local_desktop(7, 1000, &[seat.clone()], Some(1)));
+        // Not logged in at the seat: no.
+        assert!(!sid_is_local_desktop(1, 1000, &[], Some(1)));
+        // A live ssh session of the same user turns it off.
+        assert!(!sid_is_local_desktop(
+            1,
+            1000,
+            &[seat.clone(), ssh.clone()],
+            Some(1)
+        ));
+        // Someone else's ssh session does not.
+        let other = ssh.replace("UID=1000", "UID=1001");
+        assert!(sid_is_local_desktop(1, 1000, &[seat, other], Some(1)));
+    }
+
+    #[test]
+    fn session_scope_from_cgroup() {
+        assert_eq!(
+            session_scope_id("0::/user.slice/user-1000.slice/session-61.scope\n"),
+            Some("61")
+        );
+        assert_eq!(
+            session_scope_id("0::/user.slice/user-1000.slice/session-c2.scope"),
+            Some("c2")
+        );
+        assert_eq!(
+            session_scope_id(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.gnome.Terminal.slice/vte-spawn-a.scope"
+            ),
+            None
+        );
+        assert_eq!(session_scope_id("0::/system.slice/cron.service"), None);
+        assert_eq!(session_scope_id("0::/x/session-../y.scope"), None);
+    }
+
+    #[test]
+    fn multiplexers_never_vouch() {
+        for s in ["tmux: server", "tmux", "screen", "SCREEN"] {
+            assert!(is_multiplexer(s), "{s}");
+        }
+        for s in ["gnome-terminal-", "kitty", "gnome-shell", "konsole"] {
+            assert!(!is_multiplexer(s), "{s}");
+        }
     }
 }
