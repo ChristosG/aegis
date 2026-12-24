@@ -13,6 +13,10 @@
 - Session-cap argument analysis, from the same review: path resolution stops at `/proc` and `/dev/fd`
   (`/dev/stdin` -> `/proc/self/...` would have been read as the daemon's own); `@/tmp/x` and `+/tmp/x`
   are recognised; `bash -s`, `deno eval`/`bun eval`, `repl` and `data:` URLs count as inline code.
+- The session cap's argument analysis is a heuristic, not a sandbox: a program already running as you
+  in your desktop session can still find spellings it does not parse (shell options taking values,
+  `deno run` sub-arguments). The cap only lowers such a beacon to Medium; it is still detected, logged
+  and shown on the dashboard. Turn the cap off with `c2_beacon_protect_user_sessions = false`.
 
  - 2026-12-24
 

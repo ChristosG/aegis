@@ -362,6 +362,17 @@ where
     out
 }
 
+/// A `data:` URL (code in the argument itself). URL schemes are
+/// case-insensitive and URL parsers drop tabs and newlines.
+fn carries_data_url(a: &str) -> bool {
+    let n: String = a
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    n.contains("data:")
+}
+
 /// Shells, which also read their script from stdin with `-s`.
 fn is_shell(exe: &str, cmdline: &[String]) -> bool {
     let shell = |p: &str| {
@@ -465,7 +476,7 @@ where
         }
         if args
             .iter()
-            .any(|a| (a.starts_with("--") && is_inline_code_option(a)) || a.contains("data:"))
+            .any(|a| (a.starts_with("--") && is_inline_code_option(a)) || carries_data_url(a))
         {
             return true;
         }
@@ -2397,6 +2408,14 @@ mod beacon_tier_tests {
         assert!(bad(&["deno", "eval", "fetch('x')"], Some("/home/u")));
         assert!(bad(
             &["node", "--import=data:text/javascript,1", "app.js"],
+            Some("/home/u")
+        ));
+        assert!(bad(
+            &["node", "--import=DATA:text/x,1", "a.js"],
+            Some("/home/u")
+        ));
+        assert!(bad(
+            &["node", "--import=da\tta:text/x,1", "a.js"],
             Some("/home/u")
         ));
         assert!(!bad(
