@@ -1,5 +1,5 @@
 Package: aegis
-Version: 4.3.6-1
+Version: 4.3.7-1
 Architecture: arm64
 Maintainer: ChristosG
 Installed-Size: 12482
@@ -10,18 +10,18 @@ Replaces: aegis-full
 Provides: aegis
 Priority: optional
 Section: admin
-Filename: pool/main/a/aegis/aegis_4.3.6-1_arm64.deb
-Size: 4208092
-SHA256: 45c17de7c44b3398dfccc4356e3fdaa175e9ad337f6f288a24c940866156219a
-SHA1: 1240ef6eeaa8dc19793bb4fe8e80f97e5928ea90
-MD5sum: 9a493a6c4369b43d5b81ddf9c2f9d05d
+Filename: pool/main/a/aegis/aegis_4.3.7-1_arm64.deb
+Size: 4212476
+SHA256: 2f7627b053c1751eba23a9e8843ada7276323f9efc257e8c673e9e310a8830dd
+SHA1: 978cdc8fd5183a8dc93d1b4ec58ba7a387a52f04
+MD5sum: c66ac2e59755309c06447662a23b1194
 Description: Linux Security Monitoring & Response Tool
  Aegis monitors your Linux server for network attacks, malware, brute-force
  attempts, file tampering, web exploits, and known-malicious IPs, then
  automatically blocks them. Single static binary.
 
 Package: aegis-full
-Version: 4.3.6-1
+Version: 4.3.7-1
 Architecture: arm64
 Maintainer: ChristosG
 Installed-Size: 14596
@@ -32,11 +32,11 @@ Replaces: aegis
 Provides: aegis
 Priority: optional
 Section: admin
-Filename: pool/main/a/aegis-full/aegis-full_4.3.6-1_arm64.deb
-Size: 4707176
-SHA256: 34a50cfbd3031a43dabf02eb912273fb0a0952f607ac2a3ea5bae509f5c52880
-SHA1: 39eb7f5be2a37d165c13929fc1e9b6a59c5088e5
-MD5sum: 2e03d3707643d8abd8e92c4c5dcd0ea1
+Filename: pool/main/a/aegis-full/aegis-full_4.3.7-1_arm64.deb
+Size: 4711008
+SHA256: 3a25210058a2f9e5ad3955028434e21a03b119f78708e3863ef676432055a6e4
+SHA1: eae9c40b390b6d04cae4ba3da2b944a2625ba1e8
+MD5sum: e9c3b17c2bdeea806e16720fcdf94bd8
 Description: Linux Security Monitoring & Response Tool
  Aegis with web dashboard. Monitors your Linux server for network attacks,
  malware, brute-force attempts, file tampering, web exploits, and
