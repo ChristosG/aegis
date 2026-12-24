@@ -304,55 +304,127 @@ fn save_tracks(path: &Path, tracks: &HashMap<BeaconKey, BeaconTrack>) {
 
 const DROP_DIRS: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/"];
 
-/// A drop directory appears in `text` as a path start: at the beginning or
-/// after a non-path character (space, quote, `=`, `:`), so `cd /tmp/x` and
-/// `--x='/dev/shm/a'` match but `/home/u/tmp/x` does not.
-fn mentions_drop_dir(text: &str) -> bool {
-    let path_char = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '~');
-    DROP_DIRS.iter().any(|d| {
-        let bare = d.trim_end_matches('/');
-        text.match_indices(bare).any(|(i, _)| {
-            let before_ok = text[..i].chars().next_back().is_none_or(|c| !path_char(c));
-            let after = text[i + bare.len()..].chars().next();
-            before_ok && after.is_none_or(|c| c == '/' || !path_char(c))
-        })
-    })
+fn in_drop_dir(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    DROP_DIRS
+        .iter()
+        .any(|d| s.starts_with(d) || s == d.trim_end_matches('/'))
 }
 
-/// True if a process's arguments or working directory point into a
-/// world-writable drop directory (`python3 /tmp/x.py`, `node /dev/shm/a`,
-/// `sh -c 'cd /tmp && ./x'`, `python3 ../../tmp/x.py`, a symlink into /tmp).
-/// The interpreter is trusted, the payload is not. `resolve` canonicalizes a
-/// path (symlinks, `..`); argv[0] is the exe check's job.
-fn references_drop_dir<R>(cmdline: &[String], cwd: Option<&str>, resolve: R) -> bool
+/// Resolve `path` (absolute) the way the process sees it: `.` and `..`
+/// applied as walked, and each existing symlink followed via `read_link`
+/// (which maps a logical path to the link target, or None). The target need
+/// not exist. Never expands `/proc/<pid>/root` itself: the daemon runs with
+/// PrivateTmp, so its own `/tmp` is not the process's.
+fn resolve_like_process<L>(path: &Path, read_link: L) -> PathBuf
 where
-    R: Fn(&Path) -> Option<PathBuf>,
+    L: Fn(&Path) -> Option<PathBuf>,
 {
-    let in_drop = |p: &Path| {
-        let s = p.to_string_lossy();
-        DROP_DIRS
-            .iter()
-            .any(|d| s.starts_with(d) || s == d.trim_end_matches('/'))
-    };
-    if cwd.is_some_and(|c| in_drop(Path::new(c))) {
+    use std::path::Component;
+    let mut todo: Vec<std::ffi::OsString> = path
+        .components()
+        .rev()
+        .filter_map(|c| match c {
+            Component::Normal(x) => Some(x.to_os_string()),
+            Component::ParentDir => Some("..".into()),
+            _ => None,
+        })
+        .collect();
+    let mut out = PathBuf::from("/");
+    let mut hops = 0;
+    while let Some(c) = todo.pop() {
+        if c == ".." {
+            out.pop();
+            continue;
+        }
+        let candidate = out.join(&c);
+        match read_link(&candidate) {
+            Some(target) if hops < 40 => {
+                hops += 1;
+                if target.is_absolute() {
+                    out = PathBuf::from("/");
+                }
+                for t in target.components().rev() {
+                    match t {
+                        Component::Normal(x) => todo.push(x.to_os_string()),
+                        Component::ParentDir => todo.push("..".into()),
+                        _ => {}
+                    }
+                }
+            }
+            _ => out = candidate,
+        }
+    }
+    out
+}
+
+/// Interpreters whose inline code (`-c`, `-e`, `--eval`) cannot be checked.
+fn is_interpreter(exe: &str) -> bool {
+    let base = exe.rsplit('/').next().unwrap_or(exe).to_lowercase();
+    [
+        "python", "node", "deno", "bun", "perl", "ruby", "php", "lua", "pwsh",
+    ]
+    .iter()
+    .any(|p| base.starts_with(p))
+        || matches!(
+            base.as_str(),
+            "sh" | "bash" | "dash" | "zsh" | "fish" | "ksh" | "nodejs"
+        )
+}
+
+/// True if the process's payload is untrusted: its working directory, or any
+/// path-like token of its arguments, resolves into a world-writable drop
+/// directory (`python3 /tmp/x.py`, `../../tmp/x.py`, a symlink into /tmp,
+/// `sh -c 'cd //tmp && ./x'`, `-I/dev/shm/m`), or an interpreter runs
+/// inline code. argv[0] is the exe check's job.
+fn payload_untrusted<L>(exe: &str, cmdline: &[String], cwd: Option<&str>, read_link: L) -> bool
+where
+    L: Fn(&Path) -> Option<PathBuf>,
+{
+    let cwd_path = cwd.map(|c| resolve_like_process(Path::new(c), &read_link));
+    if cwd_path.as_deref().is_some_and(in_drop_dir) {
         return true;
     }
-    cmdline.iter().skip(1).any(|a| {
-        if mentions_drop_dir(a) {
+    let args = cmdline.get(1..).unwrap_or_default();
+    if is_interpreter(exe) || cmdline.first().is_some_and(|a0| is_interpreter(a0)) {
+        let inline = args.iter().take_while(|a| a.starts_with('-')).any(|a| {
+            matches!(a.as_str(), "--eval" | "--print" | "--command")
+                || (!a.starts_with("--")
+                    && a[1..]
+                        .chars()
+                        .any(|c| matches!(c, 'c' | 'e' | 'E' | 'p' | 'r')))
+        });
+        if inline {
             return true;
         }
-        let value = a.rsplit_once('=').map_or(a.as_str(), |(_, v)| v);
-        [a.as_str(), value].iter().any(|cand| {
-            if cand.is_empty() || cand.starts_with('-') {
-                return false;
-            }
-            let path = match cwd {
-                Some(c) if !cand.starts_with('/') => Path::new(c).join(cand),
-                _ => PathBuf::from(cand),
+    }
+    let sep = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '=' | ':' | ';' | '&' | '|' | '(' | ')' | ',' | '`' | '<' | '>'
+            )
+    };
+    args.iter()
+        .flat_map(|a| a.split(sep))
+        .take(512)
+        .filter(|t| !t.is_empty())
+        .any(|t| {
+            // Attached short-option values: -I/tmp/x, -r./x.
+            let t = match t.strip_prefix('-') {
+                Some(rest) => match rest.find(['/', '.']) {
+                    Some(i) => &rest[i..],
+                    None => return false,
+                },
+                None => t,
             };
-            resolve(&path).is_some_and(|r| in_drop(&r))
+            let path = match (&cwd_path, t.starts_with('/')) {
+                (_, true) => PathBuf::from(t),
+                (Some(c), false) => c.join(t),
+                (None, false) => return false,
+            };
+            in_drop_dir(&resolve_like_process(&path, &read_link))
         })
-    })
 }
 
 /// Session the process `pid` (running `exe`) vouches with, or None.
@@ -369,16 +441,11 @@ fn sample_session(pid: u32, exe: &str) -> Option<String> {
     let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
-    // As root: resolve through the process's own root (containers, chroots).
-    let root = format!("/proc/{pid}/root");
-    let resolve = |p: &Path| {
-        let inside = Path::new(&root).join(p.strip_prefix("/").unwrap_or(p));
-        std::fs::canonicalize(inside)
-            .ok()
-            .and_then(|r| r.strip_prefix(&root).ok().map(|x| Path::new("/").join(x)))
-            .or_else(|| std::fs::canonicalize(p).ok())
-    };
-    if references_drop_dir(&cmdline, cwd.as_deref(), resolve) {
+    // Links are read through the process's root, kept as a path prefix so
+    // the kernel walks the process's mount namespace for every lookup.
+    let root = PathBuf::from(format!("/proc/{pid}/root"));
+    let read_link = |p: &Path| std::fs::read_link(root.join(p.strip_prefix("/").unwrap_or(p))).ok();
+    if payload_untrusted(exe, &cmdline, cwd.as_deref(), read_link) {
         return None;
     }
     crate::modules::process::local_session_of(pid)
@@ -419,8 +486,13 @@ impl NetworkModule {
             .entries
             .iter()
             .filter_map(|(k, d)| {
+                // A saved track counts only if it saw the newest sample;
+                // otherwise (crash between the two saves) the samples are of
+                // unknown origin.
+                let newest = *d.back()?;
                 let t = saved
                     .remove(k)
+                    .filter(|t| (newest - t.last_sample).num_seconds().abs() <= 2)
                     .or_else(|| BeaconTrack::from_samples(d, max_gap))?;
                 Some((k.clone(), t))
             })
@@ -1992,6 +2064,29 @@ mod beacon_tier_tests {
     }
 
     #[test]
+    fn a_stale_saved_track_is_not_trusted() {
+        // Tracks saved, then a newer sample saved to the history only (crash
+        // between the two writes): the old track must not vouch for it.
+        let d = dir("stale");
+        let k = key("/home/u/bin/agent");
+        {
+            let m = NetworkModule::new_with_data_dir(NetworkConfig::default(), d.clone());
+            put(&m, &k, 30, 90, Some("gnome-terminal-"));
+            scan(&m);
+        }
+        let hp = beacon_history::history_file_path(&d);
+        let mut h = BeaconHistory::load_or_default(&hp, 100, 40, 3600);
+        h.entries
+            .get_mut(&k)
+            .unwrap()
+            .push_back(Utc::now() + CDur::seconds(60));
+        h.save(&hp);
+        let m = NetworkModule::new_with_data_dir(NetworkConfig::default(), d);
+        let t = m.beacon_tracks.lock().unwrap().get(&k).cloned().unwrap();
+        assert!(t.session.is_none() && t.last_nonlocal.is_some(), "{t:?}");
+    }
+
+    #[test]
     fn cap_can_be_turned_off() {
         let mut cfg = NetworkConfig::default();
         cfg.c2_beacon_protect_user_sessions = false;
@@ -2023,63 +2118,80 @@ mod beacon_tier_tests {
             assert!(!exe_never_protected(exe), "{exe}");
         }
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        // Lexical resolver standing in for canonicalize (no filesystem).
-        let lex = |p: &Path| {
-            let mut out = PathBuf::from("/");
-            for c in p.components() {
-                match c {
-                    std::path::Component::ParentDir => {
-                        out.pop();
-                    }
-                    std::path::Component::Normal(x) => out.push(x),
-                    _ => {}
-                }
-            }
-            Some(out)
+        let none = |_: &Path| None;
+        let bad = |a: &[&str], cwd: Option<&str>| payload_untrusted(a[0], &v(a), cwd, none);
+        assert!(bad(&["python3", "/tmp/x.py"], None));
+        assert!(bad(&["node", "--require=/dev/shm/a.js", "app.js"], None));
+        assert!(bad(&["python3", "x.py"], Some("/var/tmp/w")));
+        assert!(bad(&["sh"], Some("/tmp")));
+        assert!(bad(&["tool", "cd //tmp && ./x"], Some("/home/u")));
+        assert!(bad(&["tool", "/./tmp/./x"], None));
+        assert!(bad(&["python3", "../../tmp/x.py"], Some("/home/u")));
+        assert!(bad(&["python3", "./x/../../../var/tmp/y"], Some("/home/u")));
+        assert!(bad(&["gcc", "-I/dev/shm/m", "a.c"], Some("/home/u")));
+        assert!(bad(&["tool", "--x='/tmp/y'"], None));
+        // Inline code in an interpreter: nothing to check.
+        assert!(bad(&["python3", "-c", "import socket"], Some("/home/u")));
+        assert!(bad(&["node", "-e", "fetch('x')"], Some("/home/u")));
+        assert!(bad(&["bash", "-lc", "curl x"], Some("/home/u")));
+        assert!(bad(&["perl", "-E", "1"], Some("/home/u")));
+        assert!(bad(&["node", "--eval", "1"], Some("/home/u")));
+        // Symlinks, resolved as the process sees them (the target need not
+        // exist for the daemon).
+        let links = |p: &Path| match p.to_str()? {
+            "/home/u/run.py" => Some(PathBuf::from("/tmp/real.py")),
+            "/home/u/l" => Some(PathBuf::from("../../var/tmp")),
+            "/home/u/proj" => Some(PathBuf::from("/srv/proj")),
+            _ => None,
         };
-        let drop = |a: &[&str], cwd: Option<&str>| references_drop_dir(&v(a), cwd, lex);
-        assert!(drop(&["python3", "/tmp/x.py"], None));
-        assert!(drop(&["node", "--require=/dev/shm/a.js", "app.js"], None));
-        assert!(drop(&["python3", "x.py"], Some("/var/tmp/w")));
-        assert!(drop(&["sh"], Some("/tmp")));
-        assert!(drop(&["sh", "-c", "cd /tmp && ./x"], Some("/home/u")));
-        assert!(drop(
-            &["python3", "-c", "exec(open('/dev/shm/p').read())"],
-            None
-        ));
-        assert!(drop(&["python3", "../../tmp/x.py"], Some("/home/u")));
-        assert!(drop(
-            &["python3", "./x/../../../var/tmp/y"],
-            Some("/home/u")
-        ));
-        // A symlink into /tmp, resolved by the resolver.
-        let link = |p: &Path| {
-            Some(if p == Path::new("/home/u/run.py") {
-                PathBuf::from("/tmp/real.py")
-            } else {
-                p.to_path_buf()
-            })
-        };
-        assert!(references_drop_dir(
+        assert!(payload_untrusted(
+            "python3",
             &v(&["python3", "run.py"]),
             Some("/home/u"),
-            link
+            links
         ));
+        assert!(payload_untrusted(
+            "python3",
+            &v(&["python3", "l/x.py"]),
+            Some("/home/u"),
+            links
+        ));
+        assert!(payload_untrusted("x", &v(&["x"]), Some("/home/u/l"), links));
+        assert!(!payload_untrusted(
+            "python3",
+            &v(&["python3", "proj/x.py"]),
+            Some("/home/u"),
+            links
+        ));
+        // Legitimate.
         assert!(
-            !drop(&["/tmp/bin/x"], Some("/home/u")),
+            !bad(&["/tmp/bin/x"], Some("/home/u")),
             "argv0 is the exe check's job"
         );
-        assert!(!drop(
+        assert!(!bad(
             &["claude", "-p", "--model", "claude-sonnet-5-5"],
             Some("/home/u/proj")
         ));
-        assert!(!drop(&["node", "/home/u/tmp/x.js"], None));
-        assert!(!drop(&["python3", "tmp/x.py"], Some("/home/u")));
-        assert!(!drop(&["tool", "--out=/home/u/tmpdir/x"], None));
-        assert!(mentions_drop_dir("/tmp"));
-        assert!(mentions_drop_dir("x='/tmp/y'"));
-        assert!(!mentions_drop_dir("/home/u/tmp/y"));
-        assert!(!mentions_drop_dir("/tmpfoo/y"));
+        assert!(!bad(&["node", "/home/u/tmp/x.js"], None));
+        assert!(!bad(&["python3", "tmp/x.py"], Some("/home/u")));
+        assert!(!bad(&["tool", "--out=/home/u/tmpdir/x"], None));
+        assert!(!bad(&["python3", "-u", "server.py"], Some("/home/u/mcp")));
+        assert!(!bad(
+            &[
+                "node",
+                "/home/u/.npm/_npx/a/node_modules/.bin/mcp",
+                "--port",
+                "0"
+            ],
+            Some("/home/u")
+        ));
+        // Resolution itself.
+        assert_eq!(
+            resolve_like_process(Path::new("/a/../../b/./c"), none),
+            PathBuf::from("/b/c")
+        );
+        let loop_ = |p: &Path| (p == Path::new("/x")).then(|| PathBuf::from("/x"));
+        let _ = resolve_like_process(Path::new("/x/y"), loop_); // terminates
     }
 
     #[test]

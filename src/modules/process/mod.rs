@@ -753,15 +753,13 @@ fn pid_in_remote_logind_session(pid: u32) -> bool {
     let Some(sid) = audit_sid(pid) else {
         return false;
     };
-    // 2. Systems where logind ids are audit ids: the direct record, if its
-    //    leader (when still readable) agrees.
-    if let Ok(c) = std::fs::read_to_string(format!("/run/systemd/sessions/{sid}")) {
-        let leader_ok = logind_field(&c, "LEADER")
-            .and_then(|l| l.parse::<u32>().ok())
-            .is_none_or(|l| audit_sid(l).is_none_or(|ls| ls == sid));
-        if logind_session_file_is_remote(&c) && leader_ok {
-            return true;
-        }
+    // 2. Systems where logind ids are audit ids: the direct record. On a
+    //    system where they differ this can over-match (fail closed: a
+    //    process loses protection, never gains it).
+    if std::fs::read_to_string(format!("/run/systemd/sessions/{sid}"))
+        .is_ok_and(|c| logind_session_file_is_remote(&c))
+    {
+        return true;
     }
     // 3. Any remote session whose leader carries this audit session.
     logind_session_records()

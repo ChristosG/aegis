@@ -17,7 +17,9 @@
   included). The process must carry the audit session of your local desktop (cron jobs and SSH logins get
   their own, which a program cannot change), descend from an exe-verified terminal or desktop shell that
   is not tmux/screen, and not run from or point its arguments/working directory into /tmp, /var/tmp or
-  /dev/shm. Root, deleted executables and anything detached from the session (cron, systemd units,
+  /dev/shm (paths resolved through the process's own view of the filesystem, symlinks and `..`
+  included; Aegis's own /tmp is private). Interpreters running inline code (`-c`, `-e`, `--eval`) are
+  never capped. Root, deleted executables and anything detached from the session (cron, systemd units,
   autostart, daemonized backdoors) are never capped. The cap is off while you have an SSH session (even
   one that is closing with processes left behind), since that login could start programs inside the
   desktop. Every socket of a connection must qualify, and one sample from outside a session lifts the
