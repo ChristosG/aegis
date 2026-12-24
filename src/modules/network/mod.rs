@@ -3,7 +3,7 @@ mod beacon_history;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -338,6 +338,10 @@ where
             continue;
         }
         let candidate = out.join(&c);
+        if unjudgeable(&candidate) {
+            // Links under /proc (self, fd/N) would be read as the daemon's.
+            return candidate;
+        }
         match read_link(&candidate) {
             Some(target) if hops < 40 => {
                 hops += 1;
@@ -356,6 +360,17 @@ where
         }
     }
     out
+}
+
+/// Shells, which also read their script from stdin with `-s`.
+fn is_shell(exe: &str, cmdline: &[String]) -> bool {
+    let shell = |p: &str| {
+        matches!(
+            p.rsplit('/').next().unwrap_or(p),
+            "sh" | "bash" | "dash" | "zsh" | "fish" | "ksh"
+        )
+    };
+    shell(exe) || cmdline.first().is_some_and(|a| shell(a))
 }
 
 /// Interpreters whose inline code (`-c`, `-e`, `--eval`) cannot be checked.
@@ -384,14 +399,19 @@ const MAX_ARG_TOKENS: usize = 512;
 
 /// Inline-code options of interpreters, in any spelling we can name.
 fn is_inline_code_option(a: &str) -> bool {
+    // Arguments are attacker-controlled text: no byte-offset slicing here.
+    let Some(rest) = a.strip_prefix('-') else {
+        return false;
+    };
     let l = a.to_lowercase();
     let long = l.split_once('=').map_or(l.as_str(), |(k, _)| k);
     matches!(
         long,
         "--eval" | "--print" | "--command" | "-command" | "--exec" | "-encodedcommand"
-    ) || (!l.starts_with("--")
-        && l.len() > 1
-        && l[1..].chars().any(|c| matches!(c, 'c' | 'e' | 'p' | 'r')))
+    ) || (!rest.starts_with('-')
+        && rest
+            .chars()
+            .any(|c| matches!(c.to_ascii_lowercase(), 'c' | 'e' | 'p' | 'r')))
 }
 
 /// True if the process's payload is untrusted: its working directory, or any
@@ -427,7 +447,10 @@ where
                 operand = Some(a);
                 break;
             }
-            if is_inline_code_option(a) {
+            let shell_stdin = is_shell(exe, cmdline)
+                && a.strip_prefix('-')
+                    .is_some_and(|f| !f.starts_with('-') && f.contains('s'));
+            if is_inline_code_option(a) || shell_stdin {
                 return true;
             }
             if a == "-m" {
@@ -435,20 +458,20 @@ where
                 break;
             }
         }
-        match operand {
-            None => return true,                // REPL or script on stdin
-            Some(o) if o == "-" => return true, // explicit stdin
+        match operand.map(String::as_str) {
+            // REPL, script on stdin, or an eval subcommand (deno/bun eval).
+            None | Some("-" | "eval" | "repl") => return true,
             Some(_) => {}
         }
         if args
             .iter()
-            .any(|a| is_inline_code_option(a) && a.starts_with("--"))
+            .any(|a| (a.starts_with("--") && is_inline_code_option(a)) || a.contains("data:"))
         {
             return true;
         }
     }
 
-    let path_char = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '~' | '+' | '@');
+    let path_char = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '~');
     let sep = |c: char| {
         c.is_whitespace()
             || matches!(
@@ -1013,7 +1036,10 @@ impl NetworkModule {
         // -------------------------------------------------------------------
         let current_keys: HashSet<BeaconKey> = current.keys().cloned().collect();
         let new_keys: Vec<BeaconKey> = {
-            let last_seen = self.last_seen_keys.lock().unwrap();
+            let last_seen = self
+                .last_seen_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             current_keys
                 .iter()
                 .filter(|k| !last_seen.contains(*k))
@@ -1025,7 +1051,10 @@ impl NetworkModule {
         // Step 3-4: record samples for new keys, prune stale entries.
         // -------------------------------------------------------------------
         {
-            let mut history = self.beacon_history.lock().unwrap();
+            let mut history = self
+                .beacon_history
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             for key in &new_keys {
                 history.record_sample(key.clone());
             }
@@ -1033,7 +1062,10 @@ impl NetworkModule {
         }
         {
             let now = chrono::Utc::now();
-            let mut tracks = self.beacon_tracks.lock().unwrap();
+            let mut tracks = self
+                .beacon_tracks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             for key in &new_keys {
                 // Local only if EVERY socket of the key resolves to a process
                 // that is in a local session.
@@ -1058,15 +1090,18 @@ impl NetworkModule {
         }
         {
             // Forget per-key state for keys that left the history window.
-            let history = self.beacon_history.lock().unwrap();
+            let history = self
+                .beacon_history
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let live: HashSet<&BeaconKey> = history.keys().collect();
             self.beacon_tracks
                 .lock()
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .retain(|k, _| live.contains(k));
             self.beacon_reported
                 .lock()
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .retain(|k, _| live.contains(k));
         }
 
@@ -1081,7 +1116,10 @@ impl NetworkModule {
             chrono::DateTime<chrono::Utc>,
         );
         let candidates: Vec<Candidate> = {
-            let history = self.beacon_history.lock().unwrap();
+            let history = self
+                .beacon_history
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             history
                 .keys()
                 .filter_map(|k| {
@@ -1102,7 +1140,10 @@ impl NetworkModule {
             }
 
             let (since, session) = {
-                let tracks = self.beacon_tracks.lock().unwrap();
+                let tracks = self
+                    .beacon_tracks
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 let t = tracks.get(&key);
                 let session = t
                     .filter(|_| self.config.c2_beacon_protect_user_sessions)
@@ -1121,7 +1162,10 @@ impl NetworkModule {
                 evidence
             };
             {
-                let mut reported = self.beacon_reported.lock().unwrap();
+                let mut reported = self
+                    .beacon_reported
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 if reported.get(&key).is_some_and(|s| *s >= severity) {
                     continue; // already reported at this level
                 }
@@ -1231,16 +1275,25 @@ impl NetworkModule {
         // Step 6: update last_seen and persist history.
         // -------------------------------------------------------------------
         {
-            let mut last_seen = self.last_seen_keys.lock().unwrap();
+            let mut last_seen = self
+                .last_seen_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             *last_seen = current_keys;
         }
         {
-            let history = self.beacon_history.lock().unwrap();
+            let history = self
+                .beacon_history
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             history.save(&history_file_path(&self.data_dir));
         }
         save_tracks(
             &tracks_file_path(&self.data_dir),
-            &self.beacon_tracks.lock().unwrap(),
+            &self
+                .beacon_tracks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
         );
 
         threats
@@ -2156,6 +2209,42 @@ mod beacon_tier_tests {
     }
 
     #[test]
+    fn argument_analysis_never_panics() {
+        // Every 1-3 char string over separators, slashes, dashes and
+        // multi-byte characters, as argument and as working directory, for
+        // an interpreter, a shell and a plain program.
+        let alphabet = [
+            '-', '/', '.', '@', '=', 'e', 's', ' ', 'é', 'Σ', '\u{FFFD}', '日',
+        ];
+        let mut strings = vec![String::new()];
+        for _ in 0..3 {
+            let prev = strings.clone();
+            for p in &prev {
+                for c in alphabet {
+                    strings.push(format!("{p}{c}"));
+                }
+            }
+        }
+        strings.sort();
+        strings.dedup();
+        let none = |_: &Path| None;
+        for exe in ["python3", "bash", "tool"] {
+            for a in &strings {
+                let cmd = vec![
+                    exe.to_string(),
+                    a.clone(),
+                    format!("-{a}"),
+                    format!("--{a}"),
+                ];
+                let _ = payload_untrusted(exe, &cmd, Some("/home/u"), none);
+                let _ = payload_untrusted(exe, &cmd, Some(a), none);
+                let _ = is_inline_code_option(a);
+                let _ = resolve_like_process(Path::new(a), none);
+            }
+        }
+    }
+
+    #[test]
     fn cap_can_be_turned_off() {
         let mut cfg = NetworkConfig::default();
         cfg.c2_beacon_protect_user_sessions = false;
@@ -2301,6 +2390,51 @@ mod beacon_tier_tests {
             ]),
             Some("/mnt/data/proj"),
             none
+        ));
+        // Regressions from the 4.3.6 review.
+        assert!(bad(&["tool", "@/tmp/args"], Some("/home/u")));
+        assert!(bad(&["bash", "-s", "arg"], Some("/home/u")));
+        assert!(bad(&["deno", "eval", "fetch('x')"], Some("/home/u")));
+        assert!(bad(
+            &["node", "--import=data:text/javascript,1", "app.js"],
+            Some("/home/u")
+        ));
+        assert!(!bad(
+            &["bash", "--posix", "/home/u/run.sh"],
+            Some("/home/u")
+        ));
+        assert!(
+            !bad(&["python3", "-s", "/home/u/x.py"], Some("/home/u")),
+            "-s is only stdin for shells"
+        );
+        // /dev/stdin -> /proc/self/fd/0 must not be followed as the daemon.
+        let stdin_links = |p: &Path| match p.to_str()? {
+            "/dev/stdin" => Some(PathBuf::from("/proc/self/fd/0")),
+            "/proc/self" => Some(PathBuf::from("4242")),
+            "/proc/4242/fd/0" => Some(PathBuf::from("/dev/null")),
+            "/home/u/s" => Some(PathBuf::from("/dev/stdin")),
+            _ => None,
+        };
+        assert!(payload_untrusted(
+            "python3",
+            &v(&["python3", "/dev/stdin"]),
+            Some("/home/u"),
+            stdin_links
+        ));
+        assert!(payload_untrusted(
+            "python3",
+            &v(&["python3", "s"]),
+            Some("/home/u"),
+            stdin_links
+        ));
+        // Non-ASCII arguments (a Greek file name crashed the scan in 4.3.6).
+        assert!(!bad(
+            &["python3", "/home/u/Ελληνικά.py", "Αθήνα"],
+            Some("/home/u/έργο")
+        ));
+        assert!(!bad(
+            &["node", "/home/u/x.js", "é", "日本"],
+            Some("/home/u")
         ));
         // Resolution itself.
         assert_eq!(
