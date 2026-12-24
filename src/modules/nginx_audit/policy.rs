@@ -30,6 +30,9 @@ pub struct EmitPolicy {
     pending: BTreeMap<String, DateTime<Utc>>,
     /// When the last issue event (new or reminder) was sent.
     last_emit: Option<DateTime<Utc>>,
+    /// Every reported issue is fixed but the "resolved" event waits until
+    /// pending issues settle.
+    resolved_owed: bool,
 }
 
 impl EmitPolicy {
@@ -41,6 +44,7 @@ impl EmitPolicy {
             known: BTreeSet::new(),
             pending: BTreeMap::new(),
             last_emit: None,
+            resolved_owed: false,
         }
     }
 
@@ -76,9 +80,17 @@ impl EmitPolicy {
 
         if self.known.is_empty() {
             self.last_emit = None;
-            // Only a reported issue earns a "resolved" event.
-            return (had_known && self.pending.is_empty()).then(|| resolved_event(report, now));
+            // Only a reported issue earns a "resolved" event; it waits while
+            // a new issue is pending, and is not lost if that one vanishes.
+            self.resolved_owed |= had_known;
+            if self.resolved_owed && self.pending.is_empty() {
+                self.resolved_owed = false;
+                return Some(resolved_event(report, now));
+            }
+            return None;
         }
+        // A newly confirmed issue supersedes an owed "resolved".
+        self.resolved_owed = false;
         let remind_due = match (self.remind_after, self.last_emit) {
             (Some(every), Some(last)) => now - last >= every,
             _ => false,

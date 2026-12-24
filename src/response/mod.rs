@@ -1029,7 +1029,10 @@ impl ResponseEngine {
         }
 
         // GeoIP: if an event has a source IP from a blocked country, escalate to Block.
-        if let Some(ref geoip) = self.geoip {
+        // Not for events capped because they come from the user's own local
+        // session: those are promised alert, never block.
+        let session_capped = event.details.contains_key("protected_user_session");
+        if let Some(geoip) = self.geoip.as_ref().filter(|_| !session_capped) {
             if let Some(source_ip) = event.source_ip {
                 if let Some(_country) = geoip.should_block(&source_ip) {
                     return ResponseAction::Block;

@@ -1156,9 +1156,13 @@ impl TrustOutcome {
 }
 
 /// Compute a deduplication fingerprint for a threat event.
-/// Format: "threat_type|source_ip|target"
+/// Format: "threat_type|source_ip|target", plus "|local_exe|severity" for
+/// C2 beacons: the detector reports a beacon once per level itself, so an
+/// escalation (Medium -> High -> Critical) must not be swallowed, and a
+/// beacon from one program must not hide another program's beacon to the
+/// same endpoint.
 fn threat_fingerprint(threat: &ThreatEvent) -> String {
-    format!(
+    let base = format!(
         "{}|{}|{}",
         threat.threat_type,
         threat
@@ -1166,7 +1170,13 @@ fn threat_fingerprint(threat: &ThreatEvent) -> String {
             .map(|ip| ip.to_string())
             .unwrap_or_default(),
         threat.target.as_deref().unwrap_or("")
-    )
+    );
+    if threat.threat_type == crate::core::threat::ThreatType::C2Beacon {
+        let exe = threat.details.get("local_exe").map_or("", String::as_str);
+        format!("{base}|{exe}|{}", threat.severity)
+    } else {
+        base
+    }
 }
 
 /// Spawn the periodic (10 s) nginx blocklist sync task. File IO and the
@@ -1300,6 +1310,38 @@ fn spawn_cloudflare_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beacon_fingerprint_separates_programs_and_levels() {
+        use crate::core::threat::{ThreatSeverity, ThreatType};
+        let ev = |exe: &str, sev: ThreatSeverity| {
+            ThreatEvent::new(ThreatType::C2Beacon, "network", "beacon")
+                .with_source_ip("66.33.60.35".parse().unwrap())
+                .with_target("66.33.60.35:443")
+                .with_detail("local_exe", exe)
+                .with_severity(sev)
+        };
+        let a = threat_fingerprint(&ev("/usr/bin/a", ThreatSeverity::Medium));
+        assert_eq!(
+            a,
+            threat_fingerprint(&ev("/usr/bin/a", ThreatSeverity::Medium))
+        );
+        // An escalation is a new event to the duplicate filter ...
+        assert_ne!(
+            a,
+            threat_fingerprint(&ev("/usr/bin/a", ThreatSeverity::High))
+        );
+        // ... and so is another program beaconing to the same endpoint.
+        assert_ne!(a, threat_fingerprint(&ev("/tmp/b", ThreatSeverity::Medium)));
+        // Other types keep the old format.
+        let other = ThreatEvent::new(ThreatType::PortScan, "network", "x")
+            .with_target("t")
+            .with_severity(ThreatSeverity::High);
+        assert_eq!(
+            threat_fingerprint(&other),
+            "Port Scan||t".replace("Port Scan", &ThreatType::PortScan.to_string())
+        );
+    }
 
     /// Helper: create a config with an empty temp data dir so tests don't
     /// load real threat/block data from ~/.aegis.

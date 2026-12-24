@@ -722,6 +722,27 @@ fn policy_transient_issue_is_never_reported() {
 }
 
 #[test]
+fn policy_resolved_is_not_lost_behind_a_transient_issue() {
+    let t0 = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 24, 12, 0, 0)
+        .unwrap();
+    let s = chrono::Duration::seconds;
+    let mut p = EmitPolicy::new(24);
+    let a = vec![issue(IssueKind::RealIpMissing, "a.example", 1)];
+    let b = vec![issue(IssueKind::RealIpMissing, "b.example", 1)];
+    assert!(p.observe(&report(a.clone()), t0).is_none());
+    assert!(p.observe(&report(a), t0 + SETTLE).is_some());
+    // A fixed while transient B appears: "resolved" waits ...
+    assert!(p.observe(&report(b), t0 + SETTLE + s(60)).is_none());
+    // ... and comes once B is gone.
+    let done = p
+        .observe(&report(vec![]), t0 + SETTLE + s(120))
+        .expect("resolved");
+    assert_eq!(done.details["notice"], "resolved");
+    assert!(p.observe(&report(vec![]), t0 + SETTLE + s(180)).is_none());
+}
+
+#[test]
 fn policy_reminders_can_be_disabled() {
     let t0 = chrono::Utc
         .with_ymd_and_hms(2026, 12, 20, 12, 0, 0)

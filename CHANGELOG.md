@@ -13,11 +13,24 @@
   samples needed, nothing slower than one connection every 75 s could be detected, which missed most
   real implants (1–15 min check-ins) while catching chatty developer tools.
 - New `[network] c2_beacon_protect_user_sessions` (default on): beacons from programs running in your own
-  local terminal or desktop session are capped at Medium and routed to alert, never block. Same session
-  rules as `[process] protect_user_sessions`: the session ancestor is checked against its executable, and
-  SSH sessions, root, programs in /tmp, /var/tmp or /dev/shm, deleted executables, and anything that
-  detached from the session (cron, systemd units, autostart, daemonized backdoors) are never capped. One
-  sample from outside a session lifts the cap for that connection.
+  local terminal or desktop session are capped at Medium and routed to alert (never block, GeoIP
+  included). The process must carry the audit session of your local desktop (cron jobs and SSH logins get
+  their own, which a program cannot change), descend from an exe-verified terminal or desktop shell that
+  is not tmux/screen, and not run from or point its arguments/working directory into /tmp, /var/tmp or
+  /dev/shm. Root, deleted executables and anything detached from the session (cron, systemd units,
+  autostart, daemonized backdoors) are never capped. The cap is off while you have a live SSH session,
+  since that login could start programs inside the desktop. Every socket of a connection must qualify;
+  one sample from outside a session lifts the cap until it leaves the window, and samples from before a
+  restart count as outside.
+
+### Security
+- `protect_user_sessions` (4.3.4) checked for an SSH origin by opening `/run/systemd/sessions/<audit
+  session id>`. logind does not always number sessions by audit id (on a GNOME desktop they differ), so
+  the check never matched and a payload started over SSH through a detached tmux could keep its
+  protection. Remote sessions are now matched through the audit session of each session's leader.
+- The engine's duplicate filter keyed C2 beacons on type, IP and port only, so a beacon's escalation to
+  High or Critical within the hour was dropped, and a capped beacon from one program could hide another
+  program's beacon to the same endpoint. The key now includes the program and the severity.
 
 ### Fixed
 - A beacon was logged as a warning and re-sent every scan (every 15 s) while it lasted: 341 log lines for
@@ -25,7 +38,8 @@
 - nginx audit: a new issue is reported only if it is still there 2 minutes after it appeared. `certbot
   renew` adds a temporary server block for its HTTP challenge, which raised "sites Aegis cannot fully
   protect" followed a minute later by "all previously reported issues are resolved". Transient issues
-  now produce neither.
+  now produce neither, and a "resolved" that falls while a new issue is pending is sent once that one
+  settles instead of being lost.
 
 ## [4.3.5] - 2026-12-22
 
