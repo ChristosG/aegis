@@ -1,5 +1,32 @@
 # Changelog
 
+## [4.3.6] - 2026-12-24
+
+### Changed
+- C2 beacon severity now follows the evidence. Every beacon was Critical, so 4 regularly spaced
+  connections from an API client (`claude -p` agents and their MCP servers, `gh`, node, the Semgrep plugin)
+  raised a Critical popup: every beacon alert in two months of real logs was one of these, all at the
+  4-sample minimum. Now a short burst is Medium (dashboard, no popup), 8 samples over 10 min is High and
+  12 samples over 30 min is Critical.
+- Beacon window 5 min → 1 hour (`c2_beacon_window`, migrated by `config-upgrade` while it still has the
+  old default; schema 5 → 6), and 40 samples are kept per connection (was 20). With 5 minutes and 4
+  samples needed, nothing slower than one connection every 75 s could be detected, which missed most
+  real implants (1–15 min check-ins) while catching chatty developer tools.
+- New `[network] c2_beacon_protect_user_sessions` (default on): beacons from programs running in your own
+  local terminal or desktop session are capped at Medium and routed to alert, never block. Same session
+  rules as `[process] protect_user_sessions`: the session ancestor is checked against its executable, and
+  SSH sessions, root, programs in /tmp, /var/tmp or /dev/shm, deleted executables, and anything that
+  detached from the session (cron, systemd units, autostart, daemonized backdoors) are never capped. One
+  sample from outside a session lifts the cap for that connection.
+
+### Fixed
+- A beacon was logged as a warning and re-sent every scan (every 15 s) while it lasted: 341 log lines for
+  13 alerts in one night. It is now reported once, and again only if its severity rises.
+- nginx audit: a new issue is reported only if it is still there 2 minutes after it appeared. `certbot
+  renew` adds a temporary server block for its HTTP challenge, which raised "sites Aegis cannot fully
+  protect" followed a minute later by "all previously reported issues are resolved". Transient issues
+  now produce neither.
+
 ## [4.3.5] - 2026-12-22
 
 ### Fixed

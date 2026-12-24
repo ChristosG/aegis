@@ -11,7 +11,7 @@
 <h3 align="center">Linux host intrusion detection and automated response</h3>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-4.3.5-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-4.3.6-blue">
   <img alt="Language" src="https://img.shields.io/badge/language-Rust-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux-green">
@@ -624,7 +624,7 @@ means the shipped `aegis.toml`.
 |--------|-----------------|---------|
 | `auth` | sshd via journald (`auto`: used when `journalctl` exists) plus `/var/log/auth.log` / `/var/log/secure`. Brute force (5 failures in 300 s; low-and-slow: 8 weighted attempts in 24 h), per-attempt `ssh_invalid_user` / `ssh_failed_auth` signals, malformed handshakes, root logins, logins from new IPs. A successful login from a public IP trusts it for 30 days. | on |
 | `web` | nginx access logs (only new bytes, every 2 s): SQL injection, path traversal, sensitive-file probes, scanner User-Agents, probe paths refused by the server, 404 bursts, 444s, per-IP request rate (DDoS) with per-endpoint thresholds. | on |
-| `network` | `/proc/net/tcp{,6}`: suspicious outbound ports, C2 beacons (time-series analysis of connection intervals), connection rate, new outbound destinations (info only), SYN flood and port scan (alert only, the source is spoofable). | on |
+| `network` | `/proc/net/tcp{,6}`: suspicious outbound ports, C2 beacons (time-series analysis of connection intervals over the last hour: Medium while a short burst, High once sustained for 10 min, Critical after 30 min; capped at Medium for programs in your own local terminal or desktop session), connection rate, new outbound destinations (info only), SYN flood and port scan (alert only, the source is spoofable). | on |
 | `process` | `/proc`: crypto miners (needs real miner evidence), reverse shells, binaries running from `/tmp`, `/dev/shm`, `/var/tmp`, `/run/shm`, deleted executables. Build artefacts and your interactive sessions are protected. | on |
 | `threat_intel` | 6 public feeds (FireHOL L1, Spamhaus DROP, blocklist.de, CINS Army, Emerging Threats, Tor exits), refreshed every 6 h and checked against live connections. Feed hits on web and SSH IPs add reputation. | on |
 | `kernel_guard` | with the nftset backend: drops new inbound connections from feed CIDRs with weight >= 90, and detects port scans in the kernel (15 distinct ports in 60 s, alert only). | on with nftset |

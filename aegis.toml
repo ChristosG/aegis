@@ -12,7 +12,7 @@ data_dir = "~/.aegis"
 dedup_ttl = "1h"
 # Config schema version, maintained by `aegis config-upgrade` (run by the .deb
 # on upgrade). Do not edit: a missing key marks a pre-v4 config.
-config_version = 5
+config_version = 6
 
 # Daemon scan interval in seconds for modules without a native watch mode
 # (minimum 1). auth and web only read log bytes appended since the previous
@@ -42,7 +42,15 @@ port_scan_window = 60
 known_outbound_ports = [80, 443, 53, 22, 25, 587, 993, 995, 465, 143, 110, 5228, 5229, 5230, 8080, 8443, 123, 853, 3478, 3479, 5349, 5037, 9229, 5005]
 # C2 beacon detection - min beacons in window to flag
 c2_beacon_threshold = 10
-c2_beacon_window = 300
+# Seconds of connection history the beacon detector looks at. A beacon is
+# Medium while it is a short burst, High after 8 samples over 10 min and
+# Critical after 12 samples over 30 min.
+c2_beacon_window = 3600
+# Cap beacon alerts at Medium (no popup, never a block) for programs running
+# in your own local terminal or desktop session. Never applies to SSH
+# sessions, root, programs in /tmp, /var/tmp or /dev/shm, or programs that
+# detached from the session (cron, systemd, autostart, daemonized backdoors).
+c2_beacon_protect_user_sessions = true
 
 # --------------------------------------------------------------------------
 # v2.6.1 — loopback / link-local exclusion

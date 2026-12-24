@@ -743,6 +743,21 @@ where
     session
 }
 
+/// The local interactive session (terminal, desktop shell) a live process
+/// runs under, with the same rules as `protect_user_sessions`: a verified
+/// session ancestor, no remote origin anywhere in the chain or in its logind
+/// session, and a login-user uid (root and system users never qualify).
+/// Used by the network beacon detector.
+pub(crate) fn local_session_of(pid: u32) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
+    let (min, max) = login_uid_range();
+    if !(min..=max).contains(&uid) || pid_in_remote_logind_session(pid) {
+        return None;
+    }
+    find_session_ancestor(pid, read_proc_node)
+}
+
 /// The nearest verified build-tool ancestor of `pid` (see
 /// `is_verified_build_tool`); `uid`/`home` are the flagged process's.
 fn find_build_tool_ancestor<F>(pid: u32, uid: u32, home: Option<&str>, lookup: F) -> Option<String>

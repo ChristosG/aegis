@@ -49,6 +49,14 @@ pub struct NetworkModule {
     /// that feeds into beacon_history. Without this, we'd mistake
     /// persistent connections for periodic beacons.
     last_seen_keys: Mutex<HashSet<BeaconKey>>,
+    /// 4.3.6: session status per beacon key, from the processes seen when
+    /// its samples were recorded. `Some(session)` while every sample came
+    /// from a local user session; `None` once any did not.
+    beacon_sessions: Mutex<HashMap<BeaconKey, Option<String>>>,
+    /// 4.3.6: severity last reported per beacon key. A key is reported when
+    /// it first qualifies and again only if its severity rises, not on every
+    /// scan tick.
+    beacon_reported: Mutex<HashMap<BeaconKey, ThreatSeverity>>,
     /// v2.6.1: parsed `excluded_destinations` CIDRs. Connections to a
     /// destination matching any of these ranges are skipped by every
     /// network detector (suspicious-outbound, C2 beacon, etc.) BEFORE
@@ -161,6 +169,49 @@ fn port_to_service(port: u16) -> Option<&'static str> {
     }
 }
 
+/// A beacon is High once it is sustained (this many samples over at least
+/// this long) and Critical once it is long-running. A short burst of
+/// regular connections is common for API clients and stays Medium.
+const BEACON_HIGH_SAMPLES: usize = 8;
+const BEACON_HIGH_SPAN_SECS: f64 = 600.0;
+const BEACON_CRITICAL_SAMPLES: usize = 12;
+const BEACON_CRITICAL_SPAN_SECS: f64 = 1800.0;
+
+/// Severity from the strength of the timing evidence alone.
+fn beacon_severity(stats: &beacon_history::BeaconStats) -> ThreatSeverity {
+    if stats.sample_count >= BEACON_CRITICAL_SAMPLES
+        && stats.window_secs >= BEACON_CRITICAL_SPAN_SECS
+    {
+        ThreatSeverity::Critical
+    } else if stats.sample_count >= BEACON_HIGH_SAMPLES
+        && stats.window_secs >= BEACON_HIGH_SPAN_SECS
+    {
+        ThreatSeverity::High
+    } else {
+        ThreatSeverity::Medium
+    }
+}
+
+/// Executables that never get session protection, wherever they run:
+/// world-writable drop directories, deleted images, unresolved exes.
+fn exe_never_protected(exe: &str) -> bool {
+    const DROP_DIRS: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/"];
+    exe.starts_with("unknown:")
+        || exe.ends_with(" (deleted)")
+        || exe.split('/').any(|c| c == "..")
+        || DROP_DIRS.iter().any(|d| exe.starts_with(d))
+}
+
+/// Merge the session status of a new sample into a key's status: protection
+/// holds only while every sample came from a local session.
+fn merge_session(prev: Option<Option<String>>, sample: Option<String>) -> Option<String> {
+    match (prev, sample) {
+        (None, s) => s,
+        (Some(None), _) | (Some(Some(_)), None) => None,
+        (Some(Some(p)), Some(_)) => Some(p),
+    }
+}
+
 impl NetworkModule {
     pub fn new(config: NetworkConfig) -> Self {
         // Default to ~/.aegis if no explicit data_dir given at construction
@@ -192,6 +243,8 @@ impl NetworkModule {
             data_dir,
             beacon_history: Mutex::new(beacon_history),
             last_seen_keys: Mutex::new(HashSet::new()),
+            beacon_sessions: Mutex::new(HashMap::new()),
+            beacon_reported: Mutex::new(HashMap::new()),
             excluded_destinations,
         }
     }
@@ -642,6 +695,36 @@ impl NetworkModule {
             }
             history.prune_stale();
         }
+        if self.config.c2_beacon_protect_user_sessions {
+            let mut sessions = self.beacon_sessions.lock().unwrap();
+            for key in &new_keys {
+                let pid = current
+                    .get(key)
+                    .and_then(|m| inode_map.get(&m.inode))
+                    .map(|(pid, _)| *pid);
+                let sample = match pid {
+                    Some(pid) if !exe_never_protected(&key.local_exe) => {
+                        crate::modules::process::local_session_of(pid)
+                    }
+                    _ => None,
+                };
+                let prev = sessions.remove(key);
+                sessions.insert(key.clone(), merge_session(prev, sample));
+            }
+        }
+        {
+            // Forget per-key state for keys that left the history window.
+            let history = self.beacon_history.lock().unwrap();
+            let live: HashSet<&BeaconKey> = history.keys().collect();
+            self.beacon_sessions
+                .lock()
+                .unwrap()
+                .retain(|k, _| live.contains(k));
+            self.beacon_reported
+                .lock()
+                .unwrap()
+                .retain(|k, _| live.contains(k));
+        }
 
         // -------------------------------------------------------------------
         // Step 5: analyze every key in history and emit beacon events.
@@ -666,9 +749,40 @@ impl NetworkModule {
                 continue;
             }
 
+            let evidence = beacon_severity(&stats);
+            let session = if self.config.c2_beacon_protect_user_sessions {
+                self.beacon_sessions
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .cloned()
+                    .flatten()
+            } else {
+                None
+            };
+            let severity = if session.is_some() {
+                evidence.min(ThreatSeverity::Medium)
+            } else {
+                evidence
+            };
+            {
+                let mut reported = self.beacon_reported.lock().unwrap();
+                if reported.get(&key).is_some_and(|s| *s >= severity) {
+                    continue; // already reported at this level
+                }
+                reported.insert(key.clone(), severity);
+            }
+            let pattern = match evidence {
+                ThreatSeverity::Critical => "long-running",
+                ThreatSeverity::High => "sustained",
+                _ => "short burst",
+            };
+
             let description = format!(
-                "C2 beacon (time-series): {} sample(s) to {}:{} from '{}' with CoV {:.3} \
-                 (mean {:.1}s, stddev {:.1}s)",
+                "C2 beacon (time-series, {} over {:.0} min): {} sample(s) to {}:{} from '{}' \
+                 with CoV {:.3} (mean {:.1}s, stddev {:.1}s)",
+                pattern,
+                stats.window_secs / 60.0,
                 stats.sample_count,
                 key.remote_ip,
                 key.remote_port,
@@ -700,7 +814,24 @@ impl NetworkModule {
                 .with_detail(
                     "cov_threshold",
                     format!("{:.2}", self.config.c2_beacon_cov_threshold),
-                );
+                )
+                .with_detail("evidence", pattern)
+                .with_severity(severity);
+            if let Some(session) = &session {
+                if evidence > severity {
+                    event = event.with_detail("severity_pre_demotion", evidence.to_string());
+                }
+                // Routed by severity (Medium -> alert), never by a per-type
+                // block override.
+                event = event
+                    .with_detail("protected_user_session", session.clone())
+                    .with_detail("degraded_by_dev_parent", "true")
+                    .with_detail("response_hint", "alert")
+                    .with_detail(
+                        "demotion_reason",
+                        format!("process runs in your local '{session}' session"),
+                    );
+            }
 
             // If the key is currently active, add the current local endpoint
             // + process info from the inode_map.
@@ -732,6 +863,8 @@ impl NetworkModule {
                 cov = stats.cov,
                 mean_interval_secs = stats.mean_interval_secs,
                 sample_count = stats.sample_count,
+                severity = %severity,
+                session = session.as_deref().unwrap_or("-"),
                 "C2 beacon detected (time-series CoV analysis)"
             );
 
@@ -1395,5 +1528,210 @@ mod excluded_destinations_tests {
             "python renamed to chrome must not be ignored"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4.3.6: beacon severity tiers, local-session cap, report once per level.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod beacon_tier_tests {
+    use super::*;
+    use chrono::{Duration as CDur, Utc};
+    use std::collections::VecDeque;
+    use std::net::Ipv4Addr;
+
+    fn module(dir: &str) -> NetworkModule {
+        let d =
+            std::env::temp_dir().join(format!("aegis-beacon-tier-{dir}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        NetworkModule::new_with_data_dir(NetworkConfig::default(), d)
+    }
+
+    fn key(exe: &str) -> BeaconKey {
+        BeaconKey {
+            local_exe: exe.into(),
+            remote_ip: IpAddr::V4(Ipv4Addr::new(66, 33, 60, 35)),
+            remote_port: 443,
+        }
+    }
+
+    /// `n` samples `every` seconds apart, the last one now.
+    fn put(m: &NetworkModule, k: &BeaconKey, n: i64, every: i64) {
+        let now = Utc::now();
+        let samples: VecDeque<_> = (0..n)
+            .rev()
+            .map(|i| now - CDur::seconds(i * every))
+            .collect();
+        m.beacon_history
+            .lock()
+            .unwrap()
+            .entries
+            .insert(k.clone(), samples);
+    }
+
+    fn scan(m: &NetworkModule) -> Vec<ThreatEvent> {
+        m.detect_c2_beacon(&[], &HashMap::new())
+    }
+
+    #[test]
+    fn severity_follows_the_evidence() {
+        let s = |n: usize, span: f64| beacon_history::BeaconStats {
+            sample_count: n,
+            window_secs: span,
+            mean_interval_secs: 60.0,
+            stddev_interval_secs: 5.0,
+            cov: 0.1,
+        };
+        assert_eq!(beacon_severity(&s(4, 105.0)), ThreatSeverity::Medium);
+        assert_eq!(beacon_severity(&s(20, 599.0)), ThreatSeverity::Medium);
+        assert_eq!(beacon_severity(&s(7, 3000.0)), ThreatSeverity::Medium);
+        assert_eq!(beacon_severity(&s(8, 600.0)), ThreatSeverity::High);
+        assert_eq!(beacon_severity(&s(11, 3000.0)), ThreatSeverity::High);
+        assert_eq!(beacon_severity(&s(12, 1799.0)), ThreatSeverity::High);
+        assert_eq!(beacon_severity(&s(12, 1800.0)), ThreatSeverity::Critical);
+    }
+
+    #[test]
+    fn burst_is_medium_reported_once_then_escalates() {
+        let m = module("esc");
+        let k = key("/opt/agent/beacon");
+
+        // The 4.3.5 alert: 4 samples, 35 s apart.
+        put(&m, &k, 4, 35);
+        let e = scan(&m);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].severity, ThreatSeverity::Medium);
+        assert_eq!(e[0].details["evidence"], "short burst");
+        assert!(e[0].description.contains("short burst"));
+        assert!(!e[0].details.contains_key("protected_user_session"));
+        // Next tick, same evidence: silent (was: a warning every 15 s).
+        assert!(scan(&m).is_empty());
+
+        // 10 samples over 15 min: High, reported once.
+        put(&m, &k, 10, 100);
+        let e = scan(&m);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].severity, ThreatSeverity::High);
+        assert_eq!(e[0].details["evidence"], "sustained");
+        assert!(scan(&m).is_empty());
+
+        // 30 samples, 90 s apart (45 min): Critical.
+        put(&m, &k, 30, 90);
+        let e = scan(&m);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].severity, ThreatSeverity::Critical);
+        assert_eq!(e[0].details["evidence"], "long-running");
+    }
+
+    #[test]
+    fn slow_beacons_are_now_visible() {
+        // One connection every 5 min: impossible with the old 300 s window.
+        let m = module("slow");
+        assert_eq!(m.config.c2_beacon_window, 3600);
+        let k = key("/home/u/.config/updater/svc");
+        put(&m, &k, 12, 300);
+        let e = scan(&m);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].severity, ThreatSeverity::Critical);
+    }
+
+    #[test]
+    fn local_session_caps_at_medium_and_routes_to_alert() {
+        let m = module("cap");
+        let k = key("/home/u/.local/share/claude/versions/2.1.356");
+        m.beacon_sessions
+            .lock()
+            .unwrap()
+            .insert(k.clone(), Some("gnome-terminal-".into()));
+        put(&m, &k, 30, 90);
+        let e = scan(&m);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].severity, ThreatSeverity::Medium);
+        assert_eq!(e[0].details["severity_pre_demotion"], "critical");
+        assert_eq!(e[0].details["protected_user_session"], "gnome-terminal-");
+        assert_eq!(e[0].details["degraded_by_dev_parent"], "true");
+        assert_eq!(e[0].details["response_hint"], "alert");
+        // Capped: more evidence does not re-report.
+        put(&m, &k, 40, 80);
+        assert!(scan(&m).is_empty());
+
+        // One sample from outside the session lifts the cap for good.
+        let prev = m.beacon_sessions.lock().unwrap().remove(&k);
+        let merged = merge_session(prev, None);
+        assert_eq!(merged, None);
+        m.beacon_sessions.lock().unwrap().insert(k.clone(), merged);
+        let e = scan(&m);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].severity, ThreatSeverity::Critical);
+        assert!(!e[0].details.contains_key("protected_user_session"));
+    }
+
+    #[test]
+    fn cap_can_be_turned_off() {
+        let mut cfg = NetworkConfig::default();
+        cfg.c2_beacon_protect_user_sessions = false;
+        let d = std::env::temp_dir().join(format!("aegis-beacon-tier-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let m = NetworkModule::new_with_data_dir(cfg, d);
+        let k = key("/home/u/bin/tool");
+        m.beacon_sessions
+            .lock()
+            .unwrap()
+            .insert(k.clone(), Some("gnome-terminal-".into()));
+        put(&m, &k, 30, 90);
+        assert_eq!(scan(&m)[0].severity, ThreatSeverity::Critical);
+    }
+
+    #[test]
+    fn session_merge_and_never_protected_exes() {
+        let s = |x: &str| Some(x.to_string());
+        assert_eq!(merge_session(None, s("kitty")), s("kitty"));
+        assert_eq!(merge_session(None, None), None);
+        assert_eq!(merge_session(Some(s("kitty")), s("tmux")), s("kitty"));
+        assert_eq!(merge_session(Some(s("kitty")), None), None);
+        assert_eq!(merge_session(Some(None), s("kitty")), None);
+
+        for exe in [
+            "/tmp/x/beacon",
+            "/var/tmp/.a",
+            "/dev/shm/b",
+            "/run/shm/c",
+            "/home/u/.cache/svc (deleted)",
+            "/home/u/../../tmp/x",
+            "unknown:inode-42",
+        ] {
+            assert!(exe_never_protected(exe), "{exe}");
+        }
+        for exe in [
+            "/home/u/.local/share/claude/versions/2.1.356",
+            "/opt/google/chrome/chrome",
+            "/usr/bin/gh",
+            "/home/u/tmp/build/tool",
+        ] {
+            assert!(!exe_never_protected(exe), "{exe}");
+        }
+    }
+
+    #[test]
+    fn state_is_dropped_with_the_history() {
+        let m = module("prune");
+        let k = key("/opt/agent/beacon");
+        put(&m, &k, 4, 35);
+        m.beacon_sessions.lock().unwrap().insert(k.clone(), None);
+        assert_eq!(scan(&m).len(), 1);
+        // All samples older than the window: key, session and report go.
+        let old = Utc::now() - CDur::hours(3);
+        m.beacon_history
+            .lock()
+            .unwrap()
+            .entries
+            .insert(k.clone(), VecDeque::from(vec![old]));
+        assert!(scan(&m).is_empty());
+        assert!(m.beacon_sessions.lock().unwrap().is_empty());
+        assert!(m.beacon_reported.lock().unwrap().is_empty());
+        // A new series later is reported again.
+        put(&m, &k, 4, 35);
+        assert_eq!(scan(&m).len(), 1);
     }
 }

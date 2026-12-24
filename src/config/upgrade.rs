@@ -68,6 +68,24 @@ const LIST_ADDITIONS: &[ListAddition] = &[ListAddition {
     reason: "cargo builds anywhere under /tmp; still needs a verified cargo ancestor",
 }];
 
+/// An integer rewrite applied once, while `config_version` is below `since`
+/// and the value still equals the old default.
+struct IntMigration {
+    since: u32,
+    path: &'static [&'static str],
+    legacy: i64,
+    new: i64,
+    reason: &'static str,
+}
+
+const INT_MIGRATIONS: &[IntMigration] = &[IntMigration {
+    since: 6,
+    path: &["network", "c2_beacon_window"],
+    legacy: 300,
+    new: 3600,
+    reason: "a 5 min window could never see a beacon slower than 75 s",
+}];
+
 /// Legacy (absent / < 4) -> 4. Applied only while the value still equals
 /// the legacy default.
 const MIGRATIONS_TO_V4: &[Migration] = &[
@@ -255,6 +273,7 @@ pub fn upgrade_str(user: &str, default: &str) -> Result<UpgradeOutcome> {
         migrate_to_v4(&mut doc, &default_doc, &mut changes);
     }
     add_list_entries(&mut doc, from_version, &mut changes);
+    migrate_ints(&mut doc, from_version, &mut changes);
     if from_version < CURRENT_CONFIG_VERSION {
         set_version(&mut doc, &default_doc, from_version, &mut changes);
     }
@@ -625,6 +644,41 @@ fn append_new_modules(doc: &mut DocumentMut, default_doc: &DocumentMut, changes:
     }
 }
 
+fn migrate_ints(doc: &mut DocumentMut, from: u32, changes: &mut Vec<Change>) {
+    for m in INT_MIGRATIONS.iter().filter(|m| from < m.since) {
+        let doc_ro: &DocumentMut = doc;
+        let inline = inside_inline(doc_ro, m.path);
+        let Some(item) = get_mut(doc, m.path) else {
+            continue;
+        };
+        let Some(old) = item.as_value() else {
+            continue;
+        };
+        if old.as_integer() != Some(m.legacy) {
+            continue; // the user chose something else: keep it
+        }
+        let mut new = Value::from(m.new);
+        *new.decor_mut() = old.decor().clone();
+        let has_comment = old
+            .decor()
+            .suffix()
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| s.contains('#'));
+        if !has_comment && !inline {
+            new.decor_mut()
+                .set_suffix(format!(" # config-upgrade v{}: was {}", m.since, m.legacy));
+        }
+        *item = Item::Value(new);
+        changes.push(Change {
+            kind: ChangeKind::Migrated,
+            key: m.path.join("."),
+            old: Some(m.legacy.to_string()),
+            new: m.new.to_string(),
+            reason: m.reason.into(),
+        });
+    }
+}
+
 fn add_list_entries(doc: &mut DocumentMut, from: u32, changes: &mut Vec<Change>) {
     for a in LIST_ADDITIONS.iter().filter(|a| from < a.since) {
         // Absent list: the merge already wrote the shipped one, or serde's
@@ -939,6 +993,38 @@ mod tests {
                 assert!(shipped.iter().any(|s| s == e), "{e} not shipped");
             }
         }
+    }
+
+    #[test]
+    fn beacon_window_default_migrates_once_and_choices_stay() {
+        let user = "[general]\nconfig_version = 5\n\n[network]\nc2_beacon_window = 300\n";
+        let o = upgrade(user);
+        let c = change(&o, "network.c2_beacon_window").expect("reported");
+        assert_eq!((c.old.as_deref(), c.new.as_str()), (Some("300"), "3600"));
+        assert!(o
+            .text
+            .contains("c2_beacon_window = 3600 # config-upgrade v6: was 300"));
+        let cfg: AegisConfig = toml::from_str(&o.text).unwrap();
+        assert_eq!(cfg.network.c2_beacon_window, 3600);
+        // Added by the merge: the new session switch, on.
+        assert!(cfg.network.c2_beacon_protect_user_sessions);
+        assert_eq!(
+            change(&o, "network.c2_beacon_protect_user_sessions").map(|c| &c.kind),
+            Some(&ChangeKind::Added)
+        );
+        assert!(upgrade(&o.text).changes.is_empty());
+
+        // A deliberate value is kept.
+        let o = upgrade("[general]\nconfig_version = 5\n[network]\nc2_beacon_window = 900\n");
+        assert!(change(&o, "network.c2_beacon_window").is_none());
+        let cfg: AegisConfig = toml::from_str(&o.text).unwrap();
+        assert_eq!(cfg.network.c2_beacon_window, 900);
+
+        // Set back to 300 after the bump: kept too.
+        let o = upgrade(&format!(
+            "[general]\nconfig_version = {CURRENT_CONFIG_VERSION}\n[network]\nc2_beacon_window = 300\n"
+        ));
+        assert!(change(&o, "network.c2_beacon_window").is_none());
     }
 
     #[test]

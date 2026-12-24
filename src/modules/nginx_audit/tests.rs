@@ -589,6 +589,7 @@ async fn one_shot_scan_reports_issues_once() {
 // (e) emission policy
 // ---------------------------------------------------------------------------
 
+use super::policy::SETTLE;
 use crate::core::threat::ThreatType;
 
 fn issue(kind: IssueKind, name: &str, line: usize) -> Issue {
@@ -623,12 +624,18 @@ fn policy_new_unchanged_reminder_resolved() {
 
     // Clean: quiet.
     assert!(p.observe(&report(vec![]), t0).is_none());
+    assert!(p.confirm_at().is_none());
 
-    // New issue: one Medium event that never carries an IP.
+    // New issue: pending first, reported once it has lasted SETTLE.
     let one = vec![issue(IssueKind::RealIpMissing, "d.example", 3)];
+    assert!(p.observe(&report(one.clone()), t0).is_none());
+    assert_eq!(p.confirm_at(), Some(t0 + SETTLE));
+    let early = t0 + SETTLE - chrono::Duration::seconds(1);
+    assert!(p.observe(&report(one.clone()), early).is_none());
     let e1 = p
-        .observe(&report(one.clone()), t0)
+        .observe(&report(one.clone()), t0 + SETTLE)
         .expect("new issue event");
+    assert!(p.confirm_at().is_none());
     assert_eq!(e1.threat_type, ThreatType::NginxConfigIssue);
     assert_eq!(e1.severity, ThreatSeverity::Medium);
     assert!(e1.source_ip.is_none());
@@ -643,19 +650,20 @@ fn policy_new_unchanged_reminder_resolved() {
     assert!(p.observe(&report(one.clone()), t0 + h(1)).is_none());
     assert!(p.observe(&report(shifted), t0 + h(23)).is_none());
     let r = p
-        .observe(&report(one.clone()), t0 + h(24))
-        .expect("reminder");
+        .observe(&report(one.clone()), t0 + SETTLE + h(24))
+        .expect("reminder (24 h after the report)");
     assert_eq!(r.details["notice"], "reminder");
     assert_ne!(r.target, e1.target, "engine dedup must not swallow it");
     assert!(p.observe(&report(one.clone()), t0 + h(25)).is_none());
 
-    // A second issue appears: event right away.
+    // A second issue appears: reported after SETTLE.
     let two = vec![
         issue(IssueKind::RealIpMissing, "d.example", 3),
         issue(IssueKind::LogNotMonitored, "tina.example", 7),
     ];
+    assert!(p.observe(&report(two.clone()), t0 + h(26)).is_none());
     let e2 = p
-        .observe(&report(two), t0 + h(26))
+        .observe(&report(two), t0 + h(26) + SETTLE)
         .expect("new issue event");
     assert_eq!(e2.details["issue_count"], "2");
     assert_eq!(e2.details["new_issues"], "1");
@@ -671,7 +679,46 @@ fn policy_new_unchanged_reminder_resolved() {
 
     // The same issue coming back counts as new again.
     let again = vec![issue(IssueKind::RealIpMissing, "d.example", 3)];
-    assert!(p.observe(&report(again), t0 + h(30)).is_some());
+    assert!(p.observe(&report(again.clone()), t0 + h(30)).is_none());
+    assert!(p.observe(&report(again), t0 + h(30) + SETTLE).is_some());
+}
+
+#[test]
+fn policy_transient_issue_is_never_reported() {
+    // certbot renew: a temporary server block for the HTTP challenge,
+    // gone again before the next audit. No "new", no "resolved".
+    let t0 = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 24, 7, 2, 54)
+        .unwrap();
+    let mut p = EmitPolicy::new(24);
+    let tmp = vec![
+        issue(IssueKind::RealIpMissing, "zellyquant.duckdns.org", 1),
+        issue(IssueKind::RealIpMissing, "zellysearch.duckdns.org", 1),
+    ];
+    assert!(p.observe(&report(tmp), t0).is_none());
+    assert!(p.confirm_at().is_some());
+    assert!(p
+        .observe(&report(vec![]), t0 + chrono::Duration::seconds(60))
+        .is_none());
+    assert!(p.confirm_at().is_none());
+
+    // With a reported issue in place, a transient one still says nothing,
+    // and fixing the real one afterwards gives one "resolved".
+    let real = vec![issue(IssueKind::BlocklistNotEnforced, "d.example", 3)];
+    let t1 = t0 + chrono::Duration::hours(1);
+    assert!(p.observe(&report(real.clone()), t1).is_none());
+    assert!(p.observe(&report(real.clone()), t1 + SETTLE).is_some());
+    let mut both = real.clone();
+    both.push(issue(IssueKind::RealIpMissing, "tmp.example", 1));
+    let t2 = t1 + chrono::Duration::hours(1);
+    assert!(p.observe(&report(both), t2).is_none());
+    assert!(p
+        .observe(&report(real), t2 + chrono::Duration::seconds(60))
+        .is_none());
+    let done = p
+        .observe(&report(vec![]), t2 + chrono::Duration::seconds(120))
+        .expect("resolved");
+    assert_eq!(done.details["notice"], "resolved");
 }
 
 #[test]
@@ -681,7 +728,8 @@ fn policy_reminders_can_be_disabled() {
         .unwrap();
     let mut p = EmitPolicy::new(0);
     let one = vec![issue(IssueKind::BlocklistNotEnforced, "d.example", 3)];
-    assert!(p.observe(&report(one.clone()), t0).is_some());
+    assert!(p.observe(&report(one.clone()), t0).is_none());
+    assert!(p.observe(&report(one.clone()), t0 + SETTLE).is_some());
     assert!(p
         .observe(&report(one), t0 + chrono::Duration::days(30))
         .is_none());
@@ -695,6 +743,7 @@ fn policy_low_only_issues_give_low_event() {
     let mut p = EmitPolicy::new(24);
     let mut low = issue(IssueKind::LogNotMonitored, "quiet.example", 3);
     low.severity = ThreatSeverity::Low;
-    let e = p.observe(&report(vec![low]), t0).unwrap();
+    assert!(p.observe(&report(vec![low.clone()]), t0).is_none());
+    let e = p.observe(&report(vec![low]), t0 + SETTLE).unwrap();
     assert_eq!(e.severity, ThreatSeverity::Low);
 }

@@ -77,7 +77,7 @@ pub struct GeneralConfig {
 }
 
 /// Config schema version written by this release's `config-upgrade`.
-pub const CURRENT_CONFIG_VERSION: u32 = 5;
+pub const CURRENT_CONFIG_VERSION: u32 = 6;
 
 fn legacy_config_version() -> u32 {
     0
@@ -344,6 +344,8 @@ pub struct NetworkConfig {
     /// v2.6.0: now actually used by the time-series detector (was dead code
     /// in v2.5.0). Samples older than this window are pruned from the
     /// beacon history before CoV computation.
+    /// 4.3.6: default 300 -> 3600. With 300 s and 4 samples needed, nothing
+    /// slower than one connection every 75 s could ever be detected.
     pub c2_beacon_window: u64,
     /// Connections per minute from a single IP to trigger rate alert.
     pub connection_rate_threshold: u32,
@@ -376,6 +378,13 @@ pub struct NetworkConfig {
     /// v2.6.0 Bucket E: max samples retained per key.
     #[serde(default = "default_c2_beacon_max_samples_per_key")]
     pub c2_beacon_max_samples_per_key: usize,
+    /// 4.3.6: cap C2 beacon events at Medium (dashboard, no popup, never a
+    /// block) when the process runs in your own local terminal or desktop
+    /// session. Not for SSH sessions, root, programs in /tmp, /var/tmp or
+    /// /dev/shm, or programs that left the session (daemonized backdoors,
+    /// cron, systemd, autostart).
+    #[serde(default = "default_true")]
+    pub c2_beacon_protect_user_sessions: bool,
     /// v2.6.1: CIDR ranges whose connections must NEVER be considered
     /// suspicious by network detectors and must NEVER be auto-blocked by
     /// the response engine. Defense-in-depth complement to the existing
@@ -502,7 +511,8 @@ fn default_c2_beacon_max_keys() -> usize {
     10_000
 }
 fn default_c2_beacon_max_samples_per_key() -> usize {
-    20
+    // 4.3.6: 20 -> 40, so a 60 s beacon can show 40 min of history.
+    40
 }
 
 impl Default for NetworkConfig {
@@ -531,7 +541,7 @@ impl Default for NetworkConfig {
             // count in v2.5.0). Default 1 = at most 1 beacon event per key
             // per scan tick.
             c2_beacon_threshold: 1,
-            c2_beacon_window: 300,
+            c2_beacon_window: 3600,
             connection_rate_threshold: 100,
             c2_beacon_min_samples: default_c2_beacon_min_samples(),
             c2_beacon_cov_threshold: default_c2_beacon_cov_threshold(),
@@ -539,6 +549,7 @@ impl Default for NetworkConfig {
             c2_beacon_max_interval_secs: default_c2_beacon_max_interval_secs(),
             c2_beacon_max_keys: default_c2_beacon_max_keys(),
             c2_beacon_max_samples_per_key: default_c2_beacon_max_samples_per_key(),
+            c2_beacon_protect_user_sessions: true,
             excluded_destinations: default_excluded_destinations(),
             new_outbound_ignore_processes: default_new_outbound_ignore_processes(),
             new_outbound_alert_severity: default_new_outbound_alert_severity(),
