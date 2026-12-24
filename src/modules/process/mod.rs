@@ -736,19 +736,49 @@ fn leader_audit_sid(record: &str) -> Option<u32> {
 /// daemonizing does not shed it. Unknown/unset → false (the ancestor-chain
 /// check still applies).
 fn pid_in_remote_logind_session(pid: u32) -> bool {
+    // 1. cgroup: a process of a logind session lives in its
+    //    `session-<id>.scope` and cannot move itself out of it. This works
+    //    after the session's leader has exited.
+    if let Some(id) = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()
+        .as_deref()
+        .and_then(session_scope_id)
+    {
+        if std::fs::read_to_string(format!("/run/systemd/sessions/{id}"))
+            .is_ok_and(|c| logind_session_file_is_remote(&c))
+        {
+            return true;
+        }
+    }
     let Some(sid) = audit_sid(pid) else {
         return false;
     };
-    // Systems where logind ids are audit ids: the direct record.
-    if std::fs::read_to_string(format!("/run/systemd/sessions/{sid}"))
-        .is_ok_and(|c| logind_session_file_is_remote(&c))
-    {
-        return true;
+    // 2. Systems where logind ids are audit ids: the direct record, if its
+    //    leader (when still readable) agrees.
+    if let Ok(c) = std::fs::read_to_string(format!("/run/systemd/sessions/{sid}")) {
+        let leader_ok = logind_field(&c, "LEADER")
+            .and_then(|l| l.parse::<u32>().ok())
+            .is_none_or(|l| audit_sid(l).is_none_or(|ls| ls == sid));
+        if logind_session_file_is_remote(&c) && leader_ok {
+            return true;
+        }
     }
+    // 3. Any remote session whose leader carries this audit session.
     logind_session_records()
         .iter()
         .filter(|r| logind_session_file_is_remote(r))
         .any(|r| leader_audit_sid(r) == Some(sid))
+}
+
+/// The logind session id in a `/proc/<pid>/cgroup` text
+/// (`.../user-1000.slice/session-61.scope`), if any.
+fn session_scope_id(cgroup: &str) -> Option<&str> {
+    cgroup.lines().find_map(|l| {
+        l.rsplit('/').find_map(|seg| {
+            let id = seg.strip_prefix("session-")?.strip_suffix(".scope")?;
+            (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(id)
+        })
+    })
 }
 
 /// The nearest exe-verified interactive-session ancestor of `pid`, provided
@@ -793,11 +823,11 @@ fn is_local_seat_session(content: &str, uid: u32) -> bool {
         && matches!(logind_field(content, "STATE"), Some("active" | "online"))
 }
 
-/// A logind session record of `uid` that is remote (ssh) and not closing.
+/// A logind session record of `uid` that is remote (ssh), in any state: a
+/// closing session can still have running processes (nohup after logout).
 fn is_live_remote_session(content: &str, uid: u32) -> bool {
     logind_field(content, "UID") == Some(uid.to_string().as_str())
         && logind_field(content, "REMOTE") == Some("1")
-        && logind_field(content, "STATE") != Some("closing")
 }
 
 /// Session ancestors a beacon cap never accepts: a detached multiplexer
@@ -3178,7 +3208,8 @@ mod beacon_session_tests {
             &ssh.replace("active", "online"),
             1000
         ));
-        assert!(!is_live_remote_session(
+        // Logged out but processes left behind (nohup): still remote.
+        assert!(is_live_remote_session(
             &ssh.replace("active", "closing"),
             1000
         ));
@@ -3206,6 +3237,26 @@ mod beacon_session_tests {
         // Someone else's ssh session does not.
         let other = ssh.replace("UID=1000", "UID=1001");
         assert!(sid_is_local_desktop(1, 1000, &[seat, other], Some(1)));
+    }
+
+    #[test]
+    fn session_scope_from_cgroup() {
+        assert_eq!(
+            session_scope_id("0::/user.slice/user-1000.slice/session-61.scope\n"),
+            Some("61")
+        );
+        assert_eq!(
+            session_scope_id("0::/user.slice/user-1000.slice/session-c2.scope"),
+            Some("c2")
+        );
+        assert_eq!(
+            session_scope_id(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.gnome.Terminal.slice/vte-spawn-a.scope"
+            ),
+            None
+        );
+        assert_eq!(session_scope_id("0::/system.slice/cron.service"), None);
+        assert_eq!(session_scope_id("0::/x/session-../y.scope"), None);
     }
 
     #[test]

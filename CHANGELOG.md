@@ -18,16 +18,22 @@
   their own, which a program cannot change), descend from an exe-verified terminal or desktop shell that
   is not tmux/screen, and not run from or point its arguments/working directory into /tmp, /var/tmp or
   /dev/shm. Root, deleted executables and anything detached from the session (cron, systemd units,
-  autostart, daemonized backdoors) are never capped. The cap is off while you have a live SSH session,
-  since that login could start programs inside the desktop. Every socket of a connection must qualify;
-  one sample from outside a session lifts the cap until it leaves the window, and samples from before a
-  restart count as outside.
+  autostart, daemonized backdoors) are never capped. The cap is off while you have an SSH session (even
+  one that is closing with processes left behind), since that login could start programs inside the
+  desktop. Every socket of a connection must qualify, and one sample from outside a session lifts the
+  cap until it leaves the window. Session origin and series start are saved in `beacon_tracks.json`, so
+  a restart keeps them; a series restarts after a pause longer than `c2_beacon_max_interval_secs`.
+  Known limit: a program already running as you (cron, a user timer) can ask the desktop to open a
+  terminal running a payload; that payload is capped (a terminal window appears, and the event is still
+  recorded as Medium).
 
 ### Security
 - `protect_user_sessions` (4.3.4) checked for an SSH origin by opening `/run/systemd/sessions/<audit
   session id>`. logind does not always number sessions by audit id (on a GNOME desktop they differ), so
   the check never matched and a payload started over SSH through a detached tmux could keep its
-  protection. Remote sessions are now matched through the audit session of each session's leader.
+  protection. Remote sessions are now matched through the process's `session-<id>.scope` cgroup (which
+  it cannot leave, and which outlives the session leader) and through the audit session of each
+  session's leader.
 - The engine's duplicate filter keyed C2 beacons on type, IP and port only, so a beacon's escalation to
   High or Critical within the hour was dropped, and a capped beacon from one program could hide another
   program's beacon to the same endpoint. The key now includes the program and the severity.

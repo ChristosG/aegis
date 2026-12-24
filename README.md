@@ -1001,7 +1001,7 @@ Under `data_dir` (`/root/.aegis` for the service):
 | `feeds/` | downloaded threat-intel feeds |
 | `fi_smart.json` | smart file integrity baseline: metadata and SHA-256 of watched files, account summary (no password hashes), 0600 |
 | `baseline.json` | classic file integrity baseline (classic mode only) |
-| `beacon_history.json`, `outbound_baseline.json` | network module state |
+| `beacon_history.json`, `beacon_tracks.json`, `outbound_baseline.json` | network module state |
 | `abuseipdb_state.json`, `email_cooldowns.json` | reporter and email rate-limit state |
 | `state.json`, `cursors.json`, `asn_cache.json`, ... | engine snapshot, log read offsets, caches |
 

@@ -198,14 +198,17 @@ fn exe_never_protected(exe: &str) -> bool {
         || DROP_DIRS.iter().any(|d| exe.starts_with(d))
 }
 
-/// Per-key state that outlives the sample cap and restarts of the series
-/// analysis.
-#[derive(Debug, Clone)]
+/// Per-key state that outlives the sample cap. Saved next to the history so
+/// a restart neither forgets the session origin of samples nor how long a
+/// series has been running.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct BeaconTrack {
-    /// First sample of the current series (the key has been in the history
-    /// window continuously since). The sample deque is capped, so its own
-    /// span understates long-running fast beacons.
+    /// First sample of the current series: no gap longer than the maximum
+    /// beacon interval since. The sample deque is capped, so its own span
+    /// understates long-running fast beacons.
     since: chrono::DateTime<chrono::Utc>,
+    /// Latest sample.
+    last_sample: chrono::DateTime<chrono::Utc>,
     /// Session of the latest sample that came from a local session.
     session: Option<String>,
     /// Latest sample NOT from a local session (or of unknown origin).
@@ -216,12 +219,47 @@ impl BeaconTrack {
     fn new(now: chrono::DateTime<chrono::Utc>) -> Self {
         Self {
             since: now,
+            last_sample: now,
             session: None,
             last_nonlocal: None,
         }
     }
 
-    fn record(&mut self, now: chrono::DateTime<chrono::Utc>, session: Option<String>) {
+    /// A track for samples of unknown origin (loaded from an older history
+    /// file): the series is the last run of samples without a gap longer
+    /// than `max_gap_secs`, and none of them is vouched for.
+    fn from_samples(
+        samples: &std::collections::VecDeque<chrono::DateTime<chrono::Utc>>,
+        max_gap_secs: f64,
+    ) -> Option<Self> {
+        let last = *samples.back()?;
+        let mut since = last;
+        for pair in samples.iter().rev().collect::<Vec<_>>().windows(2) {
+            let gap = (*pair[0] - *pair[1]).num_milliseconds() as f64 / 1000.0;
+            if gap > max_gap_secs {
+                break;
+            }
+            since = *pair[1];
+        }
+        Some(Self {
+            since,
+            last_sample: last,
+            session: None,
+            last_nonlocal: Some(last),
+        })
+    }
+
+    fn record(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+        session: Option<String>,
+        max_gap_secs: f64,
+    ) {
+        let gap = (now - self.last_sample).num_milliseconds() as f64 / 1000.0;
+        if gap > max_gap_secs {
+            self.since = now; // a pause longer than any beacon: new series
+        }
+        self.last_sample = now;
         match session {
             Some(s) => self.session = Some(s),
             None => self.last_nonlocal = Some(now),
@@ -238,21 +276,83 @@ impl BeaconTrack {
     }
 }
 
+fn tracks_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("beacon_tracks.json")
+}
+
+fn load_tracks(path: &Path) -> HashMap<BeaconKey, BeaconTrack> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<(BeaconKey, BeaconTrack)>>(&s).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Best-effort atomic save (temp file + rename), like the history.
+fn save_tracks(path: &Path, tracks: &HashMap<BeaconKey, BeaconTrack>) {
+    let v: Vec<(&BeaconKey, &BeaconTrack)> = tracks.iter().collect();
+    let Ok(json) = serde_json::to_string(&v) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+    if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+const DROP_DIRS: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/"];
+
+/// A drop directory appears in `text` as a path start: at the beginning or
+/// after a non-path character (space, quote, `=`, `:`), so `cd /tmp/x` and
+/// `--x='/dev/shm/a'` match but `/home/u/tmp/x` does not.
+fn mentions_drop_dir(text: &str) -> bool {
+    let path_char = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '~');
+    DROP_DIRS.iter().any(|d| {
+        let bare = d.trim_end_matches('/');
+        text.match_indices(bare).any(|(i, _)| {
+            let before_ok = text[..i].chars().next_back().is_none_or(|c| !path_char(c));
+            let after = text[i + bare.len()..].chars().next();
+            before_ok && after.is_none_or(|c| c == '/' || !path_char(c))
+        })
+    })
+}
+
 /// True if a process's arguments or working directory point into a
-/// world-writable drop directory (`python3 /tmp/x.py`, `node /dev/shm/a`).
-/// The interpreter is trusted, the payload is not.
-fn references_drop_dir(cmdline: &[String], cwd: Option<&str>) -> bool {
-    const DROP_DIRS: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/"];
-    let in_drop = |p: &str| {
+/// world-writable drop directory (`python3 /tmp/x.py`, `node /dev/shm/a`,
+/// `sh -c 'cd /tmp && ./x'`, `python3 ../../tmp/x.py`, a symlink into /tmp).
+/// The interpreter is trusted, the payload is not. `resolve` canonicalizes a
+/// path (symlinks, `..`); argv[0] is the exe check's job.
+fn references_drop_dir<R>(cmdline: &[String], cwd: Option<&str>, resolve: R) -> bool
+where
+    R: Fn(&Path) -> Option<PathBuf>,
+{
+    let in_drop = |p: &Path| {
+        let s = p.to_string_lossy();
         DROP_DIRS
             .iter()
-            .any(|d| p.starts_with(d) || p == d.trim_end_matches('/'))
+            .any(|d| s.starts_with(d) || s == d.trim_end_matches('/'))
     };
-    cwd.is_some_and(in_drop)
-        || cmdline
-            .iter()
-            .skip(1)
-            .any(|a| in_drop(a) || a.rsplit_once('=').is_some_and(|(_, v)| in_drop(v)))
+    if cwd.is_some_and(|c| in_drop(Path::new(c))) {
+        return true;
+    }
+    cmdline.iter().skip(1).any(|a| {
+        if mentions_drop_dir(a) {
+            return true;
+        }
+        let value = a.rsplit_once('=').map_or(a.as_str(), |(_, v)| v);
+        [a.as_str(), value].iter().any(|cand| {
+            if cand.is_empty() || cand.starts_with('-') {
+                return false;
+            }
+            let path = match cwd {
+                Some(c) if !cand.starts_with('/') => Path::new(c).join(cand),
+                _ => PathBuf::from(cand),
+            };
+            resolve(&path).is_some_and(|r| in_drop(&r))
+        })
+    })
 }
 
 /// Session the process `pid` (running `exe`) vouches with, or None.
@@ -269,7 +369,16 @@ fn sample_session(pid: u32, exe: &str) -> Option<String> {
     let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
-    if references_drop_dir(&cmdline, cwd.as_deref()) {
+    // As root: resolve through the process's own root (containers, chroots).
+    let root = format!("/proc/{pid}/root");
+    let resolve = |p: &Path| {
+        let inside = Path::new(&root).join(p.strip_prefix("/").unwrap_or(p));
+        std::fs::canonicalize(inside)
+            .ok()
+            .and_then(|r| r.strip_prefix(&root).ok().map(|x| Path::new("/").join(x)))
+            .or_else(|| std::fs::canonicalize(p).ok())
+    };
+    if references_drop_dir(&cmdline, cwd.as_deref(), resolve) {
         return None;
     }
     crate::modules::process::local_session_of(pid)
@@ -301,20 +410,19 @@ impl NetworkModule {
             count = excluded_destinations.len(),
             "Loaded network excluded_destinations CIDRs (loopback/link-local skip list)"
         );
-        // Samples loaded from disk have no recorded origin: count them as
-        // not from a session until they leave the window.
+        // Tracks saved with the history; keys without one (older file,
+        // crash between saves) count as not from a session until their
+        // samples leave the window.
+        let mut saved = load_tracks(&tracks_file_path(&data_dir));
+        let max_gap = config.c2_beacon_max_interval_secs;
         let tracks: HashMap<BeaconKey, BeaconTrack> = beacon_history
             .entries
             .iter()
             .filter_map(|(k, d)| {
-                Some((
-                    k.clone(),
-                    BeaconTrack {
-                        since: *d.front()?,
-                        session: None,
-                        last_nonlocal: Some(*d.back()?),
-                    },
-                ))
+                let t = saved
+                    .remove(k)
+                    .or_else(|| BeaconTrack::from_samples(d, max_gap))?;
+                Some((k.clone(), t))
             })
             .collect();
         Self {
@@ -804,7 +912,7 @@ impl NetworkModule {
                 tracks
                     .entry(key.clone())
                     .or_insert_with(|| BeaconTrack::new(now))
-                    .record(now, session);
+                    .record(now, session, self.config.c2_beacon_max_interval_secs);
             }
         }
         {
@@ -989,6 +1097,10 @@ impl NetworkModule {
             let history = self.beacon_history.lock().unwrap();
             history.save(&history_file_path(&self.data_dir));
         }
+        save_tracks(
+            &tracks_file_path(&self.data_dir),
+            &self.beacon_tracks.lock().unwrap(),
+        );
 
         threats
     }
@@ -1685,7 +1797,8 @@ mod beacon_tier_tests {
         let t = tracks
             .entry(k.clone())
             .or_insert_with(|| BeaconTrack::new(first));
-        t.record(now, session.map(str::to_string));
+        t.last_sample = now - CDur::seconds(every);
+        t.record(now, session.map(str::to_string), 900.0);
     }
 
     fn scan(m: &NetworkModule) -> Vec<ThreatEvent> {
@@ -1734,10 +1847,9 @@ mod beacon_tier_tests {
         let m = module("fast");
         let k = key("/opt/agent/beacon");
         let now = Utc::now();
-        m.beacon_tracks
-            .lock()
-            .unwrap()
-            .insert(k.clone(), BeaconTrack::new(now - CDur::minutes(45)));
+        let mut t = BeaconTrack::new(now - CDur::minutes(45));
+        t.last_sample = now - CDur::seconds(30);
+        m.beacon_tracks.lock().unwrap().insert(k.clone(), t);
         put(&m, &k, 40, 30, None);
         let e = scan(&m);
         assert_eq!(e[0].severity, ThreatSeverity::Critical);
@@ -1779,13 +1891,13 @@ mod beacon_tier_tests {
     fn cap_returns_only_after_the_window() {
         let now = Utc::now();
         let mut t = BeaconTrack::new(now - CDur::hours(3));
-        t.record(now - CDur::hours(2), None);
-        t.record(now, Some("kitty".into()));
+        t.record(now - CDur::hours(2), None, 900.0);
+        t.record(now, Some("kitty".into()), 900.0);
         // Non-session sample 2 h ago, window 1 h: it has left the window.
         assert_eq!(t.protected_by(now, 3600), Some("kitty"));
         // Window 3 h: still inside, no cap.
         assert_eq!(t.protected_by(now, 3 * 3600), None);
-        t.record(now, None);
+        t.record(now, None, 900.0);
         assert_eq!(t.protected_by(now, 3600), None);
         assert_eq!(BeaconTrack::new(now).protected_by(now, 3600), None);
     }
@@ -1811,9 +1923,72 @@ mod beacon_tier_tests {
             .unwrap()
             .get_mut(&k)
             .expect("seeded from disk")
-            .record(Utc::now(), Some("gnome-terminal-".into()));
+            .record(Utc::now(), Some("gnome-terminal-".into()), 900.0);
         let e = scan(&m);
         assert_eq!(e[0].severity, ThreatSeverity::Critical);
+    }
+
+    #[test]
+    fn a_pause_starts_a_new_series() {
+        // Irregular hourly use for hours, then a 23 min burst: the series is
+        // the burst, not the whole day.
+        let now = Utc::now();
+        let mut t = BeaconTrack::new(now - CDur::hours(5));
+        for h in (1..5).rev() {
+            t.record(now - CDur::hours(h), None, 900.0);
+        }
+        assert_eq!(t.since, now - CDur::hours(1));
+        t.record(now - CDur::minutes(23), None, 900.0);
+        assert_eq!(t.since, now - CDur::minutes(23));
+        // Polling every 35 s from then on: one series.
+        for i in (0..=39).rev() {
+            t.record(now - CDur::seconds(i * 35), None, 900.0);
+        }
+        assert_eq!(
+            t.since,
+            now - CDur::minutes(23),
+            "23 min gap: series continues"
+        );
+
+        // Same rule when seeding from an old history file.
+        let d: VecDeque<_> = vec![
+            now - CDur::hours(2),
+            now - CDur::minutes(30),
+            now - CDur::minutes(20),
+            now - CDur::minutes(10),
+            now,
+        ]
+        .into();
+        let t = BeaconTrack::from_samples(&d, 900.0).unwrap();
+        assert_eq!(t.since, now - CDur::minutes(30));
+        assert_eq!(t.last_nonlocal, Some(now));
+    }
+
+    #[test]
+    fn saved_tracks_keep_the_cap_across_a_restart() {
+        let d = dir("persist");
+        let k = key("/home/u/.local/share/claude/versions/2.1.356");
+        {
+            let m = NetworkModule::new_with_data_dir(NetworkConfig::default(), d.clone());
+            put(&m, &k, 30, 90, Some("gnome-terminal-"));
+            assert_eq!(scan(&m)[0].severity, ThreatSeverity::Medium); // saves both files
+        }
+        let m = NetworkModule::new_with_data_dir(NetworkConfig::default(), d);
+        let t = m
+            .beacon_tracks
+            .lock()
+            .unwrap()
+            .get(&k)
+            .cloned()
+            .expect("loaded");
+        assert_eq!(t.session.as_deref(), Some("gnome-terminal-"));
+        let e = scan(&m);
+        assert_eq!(
+            e[0].severity,
+            ThreatSeverity::Medium,
+            "still capped after restart"
+        );
+        assert_eq!(e[0].details["protected_user_session"], "gnome-terminal-");
     }
 
     #[test]
@@ -1848,28 +2023,63 @@ mod beacon_tier_tests {
             assert!(!exe_never_protected(exe), "{exe}");
         }
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(references_drop_dir(&v(&["python3", "/tmp/x.py"]), None));
-        assert!(references_drop_dir(
-            &v(&["node", "--require=/dev/shm/a.js", "app.js"]),
+        // Lexical resolver standing in for canonicalize (no filesystem).
+        let lex = |p: &Path| {
+            let mut out = PathBuf::from("/");
+            for c in p.components() {
+                match c {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::Normal(x) => out.push(x),
+                    _ => {}
+                }
+            }
+            Some(out)
+        };
+        let drop = |a: &[&str], cwd: Option<&str>| references_drop_dir(&v(a), cwd, lex);
+        assert!(drop(&["python3", "/tmp/x.py"], None));
+        assert!(drop(&["node", "--require=/dev/shm/a.js", "app.js"], None));
+        assert!(drop(&["python3", "x.py"], Some("/var/tmp/w")));
+        assert!(drop(&["sh"], Some("/tmp")));
+        assert!(drop(&["sh", "-c", "cd /tmp && ./x"], Some("/home/u")));
+        assert!(drop(
+            &["python3", "-c", "exec(open('/dev/shm/p').read())"],
             None
         ));
-        assert!(references_drop_dir(
-            &v(&["python3", "x.py"]),
-            Some("/var/tmp/w")
+        assert!(drop(&["python3", "../../tmp/x.py"], Some("/home/u")));
+        assert!(drop(
+            &["python3", "./x/../../../var/tmp/y"],
+            Some("/home/u")
         ));
-        assert!(references_drop_dir(&v(&["sh"]), Some("/tmp")));
+        // A symlink into /tmp, resolved by the resolver.
+        let link = |p: &Path| {
+            Some(if p == Path::new("/home/u/run.py") {
+                PathBuf::from("/tmp/real.py")
+            } else {
+                p.to_path_buf()
+            })
+        };
+        assert!(references_drop_dir(
+            &v(&["python3", "run.py"]),
+            Some("/home/u"),
+            link
+        ));
         assert!(
-            !references_drop_dir(&v(&["/tmp/bin/x"]), Some("/home/u")),
+            !drop(&["/tmp/bin/x"], Some("/home/u")),
             "argv0 is the exe check's job"
         );
-        assert!(!references_drop_dir(
-            &v(&["claude", "-p", "--model", "claude-sonnet-5-5"]),
+        assert!(!drop(
+            &["claude", "-p", "--model", "claude-sonnet-5-5"],
             Some("/home/u/proj")
         ));
-        assert!(!references_drop_dir(
-            &v(&["node", "/home/u/tmp/x.js"]),
-            None
-        ));
+        assert!(!drop(&["node", "/home/u/tmp/x.js"], None));
+        assert!(!drop(&["python3", "tmp/x.py"], Some("/home/u")));
+        assert!(!drop(&["tool", "--out=/home/u/tmpdir/x"], None));
+        assert!(mentions_drop_dir("/tmp"));
+        assert!(mentions_drop_dir("x='/tmp/y'"));
+        assert!(!mentions_drop_dir("/home/u/tmp/y"));
+        assert!(!mentions_drop_dir("/tmpfoo/y"));
     }
 
     #[test]
