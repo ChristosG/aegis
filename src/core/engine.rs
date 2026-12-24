@@ -643,7 +643,10 @@ impl Engine {
                             _ = interval.tick() => {
                                 // Per-tick: debug, or a 2s interval floods journald.
                                 debug!(module = %module_name, "Running periodic scan");
-                                match module.scan().await {
+                                let Some(result) = supervised_scan(&module, &module_name).await else {
+                                    continue;
+                                };
+                                match result {
                                     Ok(threats) => {
                                         if !threats.is_empty() {
                                             info!(
@@ -1307,6 +1310,27 @@ fn spawn_cloudflare_sync(
     })
 }
 
+/// Run one scan in its own task. A panic (a parser bug on hostile input) is
+/// logged and gives None, so the caller's loop keeps running instead of the
+/// module going dark until the next daemon restart.
+async fn supervised_scan(
+    module: &Arc<dyn crate::modules::ScanModule>,
+    name: &str,
+) -> Option<anyhow::Result<Vec<ThreatEvent>>> {
+    let m = Arc::clone(module);
+    match tokio::spawn(async move { m.scan().await }).await {
+        Ok(r) => Some(r),
+        Err(e) => {
+            error!(
+                module = %name,
+                panicked = e.is_panic(),
+                "Periodic scan aborted; skipping this scan (the module keeps running)"
+            );
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1756,5 +1780,43 @@ mod tests {
         let f = fast.load(Ordering::SeqCst);
         assert!((2..=4).contains(&f), "fast module scanned {f} times");
         assert_eq!(slow.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod scan_supervision_tests {
+    use super::*;
+    use async_trait::async_trait;
+
+    struct Flaky(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl crate::modules::ScanModule for Flaky {
+        fn name(&self) -> &str {
+            "flaky"
+        }
+        async fn scan(&self) -> anyhow::Result<Vec<ThreatEvent>> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                let s = String::from("Ελ");
+                // The 4.3.6 bug class: a byte slice inside a multi-byte char.
+                let _ = &s[1..];
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_scan_does_not_end_the_module() {
+        let m: Arc<dyn crate::modules::ScanModule> =
+            Arc::new(Flaky(std::sync::atomic::AtomicUsize::new(0)));
+        assert!(
+            supervised_scan(&m, "flaky").await.is_none(),
+            "panic is contained"
+        );
+        assert!(
+            matches!(supervised_scan(&m, "flaky").await, Some(Ok(v)) if v.is_empty()),
+            "the next scan runs normally"
+        );
     }
 }

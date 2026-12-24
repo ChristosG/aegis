@@ -1,6 +1,24 @@
 # Changelog
 
-## [4.3.6] - 2026-12-24
+## [4.3.7] - 2026-12-24
+
+### Security
+- 4.3.6 could crash the network scan: the beacon session-cap check sliced each interpreter argument at a
+  byte offset, so an argument starting with a non-ASCII character (a Greek or accented file name,
+  `python3 x.py Αθήνα`) panicked while a lock was held. The scan task ended and network monitoring
+  stopped until the next daemon restart, with only a log line. Fixed, and covered by an exhaustive test
+  over short strings of dashes, slashes and multi-byte characters.
+- Periodic module scans now run supervised: a panic in any module is logged and the next scan runs as
+  usual, instead of the module going dark. The network module's locks recover from poisoning.
+- Session-cap argument analysis, from the same review: path resolution stops at `/proc` and `/dev/fd`
+  (`/dev/stdin` -> `/proc/self/...` would have been read as the daemon's own); `@/tmp/x` and `+/tmp/x`
+  are recognised; `bash -s`, `deno eval`/`bun eval`, `repl` and `data:` URLs count as inline code.
+- The session cap's argument analysis is a heuristic, not a sandbox: a program already running as you
+  in your desktop session can still find spellings it does not parse (shell options taking values,
+  `deno run` sub-arguments). The cap only lowers such a beacon to Medium; it is still detected, logged
+  and shown on the dashboard. Turn the cap off with `c2_beacon_protect_user_sessions = false`.
+
+ - 2026-12-24
 
 ### Changed
 - C2 beacon severity now follows the evidence. Every beacon was Critical, so 4 regularly spaced
