@@ -372,32 +372,83 @@ fn is_interpreter(exe: &str) -> bool {
         )
 }
 
+/// Paths that cannot be judged from outside the process: file descriptors
+/// and other procfs links (`/proc/self` would even resolve to the daemon).
+fn unjudgeable(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s == "/proc" || s.starts_with("/proc/") || s.starts_with("/dev/fd") || s.starts_with("/dev/std")
+}
+
+/// Most argument tokens examined; more than this is not judged (fail closed).
+const MAX_ARG_TOKENS: usize = 512;
+
+/// Inline-code options of interpreters, in any spelling we can name.
+fn is_inline_code_option(a: &str) -> bool {
+    let l = a.to_lowercase();
+    let long = l.split_once('=').map_or(l.as_str(), |(k, _)| k);
+    matches!(
+        long,
+        "--eval" | "--print" | "--command" | "-command" | "--exec" | "-encodedcommand"
+    ) || (!l.starts_with("--")
+        && l.len() > 1
+        && l[1..].chars().any(|c| matches!(c, 'c' | 'e' | 'p' | 'r')))
+}
+
 /// True if the process's payload is untrusted: its working directory, or any
-/// path-like token of its arguments, resolves into a world-writable drop
-/// directory (`python3 /tmp/x.py`, `../../tmp/x.py`, a symlink into /tmp,
-/// `sh -c 'cd //tmp && ./x'`, `-I/dev/shm/m`), or an interpreter runs
-/// inline code. argv[0] is the exe check's job.
+/// path in its arguments, resolves into a world-writable drop directory
+/// (`python3 /tmp/x.py`, `../../tmp/x.py`, a symlink into /tmp, `sh -c 'cd
+/// //tmp && ./x'`, `-I/dev/shm/m`) or into procfs / fd links; an interpreter
+/// runs inline code or has no script operand (stdin, `-`); or the arguments
+/// are too many to examine. argv[0] is the exe check's job.
 fn payload_untrusted<L>(exe: &str, cmdline: &[String], cwd: Option<&str>, read_link: L) -> bool
 where
     L: Fn(&Path) -> Option<PathBuf>,
 {
     let cwd_path = cwd.map(|c| resolve_like_process(Path::new(c), &read_link));
-    if cwd_path.as_deref().is_some_and(in_drop_dir) {
+    if cwd_path
+        .as_deref()
+        .is_some_and(|c| in_drop_dir(c) || unjudgeable(c))
+    {
         return true;
     }
     let args = cmdline.get(1..).unwrap_or_default();
+
     if is_interpreter(exe) || cmdline.first().is_some_and(|a0| is_interpreter(a0)) {
-        let inline = args.iter().take_while(|a| a.starts_with('-')).any(|a| {
-            matches!(a.as_str(), "--eval" | "--print" | "--command")
-                || (!a.starts_with("--")
-                    && a[1..]
-                        .chars()
-                        .any(|c| matches!(c, 'c' | 'e' | 'E' | 'p' | 'r')))
-        });
-        if inline {
+        // Options before the operand; `-m module` / `-x value` pairs are
+        // skipped as best we can, and anything inline is untrusted.
+        let mut operand = None;
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            if a == "--" {
+                operand = it.next();
+                break;
+            }
+            if !a.starts_with('-') || a == "-" {
+                operand = Some(a);
+                break;
+            }
+            if is_inline_code_option(a) {
+                return true;
+            }
+            if a == "-m" {
+                operand = it.next();
+                break;
+            }
+        }
+        match operand {
+            None => return true,                // REPL or script on stdin
+            Some(o) if o == "-" => return true, // explicit stdin
+            Some(_) => {}
+        }
+        if args
+            .iter()
+            .any(|a| is_inline_code_option(a) && a.starts_with("--"))
+        {
             return true;
         }
     }
+
+    let path_char = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '~' | '+' | '@');
     let sep = |c: char| {
         c.is_whitespace()
             || matches!(
@@ -405,26 +456,44 @@ where
                 '\'' | '"' | '=' | ':' | ';' | '&' | '|' | '(' | ')' | ',' | '`' | '<' | '>'
             )
     };
-    args.iter()
-        .flat_map(|a| a.split(sep))
-        .take(512)
-        .filter(|t| !t.is_empty())
-        .any(|t| {
-            // Attached short-option values: -I/tmp/x, -r./x.
-            let t = match t.strip_prefix('-') {
-                Some(rest) => match rest.find(['/', '.']) {
-                    Some(i) => &rest[i..],
-                    None => return false,
-                },
-                None => t,
-            };
-            let path = match (&cwd_path, t.starts_with('/')) {
-                (_, true) => PathBuf::from(t),
-                (Some(c), false) => c.join(t),
-                (None, false) => return false,
-            };
-            in_drop_dir(&resolve_like_process(&path, &read_link))
-        })
+    let mut candidates: Vec<&str> = Vec::new();
+    for a in args {
+        candidates.push(a);
+        if let Some((_, v)) = a.split_once('=') {
+            candidates.push(v);
+        }
+        for t in a.split(sep).filter(|t| !t.is_empty()) {
+            candidates.push(t);
+            // Attached option values: -I/tmp/x, -o./out.
+            if t.starts_with('-') {
+                if let Some(i) = t.find(['/', '.']) {
+                    candidates.push(&t[i..]);
+                }
+            }
+        }
+        // Every '/' that starts a path inside the text ("x//tmp/y" excluded,
+        // "x=//tmp/y", "a;/tmp/y", "-I/tmp/y" included).
+        for (i, _) in a.match_indices('/') {
+            let prev = a[..i].chars().next_back();
+            if prev.is_none_or(|c| !path_char(c) && c != '/') {
+                let rest = &a[i..];
+                let end = rest.find(sep).unwrap_or(rest.len());
+                candidates.push(&rest[..end]);
+            }
+        }
+        if candidates.len() > MAX_ARG_TOKENS {
+            return true;
+        }
+    }
+    candidates.iter().any(|t| {
+        let path = match (&cwd_path, t.starts_with('/')) {
+            (_, true) => PathBuf::from(t),
+            (Some(c), false) if !t.starts_with('-') => c.join(t),
+            _ => return false,
+        };
+        let r = resolve_like_process(&path, &read_link);
+        in_drop_dir(&r) || unjudgeable(&r)
+    })
 }
 
 /// Session the process `pid` (running `exe`) vouches with, or None.
@@ -2135,6 +2204,21 @@ mod beacon_tier_tests {
         assert!(bad(&["node", "-e", "fetch('x')"], Some("/home/u")));
         assert!(bad(&["bash", "-lc", "curl x"], Some("/home/u")));
         assert!(bad(&["perl", "-E", "1"], Some("/home/u")));
+        assert!(bad(&["node", "--eval=fetch('x')"], Some("/home/u")));
+        assert!(bad(&["pwsh", "-Command", "iwr x"], Some("/home/u")));
+        assert!(bad(&["python3"], Some("/home/u")), "REPL / stdin script");
+        assert!(bad(&["python3", "-"], Some("/home/u")));
+        assert!(bad(&["python3", "-u", "-"], Some("/home/u")));
+        assert!(bad(&["node", "x.js", "--eval", "1"], Some("/home/u")));
+        // procfs and fd paths cannot be judged from outside.
+        assert!(bad(&["python3", "/proc/self/fd/3"], Some("/home/u")));
+        assert!(bad(&["python3", "/dev/fd/3"], Some("/home/u")));
+        assert!(bad(&["tool", "x=//tmp/y"], None));
+        assert!(bad(&["tool", "a;/tmp/y"], None));
+        // Too many tokens to examine: fail closed.
+        let mut many = vec!["tool".to_string()];
+        many.extend((0..600).map(|i| format!("a{i}")));
+        assert!(payload_untrusted("tool", &many, Some("/home/u"), none));
         assert!(bad(&["node", "--eval", "1"], Some("/home/u")));
         // Symlinks, resolved as the process sees them (the target need not
         // exist for the daemon).
@@ -2177,6 +2261,15 @@ mod beacon_tier_tests {
         assert!(!bad(&["tool", "--out=/home/u/tmpdir/x"], None));
         assert!(!bad(&["python3", "-u", "server.py"], Some("/home/u/mcp")));
         assert!(!bad(
+            &["python3", "-m", "mcp_server", "--port", "0"],
+            Some("/home/u/mcp")
+        ));
+        assert!(!bad(
+            &["node", "/home/u/proj/dist/server.js"],
+            Some("/home/u")
+        ));
+        assert!(!bad(&["tool", "https://example.com/a/b"], Some("/home/u")));
+        assert!(!bad(
             &[
                 "node",
                 "/home/u/.npm/_npx/a/node_modules/.bin/mcp",
@@ -2184,6 +2277,30 @@ mod beacon_tier_tests {
                 "0"
             ],
             Some("/home/u")
+        ));
+        assert!(!payload_untrusted(
+            "/home/u/.nvm/versions/node/v26/bin/node",
+            &v(&["npm", "exec", "@playwright/mcp@latest"]),
+            Some("/home/u"),
+            none
+        ));
+        // A process that rewrote its title into argv[0] (npm does) hides its
+        // real arguments: an interpreter without a visible operand.
+        assert!(payload_untrusted(
+            "/home/u/.nvm/versions/node/v26/bin/node",
+            &v(&["npm exec @playwright/mcp@latest"]),
+            Some("/home/u"),
+            none
+        ));
+        // The servers it starts have honest command lines.
+        assert!(!payload_untrusted(
+            "/home/u/.nvm/versions/node/v26/bin/node",
+            &v(&[
+                "node",
+                "/home/u/.npm/_npx/9833c18b/node_modules/.bin/playwright-mcp"
+            ]),
+            Some("/mnt/data/proj"),
+            none
         ));
         // Resolution itself.
         assert_eq!(
